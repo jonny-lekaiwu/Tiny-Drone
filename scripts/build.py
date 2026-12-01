@@ -328,6 +328,11 @@ _TINY_DRONE_PROFILE_DEFAULTS: dict[str, str] = {
     "tiny-drone-mini": "sdkconfig.tiny-drone-mini.defaults",
 }
 
+_TINY_DRONE_VARIANT_DEFAULTS: dict[str, str] = {
+    "main": "sdkconfig.variant-main.defaults",
+    "rid": "sdkconfig.variant-rid.defaults",
+}
+
 _ACTIVE_PROFILE_FILE = ".active-build-profile"
 
 
@@ -447,15 +452,16 @@ def _activate_build_profile(project_root: Path, profile_root: Path, build_dir: P
     print(f"Active default build: {default_build} -> {build_dir}")
 
 
-def build_tiny_drone(board_name: str) -> None:
+def build_tiny_drone(board_name: str, variant: str) -> None:
     """Incrementally build one hardware profile outside the source tree."""
     config_symbol = _TINY_DRONE_BOARDS[board_name]
     target = _get_idf_target_from_kconfig(config_symbol)
     project_root = Path.cwd().resolve()
-    profile_root = project_root / f"{board_name}-build"
+    profile_root = project_root / f"{board_name}-{variant}-build"
     build_dir = profile_root / "build"
     profile_sdkconfig = profile_root / "sdkconfig"
     profile_defaults = project_root / _TINY_DRONE_PROFILE_DEFAULTS[board_name]
+    variant_defaults = project_root / _TINY_DRONE_VARIANT_DEFAULTS[variant]
 
     profile_root.mkdir(parents=True, exist_ok=True)
 
@@ -466,7 +472,7 @@ def build_tiny_drone(board_name: str) -> None:
 
     # ESP-IDF automatically adds sdkconfig.defaults.<target> next to the base
     # defaults file, so do not list it a second time.
-    defaults = [project_root / "sdkconfig.defaults", profile_defaults]
+    defaults = [project_root / "sdkconfig.defaults", profile_defaults, variant_defaults]
     missing_defaults = [str(path) for path in defaults if not path.exists()]
     if missing_defaults:
         raise FileNotFoundError(f"Missing sdkconfig defaults: {', '.join(missing_defaults)}")
@@ -514,6 +520,7 @@ def build_tiny_drone(board_name: str) -> None:
 
     print(f"Board:  {board_name}")
     print(f"Target: {target}")
+    print(f"Variant: {variant}")
     print(f"Config: CONFIG_{config_symbol}=y")
     print(f"Profile: {profile_root}")
     print(f"Build:   {build_dir}")
@@ -638,6 +645,12 @@ if __name__ == "__main__":
     parser.add_argument("--list-boards", action="store_true", help="List all supported boards and variants")
     parser.add_argument("--json", action="store_true", help="Output in JSON format (use with --list-boards)")
     parser.add_argument("--name", help="Variant name to compile (original name without manufacturer prefix)")
+    parser.add_argument(
+        "--variant",
+        choices=("main", "rid", "both"),
+        default="main",
+        help="TinyDrone firmware profile to build (default: main; both builds each profile)",
+    )
 
     args = parser.parse_args()
 
@@ -671,7 +684,9 @@ if __name__ == "__main__":
     # Kconfig.projbuild and do not require main/boards/<name>/config.json.
     if board_type_input in _TINY_DRONE_BOARDS:
         try:
-            build_tiny_drone(board_type_input)
+            variants = ("rid", "main") if args.variant == "both" else (args.variant,)
+            for variant in variants:
+                build_tiny_drone(board_type_input, variant)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             sys.exit(1)

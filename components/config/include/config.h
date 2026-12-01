@@ -49,8 +49,8 @@
 /* Set to 1 to enable the latched <3.0 V assisted-flight landing lock. */
 #define ENABLE_LOW_BATTERY_FLIGHT_PROTECTION 1
 
-/* Normal branch: no activation USB task and no activation-related flight stop. */
-#define ENABLE_DEVICE_ACTIVATION 0
+/* Select activation behavior through the TinyDrone firmware profile. */
+#define ENABLE_DEVICE_ACTIVATION CONFIG_TINY_DRONE_VARIANT_RID
 
 /* Keep the motor interlock tied to the activation service master switch. */
 #define ENABLE_ACTIVATION_MOTOR_LOCK ENABLE_DEVICE_ACTIVATION

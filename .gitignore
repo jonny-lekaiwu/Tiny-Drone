@@ -1,6 +1,11 @@
 build/
 tiny-drone-build/
 tiny-drone-mini-build/
+tiny-drone-*-build/
+flash_all.bin
+flash_all_rid.bin
+address0_can_flash_main.bin
+address0_can_flash_rid.bin
 .active-build-profile
 sdkconfig
 sdkconfig.old

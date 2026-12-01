@@ -19,13 +19,19 @@ if(NOT IDF_TARGET STREQUAL "esp32s3" AND NOT IDF_TARGET STREQUAL "esp32c3")
 endif()
 project(Tiny-Drone)
 
-# Always rebuild the complete flash image as part of `idf.py build`.  This is
-# deliberately an ALL target (instead of an ELF POST_BUILD hook), so deleting
-# only flash_all.bin still recreates it even when no source file changed.
+# Always rebuild the complete flash image as part of `idf.py build`.
+if(CONFIG_TINY_DRONE_VARIANT_MAIN)
+    set(TINY_DRONE_FIRMWARE_VARIANT "main")
+    set(TINY_DRONE_MERGED_BIN "flash_all.bin")
+else()
+    set(TINY_DRONE_FIRMWARE_VARIANT "rid")
+    set(TINY_DRONE_MERGED_BIN "flash_all_rid.bin")
+endif()
+
 add_custom_target(flash_all ALL
-    COMMAND cmd.exe /d /c "${CMAKE_SOURCE_DIR}/combine.bat" "${CMAKE_BINARY_DIR}"
+    COMMAND cmd.exe /d /c "${CMAKE_SOURCE_DIR}/combine.bat" "${CMAKE_BINARY_DIR}" "${TINY_DRONE_FIRMWARE_VARIANT}" "${IDF_TARGET}"
     DEPENDS gen_project_binary bootloader partition_table_bin
-    COMMENT "Merging flash_all.bin"
+    COMMENT "Merging ${TINY_DRONE_MERGED_BIN}"
     VERBATIM
     USES_TERMINAL
 )

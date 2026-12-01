@@ -196,9 +196,16 @@ There is no need to download firmware files manually or enter flash addresses. T
 The project is built with <b>ESP-IDF v5.5.3</b>. On Windows, download ESP-IDF from <a href="https://dl.espressif.cn/dl/esp-idf/?idf=5.5.3">Espressif</a>.
 
 ```bash
-./build.bat tiny-drone
+./build.bat tiny-drone --variant both
 idf.py flash monitor -p COMX
 ```
+
+Set `--variant` to `main`, `rid`, or `both`. `both` builds both firmware profiles and creates
+`flash_all.bin` and `flash_all_rid.bin` in the project root. Each image
+contains the bootloader, partition table, initial OTA data, and application firmware, ready to
+flash from address `0x0`. Replace `both` with `main` or `rid` to build one profile. Omitting
+`--variant` builds the `main` profile, with USB activation and RID broadcast disabled by default.
+Running `idf.py build` directly also builds the `main` profile by default.
 
 </details>
 

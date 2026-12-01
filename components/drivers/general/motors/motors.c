@@ -62,7 +62,11 @@ static bool isTimerInit = false;
 
 bool motorsIsActivationLocked(void)
 {
-    return ENABLE_ACTIVATION_MOTOR_LOCK && !deviceActivationIsActive();
+#if ENABLE_ACTIVATION_MOTOR_LOCK
+    return !deviceActivationIsActive();
+#else
+    return false;
+#endif
 }
 
 #if CONFIG_USING_CAMERA

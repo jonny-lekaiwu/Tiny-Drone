@@ -14,6 +14,17 @@ menu "Tiny_Drone Config"
             depends on IDF_TARGET_ESP32C3
 
     endchoice  
+
+    choice
+        prompt "Firmware feature profile"
+        default TINY_DRONE_VARIANT_MAIN
+
+        config TINY_DRONE_VARIANT_MAIN
+            bool "main (no activation, RID disabled by default)"
+
+        config TINY_DRONE_VARIANT_RID
+            bool "RID (USB activation and RID enabled)"
+    endchoice
     
     menu "app set"
         config ENABLE_LEGACY_APP
@@ -61,7 +72,8 @@ menu "Tiny_Drone Config"
  
         config REMOTE_ID_ENABLE
             bool "Enable remote identification broadcast"
-            default n
+            default y if TINY_DRONE_VARIANT_RID
+            default n if TINY_DRONE_VARIANT_MAIN
             help
                 Broadcast the device product ID and the registration ID saved
                 by USB activation. Unactivated devices send an empty registration ID.

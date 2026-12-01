@@ -196,9 +196,13 @@ Wi-Fi    TINY-DRONE_XXXXXXXXXXXX
 项目基于 <b>ESP-IDF v5.5.3</b> 编译。Windows 环境可从 <a href="https://dl.espressif.cn/dl/esp-idf/?idf=5.5.3">Espressif 下载 ESP-IDF</a>。
 
 ```bash
-./build.bat tiny-drone
+./build.bat tiny-drone --variant both
 idf.py flash monitor -p COMX
 ```
+
+`--variant` 可设为 `main`、`rid` 或 `both`。`both` 会依次构建两套固件，并在工程根目录生成
+`flash_all.bin` 和 `flash_all_rid.bin`，两者都包含启动程序、分区表、初始 OTA 数据和应用固件，可从地址 `0x0` 烧录。单独构建时将 `both` 换成 `main` 或 `rid`。
+省略 `--variant` 时默认构建 `main` profile，不启用 USB 激活和默认 RID 广播。直接运行 `idf.py build` 也默认生成 `main` profile。
 
 </details>
 

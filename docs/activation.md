@@ -5,8 +5,9 @@
 
 ## 编译
 
-在已加载 ESP-IDF 5.5 环境的终端中，进入本工程后运行 `idf.py build`。
-新工程的默认目标为 `esp32s3`，产物为 `build/Tiny-Drone.bin`。
+Windows 下在 ESP-IDF 5.5 环境中运行 `build.bat tiny-drone --variant rid`，以构建启用 USB 激活的固件。
+`--variant main` 会关闭 USB 激活和默认 RID 广播，`--variant both` 会构建两种 profile。
+两种 profile 使用独立的 sdkconfig 和构建目录，合并镜像输出到工程根目录。
 若已有 `sdkconfig` 选成了 `esp32`，先执行 `idf.py set-target esp32s3`。
 工程只接受 `esp32s3` / `esp32c3`，会在配置阶段拒绝不匹配的芯片目标。
 
@@ -33,8 +34,7 @@
 
 ## 电机锁定开关
 
-在 `components/config/include/config.h` 将 `ENABLE_DEVICE_ACTIVATION` 设为 `1` 后重新编译，
-即可开启 USB 激活。当前的 `ENABLE_ACTIVATION_MOTOR_LOCK` 跟随该开关。
+选择 `rid` profile 可开启 USB 激活；`ENABLE_ACTIVATION_MOTOR_LOCK` 会跟随该 profile。
 启用后，未激活不能解锁或输出普通推力，拉油门时会播放提示音。
 
 默认提示为三声短音，每声 70 ms、间隔 70 ms，使用现有电机发声方式的 5% 占空比。
