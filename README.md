@@ -1,301 +1,339 @@
+# Tiny-Drone 探秘者开源无人机
 
-## ✨ Tiny-Drone
+简体中文 · [English](README_EN.md)
 
-**简体中文** | [English](README_EN.md)
+![手持 Tiny-Drone 开源微型四轴](assets/TinyDrone/hero.webp)
 
-<table>
-<tr>
-<td width="25%" align="center"><b>📷 Wi-Fi 图传</b><br><sub>实时视频传输<br>边飞边看</sub></td>
-<td width="25%" align="center"><b>🎮 多种控制</b><br><sub>Android App · Web 浏览器<br>实体遥控器</sub></td>
-<td width="25%" align="center"><b>📡 RID 广播</b><br><sub>支持 RID 广播<br>实名登记与激活</sub></td>
-<td width="25%" align="center"><b>🔧 开放硬件</b><br><sub>原理图 / PCB 开放<br>支持二次开发</sub></td>
-</tr>
-</table>
+Tiny-Drone 是基于 **ESP32-S3** 的开源微型四轴。连接无人机热点后，可以用手机浏览器、Android App 或配套实体遥控器操控。安装兼容摄像头后可查看 Wi-Fi 图传。项目公开固件、原理图和 PCB 工程，带有气压计、测距等扩展接口。
 
-Tiny-Drone（探秘者）是一款基于 **ESP32-S3** 开发的开源微型无人机。项目主要代码源自 Espressif [ESP-Drone](https://github.com/espressif/esp-drone)，并在此基础上加入 Wi-Fi 图传、浏览器控制、RID 广播及扩展传感器等功能。
+## 从这里开始
 
-软件遵循 [GPL-3.0 License](LICENSE)，[硬件工程已开源](https://oshwhub.com/xiaochen_study/project_wsijdhkn)。
+- **还没有做板**：[查看 BOM 清单](docs/BOM.md) · [打开立创原理图与 PCB 工程](https://oshwhub.com/xiaochen_study/project_wsijdhkn) · [看焊接教程](https://www.lekaiwu.cn/tiny-drone/#solder-video)。
+- **手上已有焊好的飞控板**：查看[六步组装](#焊接完成后六步组装)。空白板还要[烧录固件](#如何烧录固件)。
+- **已经装好了**：先对照桨位图检查，再连接手机。起不来、连不上或没有画面，可直接查[新手答疑](#新手答疑与故障排查)。
 
----
+## 先看它飞起来
 
-## 📸 实物展示
-<p align="center">
-  <img src="assets/TinyDrone/tiny-drone-photo-1.jpg" width="23%" alt="Tiny-Drone 实物图 1">
-  <img src="assets/TinyDrone/tiny-drone-photo-2.jpg" width="23%" alt="Tiny-Drone 实物图 2">
-  <img src="assets/TinyDrone/tiny-drone-photo-3.jpg" width="23%" alt="Tiny-Drone 实物图 3">
-  <img src="assets/TinyDrone/tiny-drone-photo-4.jpg" width="23%" alt="Tiny-Drone 实物图 4">
+[观看室内飞行](https://www.lekaiwu.cn/tiny-drone/#flight) · [看套件焊接与组装](https://www.lekaiwu.cn/tiny-drone/#solder-video) · [看调试版组装和试飞](https://www.lekaiwu.cn/tiny-drone/#setup)
+
+
+![Tiny-Drone 实机飞行、手机操控与带屏遥控器演示](assets/TinyDrone/demo.webp)
+
+<p>
+  <img src="assets/TinyDrone/tiny-drone-photo-1.webp" alt="手持实物" width="23%">
+  <img src="assets/TinyDrone/tiny-drone-photo-2.webp" alt="机身正面" width="23%">
+  <img src="assets/TinyDrone/tiny-drone-photo-3.webp" alt="机身背面" width="23%">
+  <img src="assets/TinyDrone/tiny-drone-photo-4.webp" alt="电池安装完成" width="23%">
 </p>
 
----
+## 备料、打板和焊接
 
-## 🎬 看它飞起来
+1. 按 [BOM](docs/BOM.md) 核对元件和机械件。ZY-MPU6050 与 OV2640 优先选测试过的模块。
+2. 打开立创硬件工程并导出制板文件。PCB 板厚选 **1.6 mm**，便于电机胶圈固定。
+3. 按贴片图焊板。使用 ZY-MPU6050 模块可降低手焊难度。FPC 和 16Pin Type-C 座注意虚焊、漏焊和连锡，首次上电前确认 VBUS 和 GND 没有短路。
 
-<div align="center">
-<img src="assets/TinyDrone/demo.gif" alt="Tiny-Drone 功能演示" width="798">
-</div>
+[查看物料实拍](assets/TinyDrone/components-and-materials.webp)
 
-### 视频教程
-- [**▶ 看室内试飞**](https://www.lekaiwu.cn/tiny-drone/#室内飞行)
-- [**▶ 散件焊接和组装**](https://www.lekaiwu.cn/tiny-drone/#套件焊接及组装教程)
-- [**▶ 装电机、桨叶、电池和起飞**](https://www.lekaiwu.cn/tiny-drone/#调试好的-组装和起飞操作教程)
+![Tiny-Drone 硬件组装图](assets/TinyDrone/hardware-assembly.webp)
 
-想以后回来查教程或看项目更新，可以点仓库右上角的 **☆ Star** 收藏。
+![Tiny-Drone SMT 贴片图](assets/TinyDrone/SMT.webp)
 
----
+## 焊接完成后六步组装
 
-## 🎮 三种控制方式
+断开电源。先确认电机、A / B 桨、底座、固定板和电池齐全，再按箭头顺序组装。
 
-Tiny-Drone 支持 **Android App、Web 浏览器和 ESP32-C3 实体遥控器** 三种控制方式。上电后连接无人机自建 Wi-Fi，即可开始控制：
+[![Tiny-Drone 六步折返组装图，上排从左至右为 1、2、3，下排从右至左为 4、5、6](assets/TinyDrone/assembly-flow.webp)](assets/TinyDrone/assembly-flow.webp)
 
-```text
-Wi-Fi    TINY-DRONE_XXXXXXXXXXXX
-密码    87654321
-网页    192.168.26.28
-```
+1. **焊接好待组装**。核对飞控板、电机、桨叶、底座、电池与固定件。
+2. **安装电机**。确认四个电机固定，导线接点可靠。
+3. **安装桨叶**。对照下方桨位图安装 A / B 桨。
+4. **安装底座**。确认电机底部和脚座留有间隙。
+5. **安装排针和固定板**。确认固定板装牢、导线不碰桨叶。
+6. **安装电池并上电**。把机身水平放稳，通电前确认桨叶、接线和电池固定。
 
-<table>
-<tr>
-<td width="50%" align="center">
-<img src="assets/TinyDrone/android-app-control.jpg" alt="Android App" width="430"><br><br>
-<b>Android App</b><br>
-<sub>完整操控界面 · 实时图传 · 参数设置</sub><br><br>
-</td>
-<td width="50%" align="center">
-<img src="assets/TinyDrone/mobile-browser-control.jpg" alt="手机浏览器" width="430"><br><br>
-<b>手机浏览器</b><br>
-<sub>无需安装 · 连接 Wi-Fi 后直接访问</sub><br><br>
-<code>192.168.26.28</code>
-</td>
-</tr>
-</table>
+**用魔术贴固定电池**：装好底座后，可用魔术贴固定电池。先贴好，再贴合并轻拉确认固定，最后上电。[看组装细节和魔术贴固定实拍](docs/Tiny-Drone%20实名登记与组装指南.md#电池也可以用魔术贴固定)
 
-### 配套遥控器
+**桨叶方向与间隙**：以机头朝前为准，左前 **A–M4**、右前 **B–M1**、左后 **B–M3**、右后 **A–M2**。桨叶与电机顶部之间保留约 **2 mm**，并检查电机底部与脚座的间隙。装桨时托住电机底部，断电轻拨每片桨，确认没有擦碰。
 
-除了 Android App 和手机浏览器，Tiny-Drone 还支持配套的 **Tiny-Drone 开源遥控器**。遥控器基于 **ESP32-C3**，配备双摇杆和彩色屏幕，可以直接连接无人机热点进行操控，并在屏幕上查看兼容的 Wi-Fi 图传和飞行状态。
+![四个桨位与机头方向](assets/TinyDrone/propeller-positions.webp)
 
-<table>
-<tr>
-<td width="42%" align="center" valign="middle">
-<b>🎮 Tiny-Drone 遥控器</b><br><br>
-<sub>ESP32-C3 · 双摇杆 · 320×240 横屏显示 · Wi-Fi 图传</sub><br><br>
-<a href="https://github.com/jonny-lekaiwu/Tiny-Drone-Controller"><b>查看遥控器源代码 →</b></a><br><br>
-<a href="https://oshwhub.com/xiaochen_study/project_nchmaogv"><b>复刻遥控器 →</b></a>
-</td>
-<td width="58%" align="center" valign="middle">
-<img src="assets/TinyDrone/tiny-drone-controller.webp" alt="Tiny-Drone 遥控器" width="320">
-</td>
-</tr>
-</table>
+[看桨叶间隙实拍](assets/TinyDrone/propeller-clearance-detail.webp) · [看电机与脚座间隙实拍](assets/TinyDrone/motor-clearance.webp) · [看组装和起飞视频](https://www.lekaiwu.cn/tiny-drone/#setup)
 
-<details>
-<summary><b>📱 扫码下载 Android App</b></summary>
-<br>
-<img src="assets/android_app.png" alt="Android App 下载二维码" width="220">
-</details>
+## 如何烧录固件
 
-> iPhone 当前可直接使用浏览器控制。iOS App 正在规划中，将根据实际需求安排开发。
+用电脑端 Chrome 或 Edge 打开[乐开物在线烧录工具](https://www.lekaiwu.cn/tools/firmware/)。准备一根 USB 数据线，并关闭串口助手或 ESP-IDF Monitor 等占用串口的软件。
 
----
+### 1. 点左侧的 Tiny-Drone 卡片
 
-## 🔬 Tiny-Drone 内部硬件
+飞控板对应左边红框内的 **Tiny-Drone**。右边的 **Tiny-Drone Controller** 是配套遥控器的烧录入口。
 
-<table>
-<tr>
-<td width="33%" valign="top"><b>⚡ 电源系统</b><br><sub>锂电池升压 + LDO，为主控、传感器和摄像头提供稳定电源。</sub></td>
-<td width="33%" valign="top"><b>🧠 ESP32-S3</b><br><sub>负责飞控、无线通信、图传及外设控制。</sub></td>
-<td width="33%" valign="top"><b>🧭 ZY-MPU6050</b><br><sub>六轴姿态传感器，模块化设计便于手工焊接。</sub></td>
-</tr>
-<tr>
-<td valign="top"><b>⚙️ 电机驱动</b><br><sub>驱动四路空心杯电机，完成姿态与升力控制。</sub></td>
-<td valign="top"><b>📷 摄像头</b><br><sub>摄像头提供 Wi-Fi 实时图传。</sub></td>
-<td valign="top"><b>🧩 扩展接口</b><br><sub>支持气压计、VL53L1X 测距及定点悬停模块。</sub></td>
-</tr>
-</table>
+[![图 1：红框标示左侧 Tiny-Drone 烧录入口](assets/TinyDrone/flash-open.webp)](assets/TinyDrone/flash-open.webp)
 
-<details open>
-<summary><b>ESP32-S3 主控及 ADC 电量采集</b></summary>
-<br><div align="center"><img src="assets/TinyDrone/esp32s3-and-adc.png" width="760"></div>
-</details>
+### 2. 选版本，再打开串口窗口
+
+点上方红框打开固件版本下拉框。室内组装调试默认选 **「无 RID 版」**，版本号以当时页面为准。
+
+> [!CAUTION]
+> **注意 · 室外飞行前**：务必切换到 **「标准版（RID）」**，完成 **实名登记**，并按所在地和空域要求完成 **飞行报备或申请**。[打开实名登记与组装指南](https://www.lekaiwu.cn/tiny-drone/#guide)。
+
+1. 先给飞控接好电池。
+2. 点下方红框内的 **「选择 COM 口」**，按当前连接状态操作。
+   - **新板 USB 已焊好，设备管理器已显示正常 COM 号**：直接选中与设备管理器相同的 COM 号，无需重新拔插。
+   - **USB 还未接入**：保持选择窗口打开，再插 USB 数据线，等对应 COM 号出现后选中。
+
+两种情况都按图 3 选中端口并授权。
+
+[![图 2：上方红框是无 RID 版，下方红框是选择 COM 口](assets/TinyDrone/flash-version.webp)](assets/TinyDrone/flash-version.webp)
+
+### 3. 在浏览器窗口选中端口并连接
+
+弹出串口授权窗口后，先点上方红框的串口行。图中显示 `USB JTAG/serial debug unit (COM5)`，请以你电脑设备管理器显示的 COM 号为准。再点右下角红框里的 **「连接」**，授权后网页会自动开始烧录。
+
+[![图 3：上方红框标示示例端口 COM5，下方红框标示连接按钮](assets/TinyDrone/flash-port.webp)](assets/TinyDrone/flash-port.webp)
+
+### 4. 等烧录完成，再重启设备
+
+烧录中保持 USB 连接。页面显示 **「烧录完成，请重启设备」** 后，重启飞控。手机能搜到无人机热点后，进入连接与首飞步骤。
+
+如果串口一闪而过，保持浏览器的串口窗口打开，拔插 USB 后及时选中。仍然找不到时，看 [USB 串口排障](docs/Tiny-Drone_使用与排障.md#usb-插上后找不到-com-口无法烧录)。
+
+## 连接与首飞
+
+1. **连接操控**：连接 `TINY-DRONE_XXXXXXXXXXXX`，默认热点密码 `87654321`。浏览器打开 `http://192.168.26.28`，也可用 [Android App](https://www.pgyer.com/tinydrone) 或 [ESP32-C3 实体遥控器](https://www.lekaiwu.cn/tiny-drone-controller/)。带屏遥控器可查看兼容图传。用手机首次连接时，先确认控制页能显示虚拟摇杆。
+2. **首飞检查**：在室内留出足够净空，机身水平放稳。断电时先检查桨位、间隙、电池固定和接线。基础飞行正常后，再尝试定高或其他扩展功能。
+
+
+<p>
+  <img src="assets/TinyDrone/mobile-browser-control.webp" alt="浏览器操控界面" width="32%">
+  <img src="assets/TinyDrone/android-app-control.webp" alt="Android App 操控界面" width="32%">
+  <img src="assets/TinyDrone/tiny-drone-controller.webp" alt="配套开源遥控器" width="32%">
+</p>
+
+## 新手答疑与故障排查
+
+### 选购、备料和打板
 
 <details>
-<summary><b>电源系统</b></summary>
-<br><div align="center"><img src="assets/TinyDrone/power-supply.png" width="720"></div>
-</details>
+<summary>Q1. 拿到的是散件还是调试版，我该从哪开始？</summary>
 
-<details>
-<summary><b>状态指示灯 / 传感器 / 电机驱动</b></summary>
-<br>
-<div align="center">
-<img src="assets/TinyDrone/status-and-power-led.png" width="360"><br><br>
-<img src="assets/TinyDrone/zy-mpu6050-sensor.png" width="320"><br><br>
-<img src="assets/TinyDrone/motor-driver.png" width="720">
-</div>
-</details>
-
-<details>
-<summary><b>摄像头与扩展模块</b></summary>
-<br>
-<div align="center">
-<img src="assets/TinyDrone/camera-circuit.png" width="620"><br><br>
-<img src="assets/TinyDrone/expansion-modules.png" width="520">
-</div>
-</details> 
-
----
-
-## 🛠️ 复刻 Tiny-Drone
-
-<table>
-<tr>
-<td align="center" width="20%"><b>01</b><br><b>准备元器件</b><br><sub>BOM / 物料包</sub></td>
-<td align="center" width="20%"><b>02</b><br><b>PCB 打板</b><br><sub>推荐 1.6 mm</sub></td>
-<td align="center" width="20%"><b>03</b><br><b>焊接组装</b><br><sub>锡膏 / 加热台</sub></td>
-<td align="center" width="20%"><b>04</b><br><b>在线烧录</b><br><sub>选择版本 · USB 连接</sub></td>
-<td align="center" width="20%"><b>05</b><br><b>调整试飞</b><br><sub>电机 / 桨叶</sub></td>
-</tr>
-</table>
-
-### 01 · 准备元器件
-
-按照 [**BOM 物料清单**](docs/BOM.md)购买元器件，也可以直接购买[物料包](https://item.taobao.com/item.htm?ft=t&id=1080586148318)。ZY-MPU6050 和 OV2640 建议选择经过测试的产品。
-
-<div align="center"><img src="assets/TinyDrone/components-and-materials.png" alt="元器件与物料" width="720"></div>
-
-### 02 · PCB 打板与硬件组装
-
-在嘉立创打开硬件工程并导出 PCB 下单。**PCB 厚度请选择 1.6 mm**，否则胶圈与 PCB 之间可能产生间隙，影响电机固定。
-
-<table>
-<tr>
-<td width="55%" align="center"><img src="assets/TinyDrone/hardware-assembly.png" width="520"><br><sub>硬件组装</sub></td>
-<td width="45%" align="center"><img src="assets/TinyDrone/SMT.png" width="420"><br><sub>SMT 贴片图</sub></td>
-</tr>
-</table>
-
-### 03 · 焊接
-
-- 使用 ZY-MPU6050 模块，降低陀螺仪手工焊接难度。
-- FPC 座建议使用刀型 USB 电烙铁；连锡时可配合助焊剂拖锡。
-- TYPE-C 16Pin 接口可使用中温锡膏配合小体积刀型电烙铁焊接。
-
-### 04 · 在线烧录
-
-无需自行下载固件，也无需填写烧录地址。使用乐开物在线烧录工具即可完成固件选择、设备连接和自动烧录。
-
-1. 使用电脑端 **Chrome 或 Edge** 打开 [Tiny-Drone 在线烧录工具](https://www.lekaiwu.cn/tools/firmware/)。
-2. 选择 **Tiny-Drone**，根据需要选择「标准版（RID）」或「无 RID 版」。
-3. 使用 USB 数据线连接无人机，点击 **选择 COM 口 / 连接并烧录**。
-4. 首次使用时授权串口访问，之后按页面提示完成自动烧录。
-5. 烧录完成后重新启动 Tiny-Drone。
-
-> **注意：** 烧录前请关闭正在占用串口的串口助手、ESP-IDF Monitor 等工具。
-
-<details>
-<summary><b>开发者：自行编译与命令行烧录</b></summary>
-<br>
-项目基于 <b>ESP-IDF v5.5.3</b> 编译。Windows 环境可从 <a href="https://dl.espressif.cn/dl/esp-idf/?idf=5.5.3">Espressif 下载 ESP-IDF</a>。
-
-```bash
-./build.bat tiny-drone --variant both
-idf.py flash monitor -p COMX
-```
-
-`--variant` 可设为 `main`、`rid` 或 `both`。`both` 会依次构建两套固件，并在工程根目录生成
-`flash_all.bin` 和 `flash_all_rid.bin`，两者都包含启动程序、分区表、初始 OTA 数据和应用固件，可从地址 `0x0` 烧录。单独构建时将 `both` 换成 `main` 或 `rid`。
-省略 `--variant` 时默认构建 `main` profile，不启用 USB 激活和默认 RID 广播。直接运行 `idf.py build` 也默认生成 `main` profile。
-
-</details>
-
-### 05 · 调整并试飞
-
-<table>
-<tr>
-<td width="33%" align="center"><img src="assets/TinyDrone/motor-position.jpg" width="100%"><br><b>电机位置</b><br><sub>与底座保留适当间隙</sub></td>
-<td width="33%" align="center"><img src="assets/TinyDrone/motor-angle.jpg" width="100%"><br><b>电机角度</b><br><sub>尽量与水平面垂直</sub></td>
-<td width="33%" align="center"><img src="assets/TinyDrone/propeller-clearance.jpg" width="100%"><br><b>桨叶深度</b><br><sub>建议保留约 2 mm 间距</sub></td>
-</tr>
-</table>
-
----
-
-## ⚠️ 飞行前请注意
-
-- Wi-Fi 图传在电机干扰或电池电压较低时，可能出现横纹或画面异常。
-- 出现航向角偏移时，应检查电机高度、桨叶方向及安装深度。
-- 使用定高等功能前，请先确认基础飞行状态正常，并完成相关传感器检查。
-- 安装桨叶时力度要轻，可用手抵住电机底部，避免用力过大导致空心杯电机底座或后盖脱落。
-
-<details open>
-<summary><b>飞行安全与实名登记</b></summary>
-<br>
-建议优先在室内安全环境中试飞。需要室外飞行时，请先确认已经申请产品序列号、完成实名登记，并通过设备激活工具开启 RID 广播功能，同时遵守所在地的无人机飞行规定。
-
-- 在线烧录时选择「标准版（RID）」：<a href="https://www.lekaiwu.cn/tools/firmware/">Tiny-Drone 在线烧录</a>
-- 完成实名登记后进行设备激活：<a href="https://www.lekaiwu.cn/tools/device-activation/">设备激活工具</a>
-
-</details>
-
----
-
-## ❓ 故障排除
-
-详细检查步骤见 [**Tiny-Drone 使用与排障指南**](docs/Tiny-Drone_使用与排障.md)。
-
-- [打板时用不了免费打样券](docs/Tiny-Drone_使用与排障.md#打板时用不了免费打样券怎么办)
-- [插上 USB 后找不到 COM 口](docs/Tiny-Drone_使用与排障.md#usb-插上后找不到-com-口无法烧录)
-- [怎么烧录固件](docs/Tiny-Drone_使用与排障.md#怎么烧录固件)
-- [碰撞后 USB 和 Wi-Fi 都没反应](docs/Tiny-Drone_使用与排障.md#猛烈撞击后上电usb-和-wi-fi-都没反应)
-
-<details>
-<summary><b>打开电源后，拉油门没有反应</b></summary>
-<br>观察状态指示灯是否处于慢闪状态。可能是 MPU6050 未通过自检，请同时确认无人机是否保持水平。
-</details>
-
-<details>
-<summary><b>撞到物体后，再次拉油门没有反应</b></summary>
-<br>无人机可能检测到跌落并进入急停状态，请重启设备。
-</details>
-
-<details>
-<summary><b>摄像头没有反应</b></summary>
-<br>检查日志确认摄像头是否初始化成功。若初始化成功，请检查信号线焊接，以及是否与 GND、3.3 V 或其他信号线短路。
-
-[查看摄像头排线座、供电和换件排查步骤](docs/Tiny-Drone_使用与排障.md#无法识别摄像头)
+**A.** 手里是元器件和空 PCB，从 BOM、打板和焊接看起。飞控板已经焊接调试好的，直接看六步组装与桨位图。已安装电池、可以上电的，先按「连接手机」进入控制界面，再做首飞检查。
 
 </details>
 
 <details>
-<summary><b>起飞后，航向角总是偏向一侧</b></summary>
-<br>检查四个电机的安装高度与角度。如果无人机持续向右偏，可尝试将左侧电机稍微调低，或将右侧电机适当调高。
+<summary>Q2. 买调试好的版本，还要自己烧录吗？</summary>
+
+**A.** 已带可用固件的调试版可以跳过烧录。是否已烧录、是否需要配合登记和激活，以当前订单说明为准。
+
 </details>
 
 <details>
-<summary><b>其中一个桨叶不转</b></summary>
-<br>电机可能因碰撞损坏或内部接线断开，需要更换电机。如果更换后仍有问题，请检查 MCU 到电机驱动部分的相关焊点。
-</details>
+<summary>Q3. 电池、充电器怎么选？</summary>
 
-<details open>
-<summary><b>桨叶转动，但无人机无法起飞</b></summary>
-<br>检查桨叶型号、方向和安装位置是否正确。
-<br><br><div align="center"><img src="assets/TinyDrone/propeller-installation.png" width="320"></div>
-
-[查看飞不起来、起飞侧翻和飞行偏移的排查步骤](docs/Tiny-Drone_使用与排障.md#起飞问题)
+**A.** 电池可参考 GNB6501S70A（1S 3.7 V、650 mAh、70C、Molex 51005 小白插头）。按实物核对插头和正负极。充电器要支持这种 1S 锂聚合物电池。多路充电可选各路独立的款式，核对插头、极性和充电电流。
 
 </details>
 
----
+<details>
+<summary>Q4. PCB 板厚选多少，免费打样券怎么用？</summary>
 
-## 🔗 相关项目与资源
+**A.** 板厚选 **1.6 mm**，便于胶圈固定。若免费券不可选，检查板框和脚座、电池固定板、摄像头固定板处的邮票孔（板件接处的小孔列）。如需改槽，先复制到自己的 EDA 工程，核对板件外形和固定孔，再导出制板文件。核对 OSP 表面处理与券的适用条件，最终以订单页面和审核为准。
 
-- [**Tiny-Drone 源代码 →**](https://github.com/jonny-lekaiwu/Tiny-Drone) — 无人机固件与项目源码
-- [**Android App →**](https://github.com/jonny-lekaiwu/ESP-Drone-Android) — Android 控制端源码
-- [**Tiny-Drone 遥控器 →**](https://github.com/jonny-lekaiwu/Tiny-Drone-Controller) — ESP32-C3 双摇杆带屏遥控器源码
-- [**复刻遥控器 →**](https://oshwhub.com/xiaochen_study/project_nchmaogv) — 遥控器原理图、PCB 与硬件工程
-- [**Tiny-Drone 硬件工程 →**](https://oshwhub.com/xiaochen_study/project_wsijdhkn) — 原理图、PCB、技术分享与项目讨论
-- [**Tiny-Drone 完整文档 →**](https://www.lekaiwu.cn/tiny-drone/) — 复刻步骤、硬件说明、视频与使用文档
-- [**实名登记与组装指南 →**](docs/Tiny-Drone%20实名登记与组装指南.md)
-- [**遥控器使用、解锁与固件更新 →**](docs/Tiny-Drone-Controller_README_解锁更新.md)
-- [**在线烧录工具 →**](https://www.lekaiwu.cn/tools/firmware/) — 选择固件版本后通过 USB 自动烧录
-- [**设备激活工具 →**](https://www.lekaiwu.cn/tools/device-activation/) — 实名登记后激活设备与 RID 相关功能
+</details>
 
----
+<details>
+<summary>Q5. 为什么 5 片 PCB 的报价比预期高？</summary>
+
+**A.** 核对板框、制板工艺、是否分板以及优惠券适用条件。评论中的价格是当时的下单经验，实际费用看当前报价。
+
+</details>
+
+<details>
+<summary>Q6. PCB 上疑似有一处要飞线，怎么办？</summary>
+
+**A.** 先对照对应版本的原理图和 PCB 工程，标出具体焊盘与网络。旧评论中的回复只针对当时的提问位置。仍无法确定时，附上板号和清晰截图，避免在不明连接上直接补线。
+
+</details>
+
+### 烧录、USB 和手机连接
+
+<details>
+<summary>Q7. 固件怎么烧录，什么时候需要烧录？</summary>
+
+**A.** 空白板或需要刷写整机固件时，用电脑 Chrome 或 Edge 打开[在线烧录工具](https://www.lekaiwu.cn/tools/firmware/)，室内组装调试默认选择 Tiny-Drone 的「无 RID 版」。室外飞行前参照「如何烧录固件」中的红色提醒办理。检查短路后先接电池。设备管理器已显示正常 COM 号时，点「选择 COM 口」后直接选同一个端口。USB 还未接入时，可以先打开选择窗口再插线。选中并连接后自动烧录，完成后按提示重启。已正常使用的调试版可跳过首次烧录。
+
+</details>
+
+<details>
+<summary>Q8. 电脑一直响，或者烧录页里找不到 COM 口？</summary>
+
+**A.** 先换确认能传数据的线，确认已接电池。在 Windows「设备管理器」拔插一次后看列表。**正常 COM 口短暂出现**，先打开烧录页，出现时及时选中。**显示未知 USB 设备或枚举失败**，自焊板重点查 Type-C 虚焊、漏焊和连锡。**列表完全没变化**，可把 Type-C 插头翻面。只有一面能识别时，重点查接口两侧的数据引脚。
+
+</details>
+
+<details>
+<summary>Q9. USB 接口怎么用万用表查，补焊后怎么验？</summary>
+
+**A.** 拔掉 **USB 和电池**，用通断档确认 VBUS（USB 电源脚）与 GND 无短路。两个 D+ 应互相导通，两个 D− 也应互相导通，D+ 与 D− 之间应无短路。再对照原理图分别测两条数据线到主控引脚的导通。虚焊是焊点接触不可靠，连锡是本应分开的脚被锡连在一起。补焊让引脚与焊盘都吃锡。用加热台时可选约 183°C 熔点的中温锡膏。断电复测无短路再接电池和 USB，看系统能否识别。
+
+</details>
+
+<details>
+<summary>Q10. 手机怎么连，iPhone 能用吗？</summary>
+
+**A.** 先连接 `TINY-DRONE_XXXXXXXXXXXX`，默认热点密码为 `87654321`。Android 可用 [Tiny-Drone App](https://www.pgyer.com/tinydrone)，Android 和 iPhone 也都可以用浏览器打开 `http://192.168.26.28`。手机若提示该 Wi-Fi 无互联网，选择保持连接，再进入控制页面。
+
+</details>
+
+<details>
+<summary>Q11. 连上 Wi-Fi 还是没有操控界面？</summary>
+
+**A.** 确认手机仍连无人机的热点，并在浏览器地址栏输入完整 `http://192.168.26.28`。若热点本身搜不到，先确认电池有电、设备已经启动，再按撞击后 USB 和 Wi-Fi 都失效的问答核对相应症状。
+
+</details>
+
+### 组装、上电与试飞
+
+<details>
+<summary>Q12. 四个 A / B 桨怎么放，按多深？</summary>
+
+**A.** 先断开电池。以机头朝前为准，左前 **A–M4**、右前 **B–M1**、左后 **B–M3**、右后 **A–M2**。桨叶到电机顶部留约 **2 mm**，四个尽量一致。装桨时托住电机底部轻压，轻拨每片桨确认无擦碰。同时检查电机底部与脚座的间隙。
+
+</details>
+
+<details>
+<summary>Q13. 打开电源，拉油门没有反应？</summary>
+
+**A.** 让飞机静置在水平面，观察状态灯。如果状态灯慢闪，优先检查 MPU6050 是否通过自检以及模块连接。
+
+</details>
+
+<details>
+<summary>Q14. 撞到物体后，再拉油门怎么没反应？</summary>
+
+**A.** 设备可能检测到跌落并进入急停。先断电，检查桨叶、电机和电池固定情况。确认无明显问题，放平后重新上电。
+
+</details>
+
+<details>
+<summary>Q15. 只有一个桨叶不转？</summary>
+
+**A.** 先断电检查卡桨、电机线和焊点。撞击后可换已知正常的电机交叉检查。换电机仍有问题，再查主控到相应电机驱动通道的焊点与连通性。
+
+</details>
+
+<details>
+<summary>Q16. 桨叶都转还是飞不起来？</summary>
+
+**A.** 先对照桨位图检查 A / B 桨的安装方向和位置，再看电池是否太重或电量太低。发现桨装错时先断电再调换。
+
+</details>
+
+<details>
+<summary>Q17. 刚一离地就侧翻？</summary>
+
+**A.** 先降油门、断电，逐个核对四个 A / B 桨的位置和转动是否擦碰。检查四个桨叶到电机顶部的间隙，约 2 mm 可作参考。
+
+</details>
+
+<details>
+<summary>Q18. 机头方向稳定，但飞机往前后或左右偏？</summary>
+
+**A.** 先检查装配，再用 App 的 Trim 小幅微调。比如向左偏可小幅调大 Roll Trim（左右微调），每调一次再观察。
+
+</details>
+
+<details>
+<summary>Q19. 飞机机头一直自己转向？</summary>
+
+**A.** 断电检查四个电机高度和角度。从上方看机头持续逆时针时，可以试着略抬左前电机。每次只改一处，再对照变化。
+
+</details>
+
+### 摄像头、碰撞与功能扩展
+
+<details>
+<summary>Q20. 摄像头不识别，或者已经初始化但没有画面？</summary>
+
+**A.** 先看摄像头初始化日志。**初始化失败**，检查 FPC 插座、排线和 **1.3 V 与 2.8 V** 两路供电。可以断电换一颗已知正常的 **OV2640** 交叉测试，排障文档也列有 **OV3660**。**已初始化但仍无图**，断电检查信号线焊点，以及信号线对地、电源或相邻脚是否短路。
+
+</details>
+
+<details>
+<summary>Q21. 画面有横纹，或者 XC6206P132MR 只有约 1.3 V？</summary>
+
+**A.** 低电量或电机干扰可能让横纹更明显，先确认电池状态。XC6206P132MR 约 1.3 V 是预期输出。无图传时仍应核对摄像头另一支供电及 FPC。
+
+</details>
+
+<details>
+<summary>Q22. 摄像头有固定购买链接吗？</summary>
+
+**A.** 现有文档没有固定购买入口。优先选经过测试、且排线和接口与该板相匹配的 OV2640，收到后先通电验证图传。
+
+</details>
+
+<details>
+<summary>Q23. 猛烈撞击后灯不亮、USB 和热点同时消失？</summary>
+
+**A.** 如果具备板级测量条件，先检查主控 EN（使能引脚）对 GND 上电后是否长期为低电平。拔掉电源与 USB，再查 EN 对 GND 是否短路。确认 EN 持续低且未查到短路时，可按原排障记录考虑换一颗同规格的 EN 附近电容，再复测 EN、状态灯、USB 与热点。
+
+</details>
+
+<details>
+<summary>Q24. 气压计、测距和悬停扩展一定要装吗？能一直定点吗？</summary>
+
+**A.** 可以先完成基础飞行。扩展板可用于定高、测距或定点悬停。现有定点悬停软件仍在优化，效果随传感器、环境和调试情况变化。
+
+</details>
+
+<details>
+<summary>Q25. 能改 1503 无刷电机，加 GPS 吗？</summary>
+
+**A.** 现有项目文档没有确认适配方案。请以公开原理图、驱动和固件已支持的功能为复刻基线。
+
+</details>
+
+<details>
+<summary>Q26. 最远能飞多远？固件和 App 在哪里？</summary>
+
+**A.** 当前没有最大 Wi-Fi 控制距离的实测数据。项目公开 [固件](https://github.com/jonny-lekaiwu/Tiny-Drone)、[Android 源码](https://github.com/jonny-lekaiwu/ESP-Drone-Android)和 [iOS 源码](https://github.com/jonny-lekaiwu/ESP-Drone-iOS)。
+
+</details>
+
+### 遇到这里没列出的问题？
+
+先记下卡在哪一步，再准备 PCB 版本、固件版本、状态灯现象、设备管理器截图或串口日志，以及已经试过的操作。可以带着这些信息到 [GitHub Issues](https://github.com/jonny-lekaiwu/Tiny-Drone/issues)或[立创项目评论区](https://oshwhub.com/xiaochen_study/project_wsijdhkn)求助。
+
+
+## 硬件和开发资料
+
+- **主控与电源**：[ESP32-S3 与 ADC](assets/TinyDrone/esp32s3-and-adc.webp) · [电源电路](assets/TinyDrone/power-supply.webp) · [电源与状态指示灯](assets/TinyDrone/status-and-power-led.webp)。
+- **姿态、动力与图传**：[ZY-MPU6050](assets/TinyDrone/zy-mpu6050-sensor.webp) · [电机驱动](assets/TinyDrone/motor-driver.webp) · [摄像头电路](assets/TinyDrone/camera-circuit.webp) · [扩展模块](assets/TinyDrone/expansion-modules.webp)。
+- **开源工程**：[Tiny-Drone 固件](https://github.com/jonny-lekaiwu/Tiny-Drone) · [原理图与 PCB](https://oshwhub.com/xiaochen_study/project_wsijdhkn) · [实体遥控器固件](https://github.com/jonny-lekaiwu/Tiny-Drone-Controller) · [实体遥控器硬件](https://oshwhub.com/xiaochen_study/project_nchmaogv)。
+- **自行编译**：固件基于 [Espressif ESP-Drone](https://github.com/espressif/esp-drone)，按 [GPL-3.0](LICENSE) 发布。当前源码版本为 **01.00.04**，包含 LegacyVideo 图传实现和 Combined 的固件配置。Windows 使用 [ESP-IDF v5.5.3](https://dl.espressif.cn/dl/esp-idf/?idf=5.5.3)。
+
+  ```powershell
+  .\build.bat tiny-drone               # 无 RID 版
+  .\build.bat tiny-drone --variant rid # 标准版（RID）
+  .\build.bat tiny-drone --variant both # 构建两个版本
+  ```
+
+  自行刷写前，请在 ESP-IDF 环境中指定所选版本的构建目录和配置。例如无 RID 版使用 `idf.py -B tiny-drone-main-build/build -DSDKCONFIG=tiny-drone-main-build/sdkconfig -p COMX flash monitor`。RID 版的目录和配置使用 `tiny-drone-rid-build`。COMX 换成实际端口。
+
+  如果电脑同时装有多套 Xtensa 编译器，构建脚本会选 `IDF_TOOLS_PATH` 下排序靠后的版本。ESP-IDF 5.5.3 需匹配 Xtensa GCC 14.2 工具链。遇到版本不匹配时，使用只含相应工具的 ESP-IDF 5.5.3 工具目录。
+
+## 更新记录
+
+| 日期 | 更新 |
+| --- | --- |
+| 2026-10-28 | 优化排版 |
+| 2026-10-08 | 加入在线烧录工具 |
+| 2026-09-20 | 加入扩展模块 |
+| 2026-09-01 | 发布初始版本 |
+
+## 学习交流
+
+[GitHub Issues](https://github.com/jonny-lekaiwu/Tiny-Drone/issues) · QQ 群：`1121665218` · [乐开物完整图文文档](https://www.lekaiwu.cn/tiny-drone/)
+
+<img src="assets/TinyDrone/official-account-qr.webp" alt="乐开物公众号二维码" width="120">
