@@ -628,6 +628,18 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
             if (cmdBuf[3] >= POSHOLD_CMD_TAKEOFF &&
                 cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP)
             {
+                if (cmdBuf[3] == POSHOLD_CMD_TAKEOFF &&
+                    get_flight_mode() == POSHOLD_MODE)
+                {
+                    const web_control_packet_t neutral = {
+                        .roll = 0.0f,
+                        .pitch = 0.0f,
+                        .yaw = 0.0f,
+                        .thrust = 32767U,
+                        .carefree = 0U,
+                    };
+                    (void)web_apply_control(&neutral);
+                }
                 const bool ok =
                     posholdRuntimeRequestCommand((poshold_cmd_t)cmdBuf[3]);
                 cmdAck = ok ? 1U : 2U;
@@ -846,6 +858,18 @@ static esp_err_t web_control_handler(httpd_req_t *req)
         {
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid poshold cmd");
             return ESP_FAIL;
+        }
+        if (cmdBuf[3] == POSHOLD_CMD_TAKEOFF &&
+            get_flight_mode() == POSHOLD_MODE)
+        {
+            const web_control_packet_t neutral = {
+                .roll = 0.0f,
+                .pitch = 0.0f,
+                .yaw = 0.0f,
+                .thrust = 32767U,
+                .carefree = 0U,
+            };
+            (void)web_apply_control(&neutral);
         }
         const bool ok = posholdRuntimeRequestCommand((poshold_cmd_t)cmdBuf[3]);
         if (!ok)

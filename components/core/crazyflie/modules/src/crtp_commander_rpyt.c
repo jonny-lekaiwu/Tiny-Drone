@@ -594,6 +594,11 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
       posholdLastLoggedReason = sample.reason;
     }
     portEXIT_CRITICAL(&posholdMux);
+
+    /* Carefree/headless mode is strictly disabled in POSHOLD_MODE. */
+    carefreeFrontValid = false;
+    previousYawMode = XMODE;
+    return;
   }
 
   // Preserve the legacy RPYT behavior: yaw-mode transforms were only applied
@@ -676,7 +681,7 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
    * the carefree switch in the CRTP header's reserved field, while legacy
    * apps naturally send zero and therefore retain X-mode behavior.
    */
-  yawMode = (pk->reserved == 1U) ? CAREFREE : XMODE;
+  yawMode = (!posHoldMode && pk->reserved == 1U) ? CAREFREE : XMODE;
   // if (CAREFREE==yawMode)
   // {
   //   DEBUG_PRINTW("CAREFREE\n");

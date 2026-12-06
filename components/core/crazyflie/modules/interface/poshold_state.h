@@ -72,6 +72,7 @@ typedef struct {
   uint32_t         touchdownStartMs;
   uint32_t         nearGroundDescendStartMs;
   uint32_t         xyBrakeStartMs;
+  uint32_t         pendingTakeoffUntilMs;
 
   float            groundZ;
   float            takeoffTargetZ;

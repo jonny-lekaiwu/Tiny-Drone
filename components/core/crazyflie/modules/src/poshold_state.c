@@ -41,6 +41,8 @@
 
 #define POSHOLD_LINK_STABILIZE_MS         500U
 #define POSHOLD_LINK_SHUTDOWN_MS          1000U
+#define POSHOLD_SPINUP_LINK_GRACE_MS      250U
+#define POSHOLD_TAKEOFF_RETRY_WINDOW_MS   600U
 
 static float clampf(float v, float lo, float hi)
 {
@@ -72,6 +74,7 @@ static void enterPhase(poshold_state_t *ctx,
   ctx->touchdownStartMs = 0U;
   ctx->nearGroundDescendStartMs = 0U;
   ctx->xyBrakeStartMs = 0U;
+  ctx->pendingTakeoffUntilMs = 0U;
   ctx->spinupActive = (phase == POSHOLD_PHASE_SPINUP);
   ctx->landingProtection = (phase == POSHOLD_PHASE_LANDING);
 
@@ -168,7 +171,8 @@ void posholdStateStep(poshold_state_t *ctx,
   const bool linkStabilize = (input->linkAgeMs > POSHOLD_LINK_STABILIZE_MS);
   const bool linkLost = (input->linkAgeMs > POSHOLD_LINK_SHUTDOWN_MS);
   if (linkLost) {
-    if (ctx->phase == POSHOLD_PHASE_SPINUP) {
+    if (ctx->phase == POSHOLD_PHASE_SPINUP &&
+        (nowMs - ctx->phaseStartMs) >= POSHOLD_SPINUP_LINK_GRACE_MS) {
       enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_LINK_LOST, nowMs);
       return;
     }
@@ -191,6 +195,7 @@ void posholdStateStep(poshold_state_t *ctx,
   }
 
   if (cmd == POSHOLD_CMD_LAND) {
+    ctx->pendingTakeoffUntilMs = 0U;
     if (ctx->phase == POSHOLD_PHASE_SPINUP) {
       enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_MANUAL_LAND, nowMs);
       return;
@@ -211,11 +216,37 @@ void posholdStateStep(poshold_state_t *ctx,
       ctx->spinupActive = false;
       ctx->landingProtection = false;
       if (cmd == POSHOLD_CMD_TAKEOFF) {
+        ctx->pendingTakeoffUntilMs = nowMs + POSHOLD_TAKEOFF_RETRY_WINDOW_MS;
+        if (ctx->pendingTakeoffUntilMs == 0U) {
+          ctx->pendingTakeoffUntilMs = 1U;
+        }
+      }
+      if (ctx->pendingTakeoffUntilMs != 0U) {
         poshold_reason_t block = checkPreTakeoffInterlocks(state, input);
-        if (block != POSHOLD_REASON_NONE) {
+        const bool hardBlock =
+            (block == POSHOLD_REASON_WRONG_MODE ||
+             block == POSHOLD_REASON_TUMBLED ||
+             block == POSHOLD_REASON_MOTORS_LOCKED ||
+             block == POSHOLD_REASON_LOW_BATTERY ||
+             block == POSHOLD_REASON_TILT_EXCESSIVE ||
+             block == POSHOLD_REASON_TOF_DEAD ||
+             block == POSHOLD_REASON_TOF_TOO_HIGH);
+        if (hardBlock) {
           ctx->reason = block;
+          ctx->pendingTakeoffUntilMs = 0U;
           return;
         }
+        const bool linkReady = (input->linkAgeMs <= POSHOLD_LINK_STABILIZE_MS);
+        if (block != POSHOLD_REASON_NONE || !linkReady) {
+          if (nowMs >= ctx->pendingTakeoffUntilMs) {
+            ctx->reason = (block != POSHOLD_REASON_NONE)
+                              ? block
+                              : POSHOLD_REASON_LINK_LOST;
+            ctx->pendingTakeoffUntilMs = 0U;
+          }
+          return;
+        }
+        ctx->pendingTakeoffUntilMs = 0U;
         ctx->groundZ = isfinite(state->position.z) ? fmaxf(0.0f, state->position.z) : 0.0f;
         ctx->takeoffTargetZ = clampf(ctx->groundZ + POSHOLD_TAKEOFF_HEIGHT_M,
                                      0.40f, POSHOLD_MAX_HEIGHT_M);

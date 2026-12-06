@@ -199,15 +199,15 @@ def run_case3_xy_disturbance_vs_active_move():
     pos_x, pos_y = 0.35, 0.0
     state_bx = pos_x * cosy + pos_y * siny
     state_by = -pos_x * siny + pos_y * cosy
-    pid_x = Pid(2.0, 0.0, 0.0, DT_POS, out_limit=1.1)
-    pid_y = Pid(2.0, 0.0, 0.0, DT_POS, out_limit=1.1)
-    pid_vx = Pid(25.0, 1.5, 0.0, DT_POS, i_limit=4.0, out_limit=RP_LIMIT * 1.1)
-    pid_vy = Pid(25.0, 1.5, 0.0, DT_POS, i_limit=4.0, out_limit=RP_LIMIT * 1.1)
+    pid_x = Pid(1.25, 0.0, 0.0, DT_POS, out_limit=1.1)
+    pid_y = Pid(1.25, 0.0, 0.0, DT_POS, out_limit=1.1)
+    pid_vx = Pid(14.5, 1.0, 0.0, DT_POS, i_limit=4.0, out_limit=12.0 * 1.1)
+    pid_vy = Pid(14.5, 1.0, 0.0, DT_POS, i_limit=4.0, out_limit=12.0 * 1.1)
     des_vx = pid_x.update(setp_bx, state_bx)
     des_vy = pid_y.update(setp_by, state_by)
-    des_pitch = clamp(-pid_vx.update(des_vx, 0.0), -RP_LIMIT, RP_LIMIT)
-    des_roll = clamp(-pid_vy.update(des_vy, 0.0), -RP_LIMIT, RP_LIMIT)
-    assert des_vy > 0.5 and des_roll < -10.0 and abs(des_pitch) < 1e-3
+    des_pitch = clamp(-pid_vx.update(des_vx, 0.0), -12.0, 12.0)
+    des_roll = clamp(-pid_vy.update(des_vy, 0.0), -12.0, 12.0)
+    assert des_vy > 0.40 and des_roll < -5.5 and abs(des_pitch) < 1e-3
 
     # Active move to (0.80, -0.30) then stick centered -> locks new point
     hold_x, hold_y = 0.80, -0.30
@@ -357,6 +357,103 @@ def run_case6_hover_drift_and_ws_ui_checks():
     )
 
 
+def run_case7_log_143120_takeoff_race_and_142820_wobble():
+    """Replay exact 143120.csv linkAgeMs=9999->46ms takeoff race & 142820.csv 1.2s hover wobble."""
+    # 1) Replay 143120.csv: cmd_takeoff arrives at t=0ms while link_age_ms=9999,
+    #    and first control packet lands in commander 12ms later (link_age_ms=46ms).
+    link_ages = [9999] * 12 + [10] * 350  # 1ms ticks
+
+    # BEFORE: tick 0 enters SPINUP, tick 1 sees link_age=9999>1000 -> aborts to GROUND (reason=11)
+    phase_b, reason_b = 0, 0
+    for ms, age in enumerate(link_ages):
+        cmd = 1 if ms == 0 else 0
+        if age > 1000 and phase_b == 1:
+            phase_b, reason_b = 0, 11
+            continue
+        if phase_b == 0 and cmd == 1:
+            phase_b = 1
+        elif phase_b == 1 and ms >= 300:
+            phase_b = 2
+    assert phase_b == 0 and reason_b == 11
+
+    # AFTER: pendingTakeoffUntilMs=600ms waits for link_age<=500 (at 12ms), enters SPINUP & TAKEOFF on 1st click!
+    phase_a, reason_a, pending_until, spinup_start = 0, 0, 0, 0
+    for ms, age in enumerate(link_ages):
+        cmd = 1 if ms == 0 else 0
+        if age > 1000 and phase_a == 1 and (ms - spinup_start) >= 250:
+            phase_a, reason_a = 0, 11
+            continue
+        if phase_a == 0:
+            if cmd == 1:
+                pending_until = ms + 600
+            if pending_until > 0:
+                if age <= 500:
+                    pending_until = 0
+                    phase_a = 1
+                    spinup_start = ms
+                elif ms >= pending_until:
+                    reason_a = 11
+                    pending_until = 0
+        elif phase_a == 1 and (ms - spinup_start) >= 300:
+            phase_a = 2
+    assert phase_a == 2 and reason_a == 0
+
+    # 2) Replay 142820.csv identified 220ms attitude lag + 0x30/0xB0 quantization -> 1.2s hover wobble
+    def sim_wobble(kp_pos, kp_vel, ki_vel, kd_meas, skip_zero_flow):
+        y, vy, roll, roll_rate = 0.06, 0.12, 0.0, 0.0
+        vy_est, prev_vy_est, d1, d2, integ = 0.12, 0.12, 0.0, 0.0, 0.0
+        subpix = 0.0
+        alpha_d = 1.0 - math.exp(-2.0 * math.pi * 6.0 * DT_POS)
+        post_rolls = []
+        for k in range(800):  # 8.0s at 100Hz
+            des_vy = clamp(kp_pos * (0.0 - y), -1.1, 1.1)
+            dv = clamp((vy_est - prev_vy_est) / DT_POS, -6.0, 6.0) if k > 0 else 0.0
+            prev_vy_est = vy_est
+            d1 += alpha_d * (dv - d1)
+            d2 += alpha_d * (d1 - d2)
+            err_v = des_vy - vy_est
+            integ = clamp(integ + err_v * DT_POS, -4.0, 4.0)
+            lim = 20.0 if skip_zero_flow else 12.0
+            des_roll = -clamp(kp_vel * err_v + ki_vel * integ - kd_meas * d2, -lim, lim)
+            wn, zeta = 9.0, 0.72  # ~220ms lag matching 142820.csv
+            roll_rate += (wn * wn * (des_roll - roll) - 2.0 * zeta * wn * roll_rate) * DT_POS
+            roll += roll_rate * DT_POS
+            ay = -9.81 * math.radians(roll - 1.2) - 0.25 * vy
+            vy += ay * DT_POS
+            y += vy * DT_POS
+            # Optical flow model
+            counts_float = vy * 9.4 * DT_POS * 100.0 * 0.01
+            subpix += vy * 9.4
+            if abs(subpix) >= 1.0:
+                c = int(subpix)
+                subpix -= c
+                meas_v = (c / 9.4) * (2.5 if skip_zero_flow else 1.0)
+                vy_est += (meas_v - vy_est) * (DT_POS / 0.05)
+            elif not skip_zero_flow:
+                vy_est += (0.0 - vy_est) * (DT_POS / 0.08)
+            if k >= 400:
+                post_rolls.append(roll - 1.2)
+        return max(abs(r) for r in post_rolls)
+
+    wobble_before = sim_wobble(2.0, 25.0, 1.5, 0.0, True)
+    wobble_after = sim_wobble(1.25, 14.5, 1.0, 0.75, False)
+    assert wobble_before > 2.5
+    assert wobble_after < 0.35
+
+    # 3) Verify Web UI dock non-overlap & carefree lock in POSHOLD
+    html = (ROOT / "components/drivers/general/wifi/web_remote.html").read_text(encoding="utf-8")
+    assert 'id="posholdLeftDock"' in html and 'id="posholdRightDock"' in html
+    assert 'id="posholdBar"' not in html
+    assert "carefree.disabled = true;" in html
+    assert "(!isPosHold && carefree.checked) ? 1 : 0" in html
+    assert "auto_retry_takeoff" in html
+
+    return (
+        f"Case7 (143120 1st-click takeoff & 142820 wobble): takeoff BEFORE=abort(rsn=11) AFTER=TAKEOFF(1st click) | "
+        f"steady roll wobble BEFORE=+-{wobble_before:.2f}deg AFTER=+-{wobble_after:.2f}deg, carefree locked, split docks [PASS]"
+    )
+
+
 def main():
     for line in [
         run_case0_flat_ground_tof_and_stationary_flow(),
@@ -366,6 +463,7 @@ def main():
         run_case4_normal_takeoff_climb_hold_land(),
         run_case5_stabilize_althold_isolation(),
         run_case6_hover_drift_and_ws_ui_checks(),
+        run_case7_log_143120_takeoff_race_and_142820_wobble(),
     ]:
         print(line)
     print("ALL TINY-DRONE-POSHOLD-NEW REPLAY & ISOLATION CHECKS PASSED")

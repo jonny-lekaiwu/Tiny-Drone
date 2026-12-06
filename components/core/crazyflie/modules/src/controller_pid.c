@@ -87,7 +87,14 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     } else {
       if (setpoint->mode.x != posholdPrevModeX ||
           setpoint->mode.y != posholdPrevModeY) {
-        positionControllerResetXYPID();
+        if (posholdPrevModeX == modeDisable || posholdPrevModeY == modeDisable ||
+            setpoint->mode.x == modeDisable || setpoint->mode.y == modeDisable) {
+          positionControllerResetXYPID();
+        } else {
+          /* Switching between modeVelocity and modeAbs in mid-air: keep
+           * pidVX/pidVY integrators so learned CG/wind trim is preserved. */
+          positionControllerResetPosXYPID();
+        }
       }
       if (setpoint->mode.z != posholdPrevModeZ) {
         positionControllerResetZPID();
@@ -108,6 +115,17 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     // Rate-controled YAW is moving YAW angle setpoint
     if (setpoint->mode.yaw == modeVelocity) {
        attitudeDesired.yaw += setpoint->attitudeRate.yaw * ATTITUDE_UPDATE_DT;
+       if (get_flight_mode() == POSHOLD_MODE) {
+         /* 1:1 Crazyflie yawMaxDelta guard: prevent yaw error windup from
+          * saturating cmd_yaw (±32767) and starving diagonal motors. */
+         const float yawMaxDelta = 10.0f;
+         const float delta = capAngle(attitudeDesired.yaw - state->attitude.yaw);
+         if (delta > yawMaxDelta) {
+           attitudeDesired.yaw = state->attitude.yaw + yawMaxDelta;
+         } else if (delta < -yawMaxDelta) {
+           attitudeDesired.yaw = state->attitude.yaw - yawMaxDelta;
+         }
+       }
     } else {
       attitudeDesired.yaw = setpoint->attitude.yaw;
     }

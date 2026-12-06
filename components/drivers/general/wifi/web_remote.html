@@ -107,40 +107,36 @@
       background: rgba(0,0,0,.58);
     }
     #altitudeHoldStatus[hidden] { display: none; }
-    #posholdDiag[hidden], #posholdBar[hidden] { display: none !important; }
+    #posholdDiag[hidden], .poshold-dock[hidden] { display: none !important; }
     #posholdDiag {
       position: absolute;
-      z-index: 6;
+      z-index: 4;
       left: 50%;
-      top: max(44px, calc(env(safe-area-inset-top) + 40px));
+      top: calc(50% - 114px);
       transform: translateX(-50%);
-      padding: 3px 9px;
-      border-radius: 10px;
-      background: rgba(10,14,18,.82);
+      padding: 2px 8px;
+      border-radius: 9px;
+      background: rgba(10,14,18,.78);
       border: 1px solid rgba(191,228,255,.22);
       color: #bfe4ff;
-      font: 500 10px ui-monospace, SFMono-Regular, Consolas, monospace;
+      font: 500 9.5px ui-monospace, SFMono-Regular, Consolas, monospace;
       white-space: nowrap;
-      max-width: 94vw;
+      max-width: min(312px, calc(100vw - 32px));
       overflow: hidden;
       text-overflow: ellipsis;
       pointer-events: none;
     }
-    #posholdBar {
-      position: absolute;
-      z-index: 6;
-      left: 50%;
-      bottom: max(46px, calc(env(safe-area-inset-bottom) + 40px));
-      transform: translateX(-50%);
+    .poshold-dock {
       display: flex;
       flex-wrap: nowrap;
       justify-content: center;
       align-items: center;
       gap: 8px;
-      max-width: min(92vw, 340px);
+      margin-bottom: 2px;
       pointer-events: auto;
+      touch-action: manipulation;
     }
-    #posholdBar button {
+    .poshold-dock button {
       min-height: 32px;
       padding: 0 12px;
       border-radius: 16px;
@@ -150,10 +146,11 @@
       font: 650 12px system-ui, sans-serif;
       white-space: nowrap;
       cursor: pointer;
+      box-shadow: 0 4px 14px rgba(0,0,0,.32);
       backdrop-filter: blur(8px);
       -webkit-backdrop-filter: blur(8px);
     }
-    #posholdBar button:disabled { opacity: .38; cursor: not-allowed; }
+    .poshold-dock button:disabled { opacity: .38; cursor: not-allowed; }
     #phTakeoffBtn { border-color: rgba(54,200,107,.92); color: #8af0ae; }
     #phLandBtn { border-color: rgba(88,176,255,.95); color: #a7d8ff; }
     #phEstopBtn { border-color: rgba(255,107,107,.95); color: #ffb3b3; }
@@ -201,6 +198,11 @@
     #connectToggle.connected { border-color: #ff7b78; color: #ffb0ae; }
     #update { border: 1px solid rgba(255,255,255,.28); }
     .switch { gap: 6px; padding: 0 9px; cursor: pointer; }
+    .switch.disabled {
+      opacity: .38;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
     .switch input { position: absolute; opacity: 0; pointer-events: none; }
     .track {
       position: relative;
@@ -399,25 +401,40 @@
       -webkit-backdrop-filter: blur(6px);
     }
     @media (max-height: 500px) {
-      .stick { --size: clamp(140px, min(48vh, calc((100vw - 320px) / 2 - 20px)), 230px); }
-      .controls { bottom: max(12px, env(safe-area-inset-bottom)); }
+      #video {
+        top: 47%;
+        height: min(224px, 58vh);
+      }
+      #video img { height: 100%; }
+      #posholdDiag {
+        top: calc(47% - min(106px, 27vh));
+        font-size: 8.5px;
+        padding: 2px 6px;
+      }
+      #videoStats { top: calc(47% + min(92px, 23vh)); }
+      #flightTelemetry { top: calc(47% + min(118px, 30vh)); }
+      .stick { --size: clamp(132px, min(42vh, calc((100vw - 320px) / 2 - 20px)), 206px); }
+      .controls { bottom: max(10px, env(safe-area-inset-bottom)); }
       .stick-label { display: none; }
-      #status { bottom: 6px; padding: 5px 12px; font-size: 10px; }
-      #posholdBar { bottom: 34px; max-width: 316px; gap: 4px; }
-      #posholdBar button { min-height: 27px; padding: 0 7px; font-size: 10px; }
-      #posholdDiag { top: 42px; font-size: 9px; padding: 2px 7px; }
+      .poshold-dock { gap: 6px; }
+      .poshold-dock button { min-height: 29px; padding: 0 10px; font-size: 11px; }
+      #status { bottom: 5px; padding: 4px 12px; font-size: 10px; }
     }
     @media (orientation: portrait) {
       #landscapeGate { display: none; }
       #video {
-        top: 38%;
+        top: 34%;
         width: min(320px, calc(100vw - 24px));
         height: min(240px, calc((100vw - 24px) * .75));
       }
       #video img { width: 100%; height: 100%; }
-      #videoStats { top: calc(38% + min(108px, calc((100vw - 24px) * .34))); }
+      #posholdDiag {
+        top: calc(34% - min(112px, calc((100vw - 24px) * .35)));
+        font-size: 9px;
+      }
+      #videoStats { top: calc(34% + min(108px, calc((100vw - 24px) * .34))); }
       #flightTelemetry {
-        top: calc(38% + min(132px, calc((100vw - 24px) * .42)));
+        top: calc(34% + min(132px, calc((100vw - 24px) * .42)));
         gap: 4px;
         font-size: 8px;
       }
@@ -435,20 +452,16 @@
       .track { width: 26px; height: 16px; }
       .track::after { top: 3px; left: 3px; width: 10px; height: 10px; }
       .switch input:checked + .track::after { transform: translateX(10px); }
-      .stick { --size: clamp(120px, 36vw, 160px); }
+      .stick { --size: clamp(120px, 36vw, 156px); }
       .controls {
         left: max(12px, env(safe-area-inset-left));
         right: max(12px, env(safe-area-inset-right));
-        bottom: max(7vh, env(safe-area-inset-bottom));
+        bottom: max(6.5vh, env(safe-area-inset-bottom));
       }
+      .poshold-dock { gap: 6px; }
+      .poshold-dock button { min-height: 30px; padding: 0 10px; font-size: 11px; }
       .stick-label { font-size: 11px; }
       #status { bottom: max(8px, env(safe-area-inset-bottom)); }
-      #posholdDiag { top: calc(38% + min(154px, calc((100vw - 24px) * .50))); font-size: 9px; }
-      #posholdBar {
-        top: calc(38% + min(176px, calc((100vw - 24px) * .57)));
-        bottom: auto;
-        max-width: calc(100vw - 20px);
-      }
     }
   </style>
 </head>
@@ -538,20 +551,22 @@
     </header>
     <section class="controls">
       <div class="stick-wrap">
+        <div id="posholdLeftDock" class="poshold-dock" hidden>
+          <button id="phTakeoffBtn" type="button" disabled>一键起飞</button>
+          <button id="phLandBtn" type="button" disabled>一键降落</button>
+        </div>
         <div class="stick" id="leftStick"><div class="knob" id="leftKnob"></div></div>
         <div class="stick-label">油门 · YAW</div>
       </div>
       <div class="stick-wrap">
+        <div id="posholdRightDock" class="poshold-dock" hidden>
+          <button id="phEstopBtn" type="button" disabled>急停</button>
+        </div>
         <div class="stick" id="rightStick"><div class="knob" id="rightKnob"></div></div>
         <div class="stick-label">前后 · 左右</div>
       </div>
     </section>
     <div id="posholdDiag" hidden>ToF:-- | Flow:-- | M:--</div>
-    <div id="posholdBar" hidden>
-      <button id="phTakeoffBtn" type="button" disabled>一键起飞</button>
-      <button id="phLandBtn" type="button" disabled>一键降落</button>
-      <button id="phEstopBtn" type="button" disabled>急停</button>
-    </div>
     <div id="status">触摸摇杆开始控制</div>
   </main>
   <script>
@@ -578,7 +593,8 @@
     const ridOperationStatus = document.getElementById('ridOperationStatus');
     const altitudeHoldStatus = document.getElementById('altitudeHoldStatus');
     const posholdDiag = document.getElementById('posholdDiag');
-    const posholdBar = document.getElementById('posholdBar');
+    const posholdLeftDock = document.getElementById('posholdLeftDock');
+    const posholdRightDock = document.getElementById('posholdRightDock');
     const phTakeoffBtn = document.getElementById('phTakeoffBtn');
     const phLandBtn = document.getElementById('phLandBtn');
     const phEstopBtn = document.getElementById('phEstopBtn');
@@ -637,6 +653,7 @@
     let phSawActiveFlight = false;
     let phSessionFilename = '';
     let phRejectSaveTimer = null;
+    let phTakeoffRetryTimer = null;
     let phLogRows = [];
     let phLastTelemetry = null;
     const PH_LOG_STORAGE_KEY = 'tinyDronePosHoldLastCsv';
@@ -761,6 +778,7 @@
         finishAndSavePhLog('auto_save_prev_session');
       }
       clearTimeout(phRejectSaveTimer);
+      clearTimeout(phTakeoffRetryTimer);
       phSessionFilename = `tiny-drone-${formatTimestampForFile()}.csv`;
       phLogRows = [PH_CSV_HEADER];
       phAutoLogging = true;
@@ -773,12 +791,14 @@
         if (phAutoLogging && !phSavedCurrentSession && !phSawActiveFlight && posholdPhase === 0) {
           finishAndSavePhLog('takeoff_blocked');
         }
-      }, 1500);
+      }, 2300);
     }
 
     function finishAndSavePhLog(finalEvent = '') {
       clearTimeout(phRejectSaveTimer);
+      clearTimeout(phTakeoffRetryTimer);
       phRejectSaveTimer = null;
+      phTakeoffRetryTimer = null;
       if (!phAutoLogging || phSavedCurrentSession) return;
       if (phLastTelemetry && finalEvent) {
         appendPhLogRow(phLastTelemetry, finalEvent);
@@ -792,8 +812,20 @@
 
     function syncPosHoldButtons() {
       const isPosHold = currentFlightMode === 0x02;
-      posholdBar.hidden = !isPosHold;
+      posholdLeftDock.hidden = !isPosHold;
+      posholdRightDock.hidden = !isPosHold;
       posholdDiag.hidden = !(isPosHold && desiredConnected);
+      const carefreeWrap = carefree.closest('.switch');
+      if (isPosHold) {
+        if (carefree.checked) {
+          carefree.checked = false;
+        }
+        carefree.disabled = true;
+        if (carefreeWrap) carefreeWrap.classList.add('disabled');
+      } else {
+        carefree.disabled = false;
+        if (carefreeWrap) carefreeWrap.classList.remove('disabled');
+      }
       if (!isPosHold) return;
       const ready = desiredConnected && controlConnected;
       phTakeoffBtn.disabled = !ready || (posholdPhase !== 0);
@@ -926,6 +958,8 @@
           appendPhLogRow(data, '');
           if (posholdPhase >= 1 && posholdPhase <= 4) {
             phSawActiveFlight = true;
+            clearTimeout(phTakeoffRetryTimer);
+            phTakeoffRetryTimer = null;
           }
           if (data.cmdAck === 2 && !phSawActiveFlight && posholdPhase === 0) {
             finishAndSavePhLog('takeoff_rejected');
@@ -1762,7 +1796,7 @@
       const throttle = enabled && throttleUnlocked &&
         state.throttle >= THROTTLE_SEND_MIN ? state.throttle : 0;
       data.setUint16(controlOffset + 12, throttle, true);
-      data.setUint8(controlOffset + 14, carefree.checked ? 1 : 0);
+      data.setUint8(controlOffset + 14, (!isPosHold && carefree.checked) ? 1 : 0);
       controlWorker.postMessage({
         type: 'control', data: buffer, active: enabled, immediate
       }, [buffer]);
@@ -1867,6 +1901,7 @@
       desiredConnected = false;
       clearTimeout(videoReconnectTimer);
       clearTimeout(phRejectSaveTimer);
+      clearTimeout(phTakeoffRetryTimer);
       clearInterval(batteryPollTimer);
       batteryPollTimer = null;
       batteryPollInFlight = false;
@@ -1918,10 +1953,27 @@
       status.textContent = ok
         ? `已起飞指令，落地后自动保存 ${phSessionFilename}`
         : '一键起飞发送失败';
+      /* Fast automatic retry if first takeoff pulse hit a transient link/sensor warmup. */
+      clearTimeout(phTakeoffRetryTimer);
+      phTakeoffRetryTimer = setTimeout(async () => {
+        phTakeoffRetryTimer = null;
+        if (!desiredConnected || !controlConnected || currentFlightMode !== 0x02) return;
+        if (phSawActiveFlight || posholdPhase !== 0) return;
+        const hardFaults = [2, 3, 4, 5, 6, 13, 14];
+        if (hardFaults.includes(posholdReason)) return;
+        if (phAutoLogging && phLastTelemetry) {
+          appendPhLogRow(phLastTelemetry, 'auto_retry_takeoff');
+        }
+        sendControl(true);
+        await sendPosHoldCmd(1);
+        status.textContent = `首次起飞未就绪，已自动快速重试起飞 (${phSessionFilename})`;
+      }, 320);
     });
 
     phLandBtn.addEventListener('click', async () => {
       if (!desiredConnected || currentFlightMode !== 0x02) return;
+      clearTimeout(phTakeoffRetryTimer);
+      phTakeoffRetryTimer = null;
       clearPosHoldEstopConfirm();
       if (phAutoLogging && phLastTelemetry) appendPhLogRow(phLastTelemetry, 'cmd_land');
       state.throttle = ALT_HOLD_CENTER;
@@ -1938,6 +1990,8 @@
 
     phEstopBtn.addEventListener('click', async () => {
       if (!desiredConnected || currentFlightMode !== 0x02) return;
+      clearTimeout(phTakeoffRetryTimer);
+      phTakeoffRetryTimer = null;
       if (posholdPhase === 5) {
         clearPosHoldEstopConfirm();
         await sendPosHoldCmd(4);
@@ -1997,6 +2051,10 @@
       saveSettings();
     });
     carefree.addEventListener('change', () => {
+      if (currentFlightMode === 0x02) {
+        carefree.checked = false;
+        return;
+      }
       if (carefree.checked) yawLocked.checked = false;
       saveSettings();
     });
@@ -2006,6 +2064,7 @@
     });
     document.getElementById('resetSettings').addEventListener('click', () => {
       applySettings(DEFAULT_SETTINGS);
+      syncPosHoldButtons();
       saveSettings();
       state.yaw = 0;
       status.textContent = '设置已恢复默认值';

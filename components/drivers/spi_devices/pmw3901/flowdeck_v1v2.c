@@ -36,6 +36,7 @@
 #include "sleepus.h"
 #include "config.h"
 #include "stabilizer_types.h"
+#include "crtp_commander.h"
 #include "estimator.h"
 #include "cf_math.h"
 #define DEBUG_MODULE "FLOW"
@@ -99,11 +100,15 @@ static void flowdeckTask(void *param)
 
     while (1) {
 // if task watchdog triggered,flow frequency should set lower
+        if (get_flight_mode() == POSHOLD_MODE) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        } else {
 #if CONFIG_FREERTOS_UNICORE
-        vTaskDelay(10);
+            vTaskDelay(10);
 #else
-        vTaskDelay(5);
+            vTaskDelay(5);
 #endif
+        }
 
         pmw3901ReadMotion(NCS_PIN, &currentMotion);
         uint64_t nowUs = usecTimestamp();
@@ -183,12 +188,20 @@ static void flowdeckTask(void *param)
             flowData.dpixely = (float)accpy;
 #endif
 
-            // Push measurements into the estimator (1:1 Crazyflie dt updated every read).
-            if (!useFlowDisabled && currentMotion.motion == 0xB0) {
+            // Push measurements into the estimator (100 Hz continuous flow in POSHOLD_MODE).
+            const bool posholdZeroFlowValid =
+                (get_flight_mode() == POSHOLD_MODE &&
+                 currentMotion.motion == 0x30U &&
+                 currentMotion.squal >= 25U &&
+                 currentMotion.shutter < 5000U);
+            if (!useFlowDisabled &&
+                (currentMotion.motion == 0xB0U || posholdZeroFlowValid)) {
                 flowData.dt = measuredDt;
-                portENTER_CRITICAL(&flowDiagMux);
-                flowDiag.lastMotionTick = (uint32_t)nowTick;
-                portEXIT_CRITICAL(&flowDiagMux);
+                if (currentMotion.motion == 0xB0U) {
+                    portENTER_CRITICAL(&flowDiagMux);
+                    flowDiag.lastMotionTick = (uint32_t)nowTick;
+                    portEXIT_CRITICAL(&flowDiagMux);
+                }
                 estimatorEnqueueFlow(&flowData);
             }
         } else {

@@ -33,6 +33,7 @@
 void positionControllerInit();
 void positionControllerResetAllPID();
 void positionControllerResetXYPID(void);
+void positionControllerResetPosXYPID(void);
 void positionControllerResetZPID(void);
 void positionControllerRequestVerticalReset(uint16_t takeoverThrust);
 void positionControllerSetVerticalLandingProtection(bool enabled);

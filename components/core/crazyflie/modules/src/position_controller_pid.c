@@ -32,6 +32,7 @@
 #include "log.h"
 #include "param.h"
 #include "pid.h"
+#include "filter.h"
 #include "num.h"
 #include "position_controller.h"
 #include "position_estimator.h"
@@ -89,6 +90,18 @@ static volatile bool verticalDescentThrustLimit = false;
 static bool verticalLandingProtectionApplied = false;
 static uint16_t verticalTakeoverBlendSteps = 0;
 static float verticalTakeoverInitialVelocity = 0.0f;
+static lpf2pData posholdVelDerivFilterX;
+static lpf2pData posholdVelDerivFilterY;
+static bool posholdVelDerivFilterInited = false;
+static bool posholdVelDerivValid = false;
+static float posholdPrevBodyVx = 0.0f;
+static float posholdPrevBodyVy = 0.0f;
+static uint16_t posholdTakeoffRampSteps = 0U;
+
+#define POSHOLD_VEL_DERIV_LPF_HZ 6.0f
+#define POSHOLD_VEL_MEAS_KD      0.75f
+#define POSHOLD_RP_LIMIT_DEG     12.0f
+#define POSHOLD_TAKEOFF_RAMP_STEPS 25U
 
 #define VERTICAL_TAKEOVER_BLEND_STEPS 60U
 
@@ -251,18 +264,25 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       verticalLandingProtectionApplied = false;
     }
 
-    /* 1:1 Crazyflie platform_defaults_cf2.h XY gains in POSHOLD_MODE:
-     * Outer pos: kp=2.0, ki=0.0 (no double-integrator slow circular drift!)
-     * Inner vel: kp=25.0, ki=1.5 with tight iLimit=4.0 deg to trim CG bias fast. */
-    this.pidX.pid.kp = 2.0f;
+    /* Tuned for Tiny-Drone camera airframe (identified ~220 ms attitude lag):
+     * - Outer pos: kp=1.25, ki=0.0 (eliminates 0.8 Hz pendulum limit cycle & circular drift)
+     * - Inner vel: kp=14.5, ki=1.0 (iLimit=4.0 deg) + 6 Hz derivative-on-measurement kd=0.75 */
+    if (!posholdVelDerivFilterInited) {
+      lpf2pInit(&posholdVelDerivFilterX, POSITION_RATE, POSHOLD_VEL_DERIV_LPF_HZ);
+      lpf2pInit(&posholdVelDerivFilterY, POSITION_RATE, POSHOLD_VEL_DERIV_LPF_HZ);
+      posholdVelDerivFilterInited = true;
+    }
+    this.pidX.pid.kp = 1.25f;
     this.pidX.pid.ki = 0.0f;
-    this.pidY.pid.kp = 2.0f;
+    this.pidY.pid.kp = 1.25f;
     this.pidY.pid.ki = 0.0f;
-    this.pidVX.pid.kp = 25.0f;
-    this.pidVX.pid.ki = 1.5f;
+    this.pidVX.pid.kp = 14.5f;
+    this.pidVX.pid.ki = 1.0f;
+    this.pidVX.pid.kd = 0.0f;
     this.pidVX.pid.iLimit = 4.0f;
-    this.pidVY.pid.kp = 25.0f;
-    this.pidVY.pid.ki = 1.5f;
+    this.pidVY.pid.kp = 14.5f;
+    this.pidVY.pid.ki = 1.0f;
+    this.pidVY.pid.kd = 0.0f;
     this.pidVY.pid.iLimit = 4.0f;
 
     this.pidX.pid.outputLimit = xyVelMax * velMaxOverhead;
@@ -300,18 +320,41 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       setpoint_velocity.z = runPid(state->position.z, &this.pidZ, setpoint->position.z, DT);
     }
 
-    this.pidVX.pid.outputLimit = rpLimit * rpLimitOverhead;
-    this.pidVY.pid.outputLimit = rpLimit * rpLimitOverhead;
+    this.pidVX.pid.outputLimit = POSHOLD_RP_LIMIT_DEG * rpLimitOverhead;
+    this.pidVY.pid.outputLimit = POSHOLD_RP_LIMIT_DEG * rpLimitOverhead;
     this.pidVZ.pid.outputLimit = (UINT16_MAX / 2 / thrustScale);
 
     float state_body_vx = state->velocity.x * cosyaw + state->velocity.y * sinyaw;
     float state_body_vy = -state->velocity.x * sinyaw + state->velocity.y * cosyaw;
 
-    attitude->pitch = -runPid(state_body_vx, &this.pidVX, setpoint_velocity.x, DT);
-    attitude->roll  = -runPid(state_body_vy, &this.pidVY, setpoint_velocity.y, DT);
+    float dvxFilt = 0.0f;
+    float dvyFilt = 0.0f;
+    if (posholdVelDerivValid && isfinite(state_body_vx) && isfinite(state_body_vy)) {
+      const float rawDvx = constrain((state_body_vx - posholdPrevBodyVx) / DT, -6.0f, 6.0f);
+      const float rawDvy = constrain((state_body_vy - posholdPrevBodyVy) / DT, -6.0f, 6.0f);
+      dvxFilt = lpf2pApply(&posholdVelDerivFilterX, rawDvx);
+      dvyFilt = lpf2pApply(&posholdVelDerivFilterY, rawDvy);
+      if (!isfinite(dvxFilt)) dvxFilt = 0.0f;
+      if (!isfinite(dvyFilt)) dvyFilt = 0.0f;
+    } else {
+      lpf2pInit(&posholdVelDerivFilterX, POSITION_RATE, POSHOLD_VEL_DERIV_LPF_HZ);
+      lpf2pInit(&posholdVelDerivFilterY, POSITION_RATE, POSHOLD_VEL_DERIV_LPF_HZ);
+      posholdVelDerivFilterInited = true;
+      posholdVelDerivValid = true;
+    }
+    posholdPrevBodyVx = state_body_vx;
+    posholdPrevBodyVy = state_body_vy;
 
-    attitude->roll  = constrain(attitude->roll,  -rpLimit, rpLimit);
-    attitude->pitch = constrain(attitude->pitch, -rpLimit, rpLimit);
+    const float vxOut = runPid(state_body_vx, &this.pidVX, setpoint_velocity.x, DT) -
+                        POSHOLD_VEL_MEAS_KD * dvxFilt;
+    const float vyOut = runPid(state_body_vy, &this.pidVY, setpoint_velocity.y, DT) -
+                        POSHOLD_VEL_MEAS_KD * dvyFilt;
+
+    attitude->pitch = -vxOut;
+    attitude->roll  = -vyOut;
+
+    attitude->roll  = constrain(attitude->roll,  -POSHOLD_RP_LIMIT_DEG, POSHOLD_RP_LIMIT_DEG);
+    attitude->pitch = constrain(attitude->pitch, -POSHOLD_RP_LIMIT_DEG, POSHOLD_RP_LIMIT_DEG);
 
     float thrustRaw = runPid(state->velocity.z, &this.pidVZ, setpoint_velocity.z, DT);
     float commandedThrust = thrustRaw * thrustScale + (float)getActiveThrustBase();
@@ -322,6 +365,17 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       commandedThrust = (float)UINT16_MAX;
     }
     *thrust = commandedThrust;
+
+    if (posholdTakeoffRampSteps > 0U && !verticalLandingProtection) {
+      const float progress =
+          (float)(POSHOLD_TAKEOFF_RAMP_STEPS + 1U - posholdTakeoffRampSteps) /
+          (float)POSHOLD_TAKEOFF_RAMP_STEPS;
+      const float rampCeiling = 24000.0f + progress * (50000.0f - 24000.0f);
+      if (*thrust > rampCeiling) {
+        *thrust = rampCeiling;
+      }
+      posholdTakeoffRampSteps--;
+    }
 
     if (verticalLandingProtection) {
       uint16_t landingThrustCeiling = getActiveThrustBase();
@@ -513,18 +567,28 @@ void velocityController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
   }
 }
 
+void positionControllerResetPosXYPID(void)
+{
+  pidReset(&this.pidX.pid);
+  pidReset(&this.pidY.pid);
+}
+
 void positionControllerResetXYPID(void)
 {
   pidReset(&this.pidX.pid);
   pidReset(&this.pidY.pid);
   pidReset(&this.pidVX.pid);
   pidReset(&this.pidVY.pid);
+  posholdVelDerivValid = false;
 }
 
 void positionControllerResetZPID(void)
 {
   pidReset(&this.pidZ.pid);
   pidReset(&this.pidVZ.pid);
+  if (get_flight_mode() == POSHOLD_MODE) {
+    posholdTakeoffRampSteps = POSHOLD_TAKEOFF_RAMP_STEPS;
+  }
 }
 
 void positionControllerResetAllPID()
@@ -539,6 +603,8 @@ void positionControllerResetAllPID()
   baroHeightHoldActive = false;
   verticalLandingProtectionApplied = false;
   verticalDescentThrustLimit = false;
+  posholdVelDerivValid = false;
+  posholdTakeoffRampSteps = 0U;
 }
 
 LOG_GROUP_START(posCtl)
