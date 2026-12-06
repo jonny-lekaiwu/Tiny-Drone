@@ -23,12 +23,23 @@
 #ifndef _ZRANGER2_H_
 #define _ZRANGER2_H_
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "stabilizer_types.h"
 //#include "deck_core.h"
+
+typedef struct {
+  uint32_t lastPollTick;
+  uint32_t lastValidTick;
+  int16_t  rawRangeMm;
+  uint8_t  rawStatus;
+  bool     measurementOk;
+} zranger2_diag_t;
 
 void zRanger2Init(void);
 
 bool zRanger2Test(void);
 void zRanger2Task(void* arg);
+void zRanger2GetDiag(zranger2_diag_t *out);
 
 #endif /* _ZRANGER2_H_ */

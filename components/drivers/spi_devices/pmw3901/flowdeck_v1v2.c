@@ -29,6 +29,7 @@
 #include "freertos/task.h"
 
 #include "pmw3901.h"
+#include "flowdeck_v1v2.h"
 #include "system.h"
 #include "log.h"
 #include "param.h"
@@ -64,12 +65,24 @@ static bool isInit1 = false;
 static bool isInit2 = false;
 
 motionBurst_t currentMotion;
+static portMUX_TYPE flowDiagMux = portMUX_INITIALIZER_UNLOCKED;
+static flowdeck_diag_t flowDiag;
+
+void flowdeckGetDiag(flowdeck_diag_t *out)
+{
+    if (!out) {
+        return;
+    }
+    portENTER_CRITICAL(&flowDiagMux);
+    *out = flowDiag;
+    portEXIT_CRITICAL(&flowDiagMux);
+}
 
 // Disables pushing the flow measurement in the EKF
 static bool useFlowDisabled = false;
 
-// Turn on adaptive standard deviation for the kalman filter
-static bool useAdaptiveStd = true;
+// Turn on adaptive standard deviation for the kalman filter (1:1 Crazyflie default: false, fixed 2.0f)
+static bool useAdaptiveStd = false;
 
 // Set standard deviation flow 
 // (will not work if useAdaptiveStd is on)
@@ -93,6 +106,21 @@ static void flowdeckTask(void *param)
 #endif
 
         pmw3901ReadMotion(NCS_PIN, &currentMotion);
+        uint64_t nowUs = usecTimestamp();
+        float measuredDt = (float)(nowUs - lastTime) / 1000000.0f;
+        lastTime = nowUs;
+        if (measuredDt < 0.001f) measuredDt = 0.005f;
+        if (measuredDt > 0.050f) measuredDt = 0.050f;
+        TickType_t nowTick = xTaskGetTickCount();
+
+        portENTER_CRITICAL(&flowDiagMux);
+        flowDiag.lastPollTick = (uint32_t)nowTick;
+        flowDiag.motion = currentMotion.motion;
+        flowDiag.squal = currentMotion.squal;
+        flowDiag.shutter = currentMotion.shutter;
+        flowDiag.deltaX = currentMotion.deltaX;
+        flowDiag.deltaY = currentMotion.deltaY;
+        portEXIT_CRITICAL(&flowDiagMux);
 
         // Flip motion information to comply with sensor mounting
         // (might need to be changed if mounted differently)
@@ -155,10 +183,12 @@ static void flowdeckTask(void *param)
             flowData.dpixely = (float)accpy;
 #endif
 
-            // Push measurements into the estimator
+            // Push measurements into the estimator (1:1 Crazyflie dt updated every read).
             if (!useFlowDisabled && currentMotion.motion == 0xB0) {
-                flowData.dt = (float)(usecTimestamp()-lastTime)/1000000.0f;
-                lastTime = usecTimestamp();
+                flowData.dt = measuredDt;
+                portENTER_CRITICAL(&flowDiagMux);
+                flowDiag.lastMotionTick = (uint32_t)nowTick;
+                portEXIT_CRITICAL(&flowDiagMux);
                 estimatorEnqueueFlow(&flowData);
             }
         } else {
@@ -208,10 +238,13 @@ void flowdeck2Init()
     // const DeckDriver *zRanger = deckFindDriverByName("bcZRanger2");
     // zRanger->init(NULL);
 
-    if (pmw3901Init(NCS_PIN)) {
-        xTaskCreate(flowdeckTask, FLOW_TASK_NAME, FLOW_TASK_STACKSIZE, NULL, FLOW_TASK_PRI, NULL);
-
-        isInit2 = true;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (pmw3901Init(NCS_PIN)) {
+            xTaskCreate(flowdeckTask, FLOW_TASK_NAME, FLOW_TASK_STACKSIZE, NULL, FLOW_TASK_PRI, NULL);
+            isInit2 = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
 }
 

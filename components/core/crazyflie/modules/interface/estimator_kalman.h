@@ -84,5 +84,8 @@ void estimatorKalmanGetEstimatedPos(point_t* pos);
  * Copies 9 floats representing the current state rotation matrix
  */
 void estimatorKalmanGetEstimatedRot(float * rotationMatrix);
+uint32_t estimatorKalmanGetLastTofTick(void);
+uint32_t estimatorKalmanGetLastFlowTick(void);
+void estimatorKalmanRequestXYReset(void);
 
 #endif // __ESTIMATOR_KALMAN_H__

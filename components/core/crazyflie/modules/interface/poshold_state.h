@@ -1,0 +1,160 @@
+#ifndef POSHOLD_STATE_H_
+#define POSHOLD_STATE_H_
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "stabilizer_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+  POSHOLD_PHASE_GROUND  = 0,
+  POSHOLD_PHASE_SPINUP  = 1,
+  POSHOLD_PHASE_TAKEOFF = 2,
+  POSHOLD_PHASE_HOVER   = 3,
+  POSHOLD_PHASE_LANDING = 4,
+  POSHOLD_PHASE_ESTOP   = 5,
+} poshold_phase_t;
+
+typedef enum {
+  POSHOLD_REASON_NONE            = 0,
+  POSHOLD_REASON_WRONG_MODE      = 1,
+  POSHOLD_REASON_ESTOP           = 2,
+  POSHOLD_REASON_TUMBLED         = 3,
+  POSHOLD_REASON_MOTORS_LOCKED   = 4,
+  POSHOLD_REASON_LOW_BATTERY     = 5,
+  POSHOLD_REASON_TILT_EXCESSIVE  = 6,
+  POSHOLD_REASON_TOF_STALE       = 7,
+  POSHOLD_REASON_FLOW_STALE      = 8,
+  POSHOLD_REASON_TAKEOFF_TIMEOUT = 9,
+  POSHOLD_REASON_MANUAL_LAND     = 10,
+  POSHOLD_REASON_LINK_LOST       = 11,
+  POSHOLD_REASON_LANDED          = 12,
+  POSHOLD_REASON_TOF_DEAD        = 13,
+  POSHOLD_REASON_TOF_TOO_HIGH    = 14,
+} poshold_reason_t;
+
+typedef enum {
+  POSHOLD_CMD_NONE        = 0,
+  POSHOLD_CMD_TAKEOFF     = 1,
+  POSHOLD_CMD_LAND        = 2,
+  POSHOLD_CMD_ESTOP       = 3,
+  POSHOLD_CMD_CLEAR_ESTOP = 4,
+} poshold_cmd_t;
+
+typedef struct {
+  float    climbNorm;       /* [-1, +1], left stick vertical (0 = hold height) */
+  float    yawRateDegS;     /* deg/s, left stick horizontal */
+  float    bodyVxNorm;      /* [-1, +1], right stick forward/back (+forward) */
+  float    bodyVyNorm;      /* [-1, +1], right stick left/right (+left) */
+  bool     inPosHoldMode;
+  bool     motorsLocked;
+  bool     tumbled;
+  bool     batteryCritical;
+  bool     tofAlive;        /* VL53L1X I2C polling alive within 400 ms */
+  bool     tofValidFresh;   /* VL53L1X RANGE_VALID within 400 ms (used airborne) */
+  bool     tofEkfFresh;     /* EKF received ToF (valid or ground near-field) within 400 ms */
+  float    tofHeightM;      /* downward ToF range in meters (0.0 m valid on ground) */
+  int16_t  tofRawMm;        /* signed raw VL53L1X RangeMilliMeter */
+  uint8_t  tofRawStatus;    /* raw VL53L1X RangeStatus */
+  bool     flowAlive;       /* PMW3901 SPI polling alive within 400 ms */
+  bool     flowMotionFresh; /* PMW3901 motion==0xB0 within 500 ms (diagnostic) */
+  uint32_t linkAgeMs;       /* elapsed ms since last valid control packet */
+} poshold_input_t;
+
+typedef struct {
+  poshold_phase_t  phase;
+  poshold_reason_t reason;
+  uint32_t         phaseStartMs;
+  uint32_t         lastUpdateMs;
+  uint32_t         touchdownStartMs;
+  uint32_t         nearGroundDescendStartMs;
+  uint32_t         xyBrakeStartMs;
+
+  float            groundZ;
+  float            takeoffTargetZ;
+  float            targetZ;
+  float            holdX;
+  float            holdY;
+
+  bool             xyLocked;
+  bool             xyMoving;
+  bool             xyBraking;
+  bool             landingProtection;
+  bool             spinupActive;
+} poshold_state_t;
+
+typedef struct {
+  uint32_t uptimeMs;
+  uint8_t  flightMode;
+  uint8_t  phase;
+  uint8_t  reason;
+  float    targetX;
+  float    targetY;
+  float    targetZ;
+  float    estX;
+  float    estY;
+  float    estZ;
+  float    estVx;
+  float    estVy;
+  float    estVz;
+  float    roll;
+  float    pitch;
+  float    yaw;
+  float    cmdThrust;
+  float    cmdRoll;
+  float    cmdPitch;
+  float    cmdYaw;
+  uint16_t m1;
+  uint16_t m2;
+  uint16_t m3;
+  uint16_t m4;
+  uint16_t tofMm;
+  int16_t  tofRawMm;
+  uint8_t  tofRawStatus;
+  uint8_t  tofOk;
+  uint16_t tofPollAgeMs;
+  uint16_t tofValidAgeMs;
+  uint16_t tofEkfAgeMs;
+  uint8_t  flowMotion;
+  uint8_t  flowSqual;
+  uint16_t flowShutter;
+  int16_t  flowDx;
+  int16_t  flowDy;
+  uint16_t flowPollAgeMs;
+  uint16_t flowMotionAgeMs;
+  float    batteryV;
+  uint16_t linkAgeMs;
+} poshold_log_sample_t;
+
+void posholdStateInit(poshold_state_t *ctx);
+
+void posholdStateStep(poshold_state_t *ctx,
+                      setpoint_t *setpoint,
+                      const state_t *state,
+                      const poshold_input_t *input,
+                      poshold_cmd_t cmd,
+                      uint32_t nowMs);
+
+const char *posholdPhaseName(poshold_phase_t phase);
+const char *posholdReasonName(poshold_reason_t reason);
+
+/* Global POSHOLD runtime hooks used only when flight_mode == POSHOLD_MODE. */
+void posholdRuntimeReset(void);
+bool posholdRuntimeRequestCommand(poshold_cmd_t cmd);
+bool posholdRuntimeIsSpinupActive(void);
+bool posholdRuntimeIsLandingProtectionActive(void);
+poshold_phase_t posholdRuntimeGetPhase(void);
+poshold_reason_t posholdRuntimeGetReason(void);
+float posholdRuntimeGetTargetZ(void);
+void posholdRuntimeGetLatestSample(poshold_log_sample_t *out);
+uint32_t posholdRuntimeGetRingLogCount(void);
+bool posholdRuntimeGetRingLogEntry(uint32_t indexFromOldest, poshold_log_sample_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* POSHOLD_STATE_H_ */

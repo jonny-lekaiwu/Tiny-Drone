@@ -465,6 +465,7 @@ static float measuredNX;
 static float measuredNY;
 #include "FreeRTOS.h"
 #include "task.h"
+#include "crtp_commander.h"
 void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *flow, const Axis3f *gyro)
 {
   uint32_t now = xTaskGetTickCount();
@@ -472,10 +473,11 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   // Inclusion of flow measurements in the EKF done by two scalar updates
 
   // ~~~ Camera constants ~~~
-  // The angle of aperture is guessed from the raw data register and thankfully look to be symmetric
-  float Npix = 30.0;                      // [pixels] (same in x and y)
-  //float thetapix = DEG_TO_RAD * 4.0f;     // [rad]    (same in x and y)
-  float thetapix = DEG_TO_RAD * 4.2f;
+  // 1:1 Crazyflie mm_flow.c constants in POSHOLD_MODE (35 px, 42 deg FOV, 0.10 sub-pixel scale, 1.0x gyro)
+  const bool cf2Flow = (get_flight_mode() == POSHOLD_MODE);
+  float flowRes = cf2Flow ? 0.10f : 1.0f;
+  float Npix = cf2Flow ? 35.0f : 30.0f;
+  float thetapix = cf2Flow ? 0.71674f : (DEG_TO_RAD * 4.2f);
   //~~~ Body rates ~~~
   // TODO check if this is feasible or if some filtering has to be done
   float omegax_b = gyro->x * DEG_TO_RAD;
@@ -506,12 +508,11 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   }
 
   // ~~~ X velocity prediction and update ~~~
-  // predics the number of accumulated pixels in the x-direction
-  float omegaFactor = 1.25f;
+  float omegaFactor = cf2Flow ? 1.0f : 1.25f;
   float hx[KC_STATE_DIM] = {0};
   xtensa_matrix_instance_f32 Hx = {1, KC_STATE_DIM, hx};
   predictedNX = (flow->dt * Npix / thetapix ) * ((dx_g * this->R[2][2] / z_g) - omegaFactor * omegay_b);
-  measuredNX = flow->dpixelx;
+  measuredNX = flow->dpixelx * flowRes;
 
   // derive measurement equation with respect to dx (and z?)
   hx[KC_STATE_Z] = (Npix * flow->dt / thetapix) * ((this->R[2][2] * dx_g) / (-z_g * z_g));
@@ -530,20 +531,20 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
    #endif
 
   //First update
-  scalarUpdate(this, &Hx, measuredNX-predictedNX, flow->stdDevX);
+  scalarUpdate(this, &Hx, measuredNX-predictedNX, flow->stdDevX * flowRes);
 
   // ~~~ Y velocity prediction and update ~~~
   float hy[KC_STATE_DIM] = {0};
   xtensa_matrix_instance_f32 Hy = {1, KC_STATE_DIM, hy};
   predictedNY = (flow->dt * Npix / thetapix ) * ((dy_g * this->R[2][2] / z_g) + omegaFactor * omegax_b);
-  measuredNY = flow->dpixely;
+  measuredNY = flow->dpixely * flowRes;
 
   // derive measurement equation with respect to dy (and z?)
   hy[KC_STATE_Z] = (Npix * flow->dt / thetapix) * ((this->R[2][2] * dy_g) / (-z_g * z_g));
   hy[KC_STATE_PY] = (Npix * flow->dt / thetapix) * (this->R[2][2] / z_g);
 
   // Second update
-  scalarUpdate(this, &Hy, measuredNY-predictedNY, flow->stdDevY);
+  scalarUpdate(this, &Hy, measuredNY-predictedNY, flow->stdDevY * flowRes);
 }
 
 

@@ -34,6 +34,7 @@
 #include "log.h"
 #include "param.h"
 #include "range.h"
+#include "crtp_commander.h"
 #include "i2cdev.h"
 #include "zranger2.h"
 #include "vl53l1x.h"
@@ -55,6 +56,18 @@ static uint16_t range_last = 0;
 static bool isInit;
 
 static VL53L1_Dev_t dev;
+static portMUX_TYPE zranger2DiagMux = portMUX_INITIALIZER_UNLOCKED;
+static zranger2_diag_t zranger2Diag;
+
+void zRanger2GetDiag(zranger2_diag_t *out)
+{
+  if (!out) {
+    return;
+  }
+  portENTER_CRITICAL(&zranger2DiagMux);
+  *out = zranger2Diag;
+  portEXIT_CRITICAL(&zranger2DiagMux);
+}
 
 static bool zRanger2GetMeasurementAndRestart(
     VL53L1_Dev_t *dev,
@@ -134,18 +147,41 @@ void zRanger2Task(void* arg)
 
     VL53L1_RangingMeasurementData_t rangingData;
     bool measurementOk = zRanger2GetMeasurementAndRestart(&dev, &rangingData);
-    range_last = rangingData.RangeMilliMeter;
+    int16_t rawMm = rangingData.RangeMilliMeter;
+    range_last = (rawMm > 0) ? (uint16_t)rawMm : 0U;
+    TickType_t nowTick = xTaskGetTickCount();
+
+    const bool strictValid = measurementOk &&
+        rangingData.RangeStatus == VL53L1_RANGESTATUS_RANGE_VALID &&
+        rawMm > 0 &&
+        rawMm < RANGE_OUTLIER_LIMIT;
+
+    portENTER_CRITICAL(&zranger2DiagMux);
+    zranger2Diag.rawRangeMm = rawMm;
+    zranger2Diag.rawStatus = rangingData.RangeStatus;
+    zranger2Diag.measurementOk = measurementOk;
+    if (measurementOk) {
+      zranger2Diag.lastPollTick = (uint32_t)nowTick;
+    }
+    if (strictValid) {
+      zranger2Diag.lastValidTick = (uint32_t)nowTick;
+    }
+    portEXIT_CRITICAL(&zranger2DiagMux);
 
     // Publish and enqueue only valid measurements. Invalid samples must not
     // overwrite the last usable height exposed through rangeGet().
-    if (measurementOk &&
-        rangingData.RangeStatus == VL53L1_RANGESTATUS_RANGE_VALID &&
-        range_last > 0 &&
-        range_last < RANGE_OUTLIER_LIMIT) {
+    if (strictValid) {
       rangeSet(rangeDown, range_last / 1000.0f);
       float distance = (float)range_last * 0.001f; // Scale from [mm] to [m]
       float stdDev = expStdA * (1.0f  + expf( expCoeff * (distance - expPointA)));
-      rangeEnqueueDownRangeInEstimator(distance, stdDev, xTaskGetTickCount());
+      rangeEnqueueDownRangeInEstimator(distance, stdDev, nowTick);
+    } else if (get_flight_mode() == POSHOLD_MODE &&
+               measurementOk &&
+               rawMm >= -60 && rawMm <= 60) {
+      /* POSHOLD-only near-field ground anchor (matches Crazyflie zranger2). */
+      float distance = (float)range_last * 0.001f;
+      rangeSet(rangeDown, distance);
+      rangeEnqueueDownRangeInEstimator(distance, 0.03f, nowTick);
     }
   }
 }

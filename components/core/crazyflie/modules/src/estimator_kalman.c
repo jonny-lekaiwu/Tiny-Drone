@@ -234,6 +234,9 @@ static uint32_t baroAccumulatorCount;
 static bool quadIsFlying = false;
 static uint32_t lastFlightCmd;
 static uint32_t takeoffTime;
+static volatile uint32_t lastTofUpdateTick = 0;
+static volatile uint32_t lastFlowUpdateTick = 0;
+static volatile bool resetXYRequested = false;
 
 // Data used to enable the task and stabilizer loop to run with minimal locking
 static state_t taskEstimatorState; // The estimator state produced by the task, copied to the stabilzer when needed.
@@ -511,6 +514,14 @@ static bool predictStateForward(uint32_t osTick, float dt) {
   }
   quadIsFlying = (osTick-lastFlightCmd) < IN_FLIGHT_TIME_THRESHOLD;
 
+  if (resetXYRequested) {
+    resetXYRequested = false;
+    coreData.S[KC_STATE_X] = 0.0f;
+    coreData.S[KC_STATE_Y] = 0.0f;
+    coreData.S[KC_STATE_PX] = 0.0f;
+    coreData.S[KC_STATE_PY] = 0.0f;
+  }
+
   kalmanCorePredict(&coreData, thrustAverage, &accAverage, &gyroAverage, dt, quadIsFlying);
 
   return true;
@@ -528,6 +539,7 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
   while (stateEstimatorHasTOFPacket(&tof))
   {
     kalmanCoreUpdateWithTof(&coreData, &tof);
+    lastTofUpdateTick = xTaskGetTickCount();
     doneUpdate = true;
   }
 
@@ -577,6 +589,7 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
   while (stateEstimatorHasFlowPacket(&flow))
   {
     kalmanCoreUpdateWithFlow(&coreData, &flow, gyro);
+    lastFlowUpdateTick = xTaskGetTickCount();
     doneUpdate = true;
   }
 
@@ -612,6 +625,23 @@ void estimatorKalmanInit(void) {
   xSemaphoreGive(dataMutex);
 
   kalmanCoreInit(&coreData);
+  lastTofUpdateTick = 0;
+  lastFlowUpdateTick = 0;
+}
+
+uint32_t estimatorKalmanGetLastTofTick(void)
+{
+  return lastTofUpdateTick;
+}
+
+uint32_t estimatorKalmanGetLastFlowTick(void)
+{
+  return lastFlowUpdateTick;
+}
+
+void estimatorKalmanRequestXYReset(void)
+{
+  resetXYRequested = true;
 }
 
 static bool appendMeasurement(xQueueHandle queue, void *measurement)

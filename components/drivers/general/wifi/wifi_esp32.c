@@ -23,6 +23,7 @@
 #include "queuemonitor.h"
 #include "wifi_esp32.h"
 #include "crtp_commander.h"
+#include "poshold_state.h"
 #include "pm_esplane.h"
 #include "remote_id.h"
 #include "web_ota.h"
@@ -149,6 +150,122 @@ typedef struct __attribute__((packed))
     uint8_t carefree;
 } web_control_packet_t;
 
+#define WEB_POSHOLD_WS_MAGIC 0x4C485054UL /* "TPHL" little-endian */
+
+typedef struct __attribute__((packed))
+{
+    uint32_t magic;
+    uint32_t uptimeMs;
+    uint8_t flightMode;
+    uint8_t phase;
+    uint8_t reason;
+    uint8_t ridState;
+    uint8_t altitudeHolding;
+    uint8_t tofRawStatus;
+    uint8_t tofOk;
+    uint8_t flowMotion;
+    uint8_t flowSqual;
+    uint8_t cmdAck;
+    uint16_t m1;
+    uint16_t m2;
+    uint16_t m3;
+    uint16_t m4;
+    uint16_t tofMm;
+    int16_t tofRawMm;
+    uint16_t tofPollAgeMs;
+    uint16_t tofValidAgeMs;
+    uint16_t tofEkfAgeMs;
+    uint16_t flowShutter;
+    int16_t flowDx;
+    int16_t flowDy;
+    uint16_t flowPollAgeMs;
+    uint16_t flowMotionAgeMs;
+    uint16_t linkAgeMs;
+    float batteryV;
+    float relativeHeightM;
+    float targetX;
+    float targetY;
+    float targetZ;
+    float estX;
+    float estY;
+    float estZ;
+    float estVx;
+    float estVy;
+    float estVz;
+    float roll;
+    float pitch;
+    float yaw;
+    float cmdThrust;
+    float cmdRoll;
+    float cmdPitch;
+    float cmdYaw;
+} web_poshold_ws_telemetry_t;
+
+_Static_assert(sizeof(web_poshold_ws_telemetry_t) == 120U,
+               "web_poshold_ws_telemetry_t must be 120 bytes");
+
+static inline float finite_or_zero(float v)
+{
+    return isfinite(v) ? v : 0.0f;
+}
+
+static void web_fill_poshold_ws_telemetry(web_poshold_ws_telemetry_t *pkt,
+                                          uint8_t cmdAck)
+{
+    float relativeHeightM = 0.0f;
+    const uint8_t flightMode =
+        (uint8_t)crtpCommanderRpytGetFlightTelemetry(&relativeHeightM);
+    poshold_log_sample_t s = {0};
+    posholdRuntimeGetLatestSample(&s);
+
+    memset(pkt, 0, sizeof(*pkt));
+    pkt->magic = WEB_POSHOLD_WS_MAGIC;
+    pkt->uptimeMs = s.uptimeMs;
+    pkt->flightMode = flightMode;
+    pkt->phase = s.phase;
+    pkt->reason = s.reason;
+    pkt->ridState = remoteIdGetOperationState();
+    pkt->altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive() ? 1U : 0U;
+    pkt->tofRawStatus = s.tofRawStatus;
+    pkt->tofOk = s.tofOk;
+    pkt->flowMotion = s.flowMotion;
+    pkt->flowSqual = s.flowSqual;
+    pkt->cmdAck = cmdAck;
+    pkt->m1 = s.m1;
+    pkt->m2 = s.m2;
+    pkt->m3 = s.m3;
+    pkt->m4 = s.m4;
+    pkt->tofMm = s.tofMm;
+    pkt->tofRawMm = s.tofRawMm;
+    pkt->tofPollAgeMs = s.tofPollAgeMs;
+    pkt->tofValidAgeMs = s.tofValidAgeMs;
+    pkt->tofEkfAgeMs = s.tofEkfAgeMs;
+    pkt->flowShutter = s.flowShutter;
+    pkt->flowDx = s.flowDx;
+    pkt->flowDy = s.flowDy;
+    pkt->flowPollAgeMs = s.flowPollAgeMs;
+    pkt->flowMotionAgeMs = s.flowMotionAgeMs;
+    pkt->linkAgeMs = s.linkAgeMs;
+    pkt->batteryV = finite_or_zero(pmGetBatteryVoltage());
+    pkt->relativeHeightM = finite_or_zero(relativeHeightM);
+    pkt->targetX = finite_or_zero(s.targetX);
+    pkt->targetY = finite_or_zero(s.targetY);
+    pkt->targetZ = finite_or_zero(s.targetZ);
+    pkt->estX = finite_or_zero(s.estX);
+    pkt->estY = finite_or_zero(s.estY);
+    pkt->estZ = finite_or_zero(s.estZ);
+    pkt->estVx = finite_or_zero(s.estVx);
+    pkt->estVy = finite_or_zero(s.estVy);
+    pkt->estVz = finite_or_zero(s.estVz);
+    pkt->roll = finite_or_zero(s.roll);
+    pkt->pitch = finite_or_zero(s.pitch);
+    pkt->yaw = finite_or_zero(s.yaw);
+    pkt->cmdThrust = finite_or_zero(s.cmdThrust);
+    pkt->cmdRoll = finite_or_zero(s.cmdRoll);
+    pkt->cmdPitch = finite_or_zero(s.cmdPitch);
+    pkt->cmdYaw = finite_or_zero(s.cmdYaw);
+}
+
 #if (WIFI_WEB_COMBINED_WS_ENABLE || WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE) && CONFIG_USING_CAMERA
 #define WEB_WS_PACKET_MAGIC      0x44575654UL /* "TWVD" little-endian */
 /* Keep one combined WebSocket message close to the existing UDP video
@@ -215,7 +332,8 @@ static esp_err_t web_remote_page_handler(httpd_req_t *req)
     }
 #endif
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
+    httpd_resp_set_hdr(req, "Pragma", "no-cache");
     return httpd_resp_send(req,
                            (const char *)web_remote_html_start,
                            web_remote_html_end - web_remote_html_start);
@@ -258,8 +376,9 @@ static esp_err_t web_features_handler(httpd_req_t *req)
     const char *ws_video = "false";
 #endif
     snprintf(response, sizeof(response),
-             "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\"}",
-             camera, ws_video, CONFIG_FIRMWARE_VERSION);
+             "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\",\"flightMode\":%u}",
+             camera, ws_video, CONFIG_FIRMWARE_VERSION,
+             (unsigned int)get_flight_mode());
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
@@ -276,18 +395,109 @@ static esp_err_t web_battery_handler(httpd_req_t *req)
 
 static esp_err_t web_telemetry_handler(httpd_req_t *req)
 {
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0 && qlen < 64)
+    {
+        char qbuf[64] = {0};
+        if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK &&
+            strstr(qbuf, "log=1") != NULL)
+        {
+            static const char csvHeader[] =
+                "uptime_ms,mode,phase,reason,tgt_x,tgt_y,tgt_z,"
+                "est_x,est_y,est_z,est_vx,est_vy,est_vz,roll,pitch,yaw,"
+                "cmd_thrust,cmd_roll,cmd_pitch,cmd_yaw,m1,m2,m3,m4,"
+                "tof_mm,tof_raw_mm,tof_status,tof_ok,tof_poll_ms,tof_valid_ms,tof_ekf_ms,"
+                "flow_mot,flow_squal,flow_shutter,flow_dx,flow_dy,flow_poll_ms,flow_mot_ms,"
+                "battery_v,link_age_ms\n";
+            httpd_resp_set_type(req, "text/csv; charset=utf-8");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            httpd_resp_set_hdr(req, "Content-Disposition",
+                               "attachment; filename=\"tiny-drone-fc20hz.csv\"");
+            esp_err_t err = httpd_resp_send_chunk(req, csvHeader, sizeof(csvHeader) - 1U);
+            uint32_t total = posholdRuntimeGetRingLogCount();
+            char row[288];
+            for (uint32_t i = 0; err == ESP_OK && i < total; i++)
+            {
+                poshold_log_sample_t s;
+                if (!posholdRuntimeGetRingLogEntry(i, &s))
+                {
+                    break;
+                }
+                int n = snprintf(
+                    row, sizeof(row),
+                    "%lu,%u,%u,%u,%.3f,%.3f,%.3f,"
+                    "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,"
+                    "%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%u,"
+                    "%u,%d,%u,%u,%u,%u,%u,"
+                    "0x%02X,%u,%u,%d,%d,%u,%u,%.3f,%u\n",
+                    (unsigned long)s.uptimeMs, (unsigned)s.flightMode,
+                    (unsigned)s.phase, (unsigned)s.reason,
+                    (double)finite_or_zero(s.targetX), (double)finite_or_zero(s.targetY), (double)finite_or_zero(s.targetZ),
+                    (double)finite_or_zero(s.estX), (double)finite_or_zero(s.estY), (double)finite_or_zero(s.estZ),
+                    (double)finite_or_zero(s.estVx), (double)finite_or_zero(s.estVy), (double)finite_or_zero(s.estVz),
+                    (double)finite_or_zero(s.roll), (double)finite_or_zero(s.pitch), (double)finite_or_zero(s.yaw),
+                    (double)finite_or_zero(s.cmdThrust), (double)finite_or_zero(s.cmdRoll),
+                    (double)finite_or_zero(s.cmdPitch), (double)finite_or_zero(s.cmdYaw),
+                    (unsigned)s.m1, (unsigned)s.m2, (unsigned)s.m3, (unsigned)s.m4,
+                    (unsigned)s.tofMm, (int)s.tofRawMm, (unsigned)s.tofRawStatus,
+                    (unsigned)s.tofOk, (unsigned)s.tofPollAgeMs,
+                    (unsigned)s.tofValidAgeMs, (unsigned)s.tofEkfAgeMs,
+                    (unsigned)s.flowMotion, (unsigned)s.flowSqual,
+                    (unsigned)s.flowShutter, (int)s.flowDx, (int)s.flowDy,
+                    (unsigned)s.flowPollAgeMs, (unsigned)s.flowMotionAgeMs,
+                    (double)finite_or_zero(s.batteryV), (unsigned)s.linkAgeMs);
+                if (n > 0)
+                {
+                    err = httpd_resp_send_chunk(req, row, (size_t)n);
+                }
+            }
+            if (err == ESP_OK)
+            {
+                err = httpd_resp_send_chunk(req, NULL, 0);
+            }
+            return err;
+        }
+    }
+
     float relativeHeightM = 0.0f;
     const uint8_t flightMode = (uint8_t)
         crtpCommanderRpytGetFlightTelemetry(&relativeHeightM);
     const uint8_t ridState = remoteIdGetOperationState();
     const bool altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive();
-    char telemetry[144];
+    poshold_log_sample_t s = {0};
+    posholdRuntimeGetLatestSample(&s);
+    char telemetry[640];
     snprintf(telemetry, sizeof(telemetry),
              "{\"battery\":%.3f,\"relativeHeight\":%.3f,"
-             "\"flightMode\":%u,\"altitudeHolding\":%s,\"ridState\":%u}",
-             (double)pmGetBatteryVoltage(), (double)relativeHeightM,
+             "\"flightMode\":%u,\"altitudeHolding\":%s,\"ridState\":%u,"
+             "\"uptimeMs\":%lu,\"posholdPhase\":%u,\"posholdReason\":%u,"
+             "\"posholdTargetX\":%.3f,\"posholdTargetY\":%.3f,\"posholdTargetZ\":%.3f,"
+             "\"estX\":%.3f,\"estY\":%.3f,\"estZ\":%.3f,"
+             "\"estVx\":%.3f,\"estVy\":%.3f,\"estVz\":%.3f,"
+             "\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,"
+             "\"cmdThrust\":%.0f,\"cmdRoll\":%.0f,\"cmdPitch\":%.0f,\"cmdYaw\":%.0f,"
+             "\"m1\":%u,\"m2\":%u,\"m3\":%u,\"m4\":%u,"
+             "\"tofMm\":%u,\"tofRawMm\":%d,\"tofRawStatus\":%u,\"tofOk\":%u,"
+             "\"tofPollAgeMs\":%u,\"tofValidAgeMs\":%u,\"tofEkfAgeMs\":%u,"
+             "\"flowMotion\":%u,\"flowSqual\":%u,\"flowShutter\":%u,"
+             "\"flowDx\":%d,\"flowDy\":%d,\"flowPollAgeMs\":%u,\"flowMotionAgeMs\":%u,"
+             "\"linkAgeMs\":%u}",
+             (double)finite_or_zero(pmGetBatteryVoltage()), (double)finite_or_zero(relativeHeightM),
              (unsigned int)flightMode, altitudeHolding ? "true" : "false",
-             (unsigned int)ridState);
+             (unsigned int)ridState,
+             (unsigned long)s.uptimeMs, (unsigned)s.phase, (unsigned)s.reason,
+             (double)finite_or_zero(s.targetX), (double)finite_or_zero(s.targetY), (double)finite_or_zero(s.targetZ),
+             (double)finite_or_zero(s.estX), (double)finite_or_zero(s.estY), (double)finite_or_zero(s.estZ),
+             (double)finite_or_zero(s.estVx), (double)finite_or_zero(s.estVy), (double)finite_or_zero(s.estVz),
+             (double)finite_or_zero(s.roll), (double)finite_or_zero(s.pitch), (double)finite_or_zero(s.yaw),
+             (double)finite_or_zero(s.cmdThrust), (double)finite_or_zero(s.cmdRoll),
+             (double)finite_or_zero(s.cmdPitch), (double)finite_or_zero(s.cmdYaw),
+             (unsigned)s.m1, (unsigned)s.m2, (unsigned)s.m3, (unsigned)s.m4,
+             (unsigned)s.tofMm, (int)s.tofRawMm, (unsigned)s.tofRawStatus, (unsigned)s.tofOk,
+             (unsigned)s.tofPollAgeMs, (unsigned)s.tofValidAgeMs, (unsigned)s.tofEkfAgeMs,
+             (unsigned)s.flowMotion, (unsigned)s.flowSqual, (unsigned)s.flowShutter,
+             (int)s.flowDx, (int)s.flowDy, (unsigned)s.flowPollAgeMs, (unsigned)s.flowMotionAgeMs,
+             (unsigned)s.linkAgeMs);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, telemetry, HTTPD_RESP_USE_STRLEN);
@@ -403,6 +613,39 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
     web_control_packet_t command = {0};
     bool validControlPacket = false;
 
+    if (frame.type == HTTPD_WS_TYPE_BINARY && frame.len == 4U)
+    {
+        uint8_t cmdBuf[4] = {0};
+        frame.payload = cmdBuf;
+        result = httpd_ws_recv_frame(req, &frame, sizeof(cmdBuf));
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+        if (cmdBuf[0] == 'P' && cmdBuf[1] == 'H' && cmdBuf[2] == 1U)
+        {
+            uint8_t cmdAck = 0U;
+            if (cmdBuf[3] >= POSHOLD_CMD_TAKEOFF &&
+                cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP)
+            {
+                const bool ok =
+                    posholdRuntimeRequestCommand((poshold_cmd_t)cmdBuf[3]);
+                cmdAck = ok ? 1U : 2U;
+            }
+            web_poshold_ws_telemetry_t telem;
+            web_fill_poshold_ws_telemetry(&telem, cmdAck);
+            httpd_ws_frame_t reply = {
+                .final = true,
+                .fragmented = false,
+                .type = HTTPD_WS_TYPE_BINARY,
+                .payload = (uint8_t *)&telem,
+                .len = sizeof(telem),
+            };
+            return httpd_ws_send_frame(req, &reply);
+        }
+        return ESP_OK;
+    }
+
     if (frame.type == HTTPD_WS_TYPE_BINARY &&
         frame.len == sizeof(web_control_packet_t))
     {
@@ -454,6 +697,25 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
         accepted = web_apply_control(&command) ? 0U : 1U;
 #else
         (void)web_apply_control(&command);
+        if (get_flight_mode() == POSHOLD_MODE)
+        {
+            static TickType_t lastPosholdWsTelemTick = 0;
+            const TickType_t now = xTaskGetTickCount();
+            if ((now - lastPosholdWsTelemTick) >= pdMS_TO_TICKS(50))
+            {
+                lastPosholdWsTelemTick = now;
+                web_poshold_ws_telemetry_t telem;
+                web_fill_poshold_ws_telemetry(&telem, 0U);
+                httpd_ws_frame_t reply = {
+                    .final = true,
+                    .fragmented = false,
+                    .type = HTTPD_WS_TYPE_BINARY,
+                    .payload = (uint8_t *)&telem,
+                    .len = sizeof(telem),
+                };
+                (void)httpd_ws_send_frame(req, &reply);
+            }
+        }
 #endif
     }
 
@@ -566,6 +828,38 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
 
 static esp_err_t web_control_handler(httpd_req_t *req)
 {
+    if (req->content_len == 4)
+    {
+        uint8_t cmdBuf[4] = {0};
+        size_t got = 0;
+        while (got < sizeof(cmdBuf))
+        {
+            int len = httpd_req_recv(req, (char *)cmdBuf + got, sizeof(cmdBuf) - got);
+            if (len <= 0)
+            {
+                return ESP_FAIL;
+            }
+            got += (size_t)len;
+        }
+        if (cmdBuf[0] != 'P' || cmdBuf[1] != 'H' || cmdBuf[2] != 1U ||
+            cmdBuf[3] < POSHOLD_CMD_TAKEOFF || cmdBuf[3] > POSHOLD_CMD_CLEAR_ESTOP)
+        {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid poshold cmd");
+            return ESP_FAIL;
+        }
+        const bool ok = posholdRuntimeRequestCommand((poshold_cmd_t)cmdBuf[3]);
+        if (!ok)
+        {
+            httpd_resp_set_status(req, "409 Conflict");
+            httpd_resp_send(req, "{\"ok\":false,\"reason\":\"not_poshold\"}",
+                            HTTPD_RESP_USE_STRLEN);
+            return ESP_OK;
+        }
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
     if (req->content_len != sizeof(web_control_packet_t))
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid control packet");

@@ -1,670 +1,289 @@
-# Tiny-Drone
+
+## ✨ Tiny-Drone
 
 [简体中文](README.md) | **English**
 
-<a name="features"></a>
-<a name="-tiny-drone-能做什么"></a>
-
 <table>
 <tr>
-<td width="50%" valign="middle">
-<h3>An open-source drone in the palm of your hand</h3>
-ESP32-S3 micro quadcopter · Smartphone control<br><b>Live Wi-Fi video · Broadcast Remote ID (RID)</b><br><br>Firmware, schematics and PCB design files are all available.<br><br><a href="#build"><b>Start building</b></a> · <a href="#flight"><b>Watch flight demos</b></a>
-</td>
-<td width="50%" align="center"><a href="https://www.lekaiwu.cn/tiny-drone/"><img src="assets/tiny-drone/hero.webp" width="440" alt="Tiny-Drone held in one hand (click for the full project documentation)"></a></td>
+<td width="25%" align="center"><b>📷 Wi-Fi Video</b><br><sub>Live video streaming<br>while you fly</sub></td>
+<td width="25%" align="center"><b>🎮 多种控制</b><br><sub>Android App · Web 浏览器<br>实体遥控器</sub></td>
+<td width="25%" align="center"><b>📡 RID Broadcast</b><br><sub>RID broadcast support<br>Registration & activation</sub></td>
+<td width="25%" align="center"><b>🔧 Open Hardware</b><br><sub>Open schematic / PCB<br>Ready for further development</sub></td>
 </tr>
 </table>
 
-<table>
-<tr>
-<td width="25%" align="center"><b>📷 Wi-Fi Video</b><br><sub>Live video streaming<br>See as you fly</sub></td>
-<td width="25%" align="center"><b>🎮 Multiple Controls</b><br><sub>Android app · Web browser<br>Dedicated controller</sub></td>
-<td width="25%" align="center"><b>📡 Broadcast RID</b><br><sub>Broadcast Remote ID<br>Device activation supported</sub></td>
-<td width="25%" align="center"><b>🔧 Open Hardware</b><br><sub>Open schematics and PCB<br>Customize and extend</sub></td>
-</tr>
-</table>
-
-Tiny-Drone is an open-source micro quadcopter based on the **ESP32-S3**. Its firmware builds on Espressif's [ESP-Drone](https://github.com/espressif/esp-drone), adding live Wi-Fi video streaming, browser-based control, Broadcast Remote ID (RID), and support for additional sensors.
+Tiny-Drone is an open-source micro drone built around the **ESP32-S3**. It is based primarily on Espressif's [ESP-Drone](https://github.com/espressif/esp-drone), with additional features including Wi-Fi video streaming, browser-based control, RID broadcasting, and support for expansion sensors.
 
 The software is released under the [GPL-3.0 License](LICENSE), and the [hardware design is open source](https://oshwhub.com/xiaochen_study/project_wsijdhkn).
 
-## Start Here
+---
 
-<table>
-<tr>
-<td width="33%" align="center" valign="top"><a href="#build"><strong>Build from scratch</strong></a><br><sub>Parts, PCB fabrication and soldering</sub></td>
-<td width="33%" align="center" valign="top"><a href="#assembly"><strong>Already have a flight controller?</strong></a><br><sub>Six-step assembly and online flashing</sub></td>
-<td width="34%" align="center" valign="top"><a href="#control"><strong>Already assembled?</strong></a><br><sub>Connection, preflight checks and troubleshooting</sub></td>
-</tr>
-</table>
-
-[Bill of materials (BOM)](#bom) · [Online flashing](#flash) · [Registration](#guide) · [FAQ](#troubleshoot)
-
-**QQ community group: [1121665218](#community)**
-
-<a name="-看它飞起来"></a>
-<a name="flight"></a>
-
-## See It Fly
-
-Watch the drone in action, then choose the tutorial that matches your current stage of assembly.
+## 📸 Tiny-Drone Gallery
 
 <p align="center">
-  <img src="assets/tiny-drone/demo.gif" alt="Tiny-Drone indoor flight, browser control and dedicated controller demonstrations" width="798">
+  <img src="assets/TinyDrone/tiny-drone-photo-1.jpg" width="23%" alt="Tiny-Drone 实物图 1">
+  <img src="assets/TinyDrone/tiny-drone-photo-2.jpg" width="23%" alt="Tiny-Drone 实物图 2">
+  <img src="assets/TinyDrone/tiny-drone-photo-3.jpg" width="23%" alt="Tiny-Drone 实物图 3">
+  <img src="assets/TinyDrone/tiny-drone-photo-4.jpg" width="23%" alt="Tiny-Drone 实物图 4">
 </p>
 
-### Flight and Assembly Videos
+---
 
-<a name="室内飞行"></a>
-<a name="solder-video"></a>
-<a name="套件焊接及组装教程"></a>
-<a name="setup"></a>
-<a name="调试好的-组装和起飞操作教程"></a>
+## 🎬 See It Fly
 
-| Video | Who should watch |
-| --- | --- |
-| [**Indoor flight demo**](https://www.lekaiwu.cn/tiny-drone/#室内飞行) · [Bilibili](https://www.bilibili.com/video/BV1u4Y46LE1L/) | See actual short-range indoor flight and control performance. |
-| [**Kit soldering and assembly**](https://www.lekaiwu.cn/tiny-drone/#套件焊接及组装教程) · [Bilibili](https://www.bilibili.com/video/BV1CBtU6UEvK/) | For builders starting with loose components who need to solder the PCB themselves. |
-| [**Assembly and takeoff with a pre-tested board**](https://www.lekaiwu.cn/tiny-drone/#调试好的-组装和起飞操作教程) · [Bilibili](https://www.bilibili.com/video/BV1zZeU64EGF/) | For builders with a soldered and tested flight controller who are ready to assemble and fly. |
+<div align="center">
+<img src="assets/TinyDrone/demo.gif" alt="Tiny-Drone demo" width="798">
+</div>
 
-<a name="-实物展示"></a>
+### Videos
 
-### Product Photos
+[**▶ Indoor Flight Demo**](https://www.bilibili.com/video/BV1T7th6gEEx/)
 
-<table>
-  <tbody>
-    <tr>
-      <td width="25%" align="center" valign="top"><a href="assets/tiny-drone/tiny-drone-photo-1.webp"><img src="assets/tiny-drone/tiny-drone-photo-1.webp" alt="Tiny-Drone held in one hand" width="200"></a></td>
-      <td width="25%" align="center" valign="top"><a href="assets/tiny-drone/tiny-drone-photo-2.webp"><img src="assets/tiny-drone/tiny-drone-photo-2.webp" alt="Tiny-Drone front view" width="200"></a></td>
-      <td width="25%" align="center" valign="top"><a href="assets/tiny-drone/tiny-drone-photo-3.webp"><img src="assets/tiny-drone/tiny-drone-photo-3.webp" alt="Tiny-Drone rear view" width="200"></a></td>
-      <td width="25%" align="center" valign="top"><a href="assets/tiny-drone/tiny-drone-photo-4.webp"><img src="assets/tiny-drone/tiny-drone-photo-4.webp" alt="Tiny-Drone with battery installed" width="200"></a></td>
-    </tr>
-  </tbody>
-</table>
+[**▶ Build Tiny-Drone from Scratch**](https://www.bilibili.com/video/BV1CBtU6UEvK/)
 
-Want to return to this project later? Star the [GitHub repository](https://github.com/jonny-lekaiwu/Tiny-Drone) or bookmark the project on [OSHWHub](https://oshwhub.com/xiaochen_study/project_wsijdhkn).
+---
 
-<a name="️-复刻-tiny-drone"></a>
+## 🎮 Three Ways to Control Tiny-Drone
 
-<a name="build"></a>
+Tiny-Drone can be controlled with the **Android App, a web browser, or the ESP32-C3 physical controller**. After powering on the drone, connect to its Wi-Fi network to get started:
 
-## Parts, PCB Fabrication and Soldering
+```text
+Wi-Fi       TINY-DRONE_XXXXXXXXXXXX
+Password    87654321
+Web UI      192.168.26.28
+```
 
 <table>
 <tr>
-<td width="20%" align="center" valign="top"><a href="#bom">01<br>Prepare parts<br>BOM / kit</a></td>
-<td width="20%" align="center" valign="top"><a href="#pcb">02<br>Order PCB<br>1.6 mm thick</a></td>
-<td width="20%" align="center" valign="top"><a href="#solder">03<br>Solder parts<br>Paste / hot plate</a></td>
-<td width="20%" align="center" valign="top"><a href="#assembly">04<br>Assemble<br>Six photo steps</a></td>
-<td width="20%" align="center" valign="top"><a href="#flash">05<br>Flash firmware<br>Web Serial</a></td>
+<td width="50%" align="center">
+<img src="assets/TinyDrone/android-app-control.jpg" alt="Android App" width="430"><br><br>
+<b>Android App</b><br>
+<sub>Full control interface · Live video · Parameter settings</sub><br><br>
+</td>
+<td width="50%" align="center">
+<img src="assets/TinyDrone/mobile-browser-control.jpg" alt="Mobile browser control" width="430"><br><br>
+<b>Web Browser</b><br>
+<sub>No installation required · Connect to Wi-Fi and open the address</sub><br><br>
+<code>192.168.26.28</code>
+</td>
 </tr>
 </table>
 
-<a name="01--准备元器件"></a>
+### Physical Controller
 
-<a name="bom"></a>
+In addition to the Android App and web browser, Tiny-Drone supports a dedicated **open-source physical controller**. The controller is built around an **ESP32-C3**, with dual joysticks and a color display. It connects directly to the drone's Wi-Fi network for flight control and can display compatible Wi-Fi video and flight status information.
+
+<table>
+<tr>
+<td width="42%" align="center" valign="middle">
+<b>🎮 Tiny-Drone Physical Controller</b><br><br>
+<sub>ESP32-C3 · Dual joysticks · 320×240 landscape display · Wi-Fi video</sub><br><br>
+<a href="https://github.com/jonny-lekaiwu/Tiny-Drone-Controller"><b>View Controller Project →</b></a><br><br>
+<a href="https://oshwhub.com/xiaochen_study/project_nchmaogv"><b>Build the Controller →</b></a>
+</td>
+<td width="58%" align="center" valign="middle">
+<img src="assets/TinyDrone/tiny-drone-controller.webp" alt="Tiny-Drone physical controller" width="320">
+</td>
+</tr>
+</table>
+
+<details>
+<summary><b>📱 Scan to Download the Android App</b></summary>
+<br>
+<img src="assets/android_app.png" alt="Android App download QR code" width="220">
+</details>
+
+> iPhone users can currently control Tiny-Drone directly from a web browser. A native iOS app is planned and will be developed based on actual demand.
+
+---
+
+## 🔬 Inside Tiny-Drone
+
+<table>
+<tr>
+<td width="33%" valign="top"><b>⚡ Power System</b><br><sub>Li-ion boost converter + LDOs provide stable power for the MCU, sensors, and camera.</sub></td>
+<td width="33%" valign="top"><b>🧠 ESP32-S3</b><br><sub>Handles flight control, wireless communication, video streaming, and peripherals.</sub></td>
+<td width="33%" valign="top"><b>🧭 ZY-MPU6050</b><br><sub>6-axis motion sensor in a module format that is easier to hand-solder.</sub></td>
+</tr>
+<tr>
+<td valign="top"><b>⚙️ Motor Drivers</b><br><sub>Drive four coreless motors for attitude and thrust control.</sub></td>
+<td valign="top"><b>📷 Camera</b><br><sub>Provides real-time video over Wi-Fi.</sub></td>
+<td valign="top"><b>🧩 Expansion Interface</b><br><sub>Supports a barometer, VL53L1X ranging sensor, and position-hold modules.</sub></td>
+</tr>
+</table>
+
+<details open>
+<summary><b>ESP32-S3 MCU and ADC Battery Measurement</b></summary>
+<br><div align="center"><img src="assets/TinyDrone/esp32s3-and-adc.png" width="760"></div>
+</details>
+
+<details>
+<summary><b>Power System</b></summary>
+<br><div align="center"><img src="assets/TinyDrone/power-supply.png" width="720"></div>
+</details>
+
+<details>
+<summary><b>Status LEDs / Sensors / Motor Drivers</b></summary>
+<br>
+<div align="center">
+<img src="assets/TinyDrone/status-and-power-led.png" width="360"><br><br>
+<img src="assets/TinyDrone/zy-mpu6050-sensor.png" width="320"><br><br>
+<img src="assets/TinyDrone/motor-driver.png" width="720">
+</div>
+</details>
+
+<details>
+<summary><b>Camera and Expansion Modules</b></summary>
+<br>
+<div align="center">
+<img src="assets/TinyDrone/camera-circuit.png" width="620"><br><br>
+<img src="assets/TinyDrone/expansion-modules.png" width="520">
+</div>
+</details>
+
+---
+
+## 🛠️ Build Your Own Tiny-Drone
+
+<table>
+<tr>
+<td align="center" width="20%"><b>01</b><br><b>Prepare Parts</b><br><sub>BOM / Parts kit</sub></td>
+<td align="center" width="20%"><b>02</b><br><b>Order the PCB</b><br><sub>1.6 mm recommended</sub></td>
+<td align="center" width="20%"><b>03</b><br><b>Solder & Assemble</b><br><sub>Solder paste / hot plate</sub></td>
+<td align="center" width="20%"><b>04</b><br><b>Flash Online</b><br><sub>Select version · Connect USB</sub></td>
+<td align="center" width="20%"><b>05</b><br><b>Adjust & Fly</b><br><sub>Motors / Propellers</sub></td>
+</tr>
+</table>
 
 ### 01 · Prepare the Components
 
-Purchase the components listed in the **[bill of materials (BOM)](docs/BOM.md)**, or order a [parts kit](https://item.taobao.com/item.htm?ft=t&id=1080586148318). Tested ZY-MPU6050 and OV2640 modules are recommended.
+Purchase the components according to the BOM. A [parts kit](https://item.taobao.com/item.htm?ft=t&id=1080586148318) is also available. Tested ZY-MPU6050 and OV2640 modules are recommended.
 
-[View the repository BOM](docs/BOM.md) · [Download the BOM as CSV](assets/tiny-drone/tiny-drone-bom.csv)
+<div align="center"><img src="assets/TinyDrone/components-and-materials.png" alt="Tiny-Drone components" width="720"></div>
 
-<div align="center"><img src="assets/tiny-drone/components-and-materials.webp" alt="Components and assembly materials" width="720" /></div>
+### 02 · Order the PCB and Assemble the Hardware
 
-<a name="02--pcb-打板与硬件组装"></a>
-
-<a name="pcb"></a>
-
-### 02 · PCB Fabrication and Hardware Assembly
-
-Open the [OSHWHub schematic and PCB project](https://oshwhub.com/xiaochen_study/project_wsijdhkn), export the PCB files, and place an order. **Select a PCB thickness of 1.6 mm**. Other thicknesses may leave a gap between the rubber motor grommets and the PCB, making the motors less secure.
+Open the hardware project on OSHWHub/JLCEDA and export the PCB for manufacturing. **Use a 1.6 mm PCB thickness**; otherwise, a gap may remain between the rubber motor mount and PCB, reducing motor retention.
 
 <table>
 <tr>
-<td width="50%" align="center" valign="top"><a href="assets/tiny-drone/hardware-assembly.webp"><img src="assets/tiny-drone/hardware-assembly.webp" alt="Hardware assembly" width="390"></a><br><b>Hardware assembly</b></td>
-<td width="50%" align="center" valign="top"><a href="assets/tiny-drone/SMT.webp"><img src="assets/tiny-drone/SMT.webp" alt="SMT component placement diagram" width="390"></a><br><b>SMT placement diagram</b></td>
+<td width="55%" align="center"><img src="assets/TinyDrone/hardware-assembly.png" width="520"><br><sub>Hardware assembly</sub></td>
+<td width="45%" align="center"><img src="assets/TinyDrone/SMT.png" width="420"><br><sub>SMT placement</sub></td>
 </tr>
 </table>
-
-<a name="03--焊接"></a>
-
-<a name="solder"></a>
 
 ### 03 · Soldering
 
-- Use the ZY-MPU6050 module to make hand-soldering the gyroscope easier.
-- A USB soldering iron with a knife tip is recommended for the FPC connector. Use flux and drag soldering to remove solder bridges.
-- For the 16-pin USB Type-C connector, use medium-temperature solder paste with a compact knife-tip soldering iron.
-- After soldering, keep the board unpowered and use a multimeter to check for a short circuit between VBUS and GND before applying power.
+- Use the ZY-MPU6050 module to reduce the difficulty of hand-soldering the IMU.
+- A knife-tip USB soldering iron is recommended for the FPC connector. If solder bridges occur, apply flux and drag-solder the pins.
+- The 16-pin USB Type-C connector can be soldered with medium-temperature solder paste and a small knife-tip iron.
 
-<a name="焊接完成后--六步组装"></a>
+### 04 · Flash Firmware Online
 
-<a name="assembly"></a>
+There is no need to download firmware files manually or enter flash addresses. The Lekaiwu online flashing tool handles firmware selection, device connection, and flashing in one place.
 
-## After Soldering · Six-Step Assembly
+1. Open the [Tiny-Drone Online Flasher](https://www.lekaiwu.cn/tools/firmware/) in desktop **Chrome or Edge**.
+2. Select **Tiny-Drone**, then choose either the **Standard (RID)** or **No-RID** firmware as needed.
+3. Connect the drone with a USB data cable, then click **Select COM Port / Connect and Flash**.
+4. Grant serial-port permission the first time, then follow the on-screen instructions to complete flashing automatically.
+5. Restart Tiny-Drone after flashing is complete.
 
-Disconnect the power supply before assembly. Prepare the four motors, A/B propellers, landing feet, retaining board and battery, then follow the arrows below.
-
-<table>
-<tr>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-1.webp"><img src="assets/tiny-drone/assembly-1.webp" alt="1. Soldered board ready for assembly" width="220"></a><br><b>1. Ready to assemble</b></td>
-<td width="5%" align="center" valign="middle"><b>→</b></td>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-2.webp"><img src="assets/tiny-drone/assembly-2.webp" alt="2. Install the motors" width="220"></a><br><b>2. Install motors</b></td>
-<td width="5%" align="center" valign="middle"><b>→</b></td>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-3.webp"><img src="assets/tiny-drone/assembly-3.webp" alt="3. Install the propellers" width="220"></a><br><b>3. Install propellers</b></td>
-</tr>
-<tr>
-<td colspan="4"></td>
-<td align="center" valign="middle"><b>↓</b></td>
-</tr>
-<tr>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-6.webp"><img src="assets/tiny-drone/assembly-6.webp" alt="6. Install the battery and power on" width="220"></a><br><b>6. Fit battery and power on</b></td>
-<td width="5%" align="center" valign="middle"><b>←</b></td>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-5.webp"><img src="assets/tiny-drone/assembly-5.webp" alt="5. Install the pin headers and retaining board" width="220"></a><br><b>5. Fit headers and retaining board</b></td>
-<td width="5%" align="center" valign="middle"><b>←</b></td>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-4.webp"><img src="assets/tiny-drone/assembly-4.webp" alt="4. Install the landing feet" width="220"></a><br><b>4. Fit landing feet</b></td>
-</tr>
-</table>
-
-In Step 3, check the A/B propellers against the [propeller layout diagram](#install). Before powering on in Step 6, check the propellers, wires, and battery mounting.
-
-<a name="电池也可以用魔术贴固定"></a>
-
-### Alternative Battery Mount: Hook-and-Loop Tape
-
-After Step 4, if you prefer hook-and-loop tape, attach the tape first, press the battery into place, and power on once the battery is secure.
-
-<table>
-<tr>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-7.webp"><img src="assets/tiny-drone/assembly-7.webp" alt="Attach the hook-and-loop tape" width="220"></a><br><b>Attach the tape</b></td>
-<td width="5%" align="center" valign="middle"><b>→</b></td>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-8.webp"><img src="assets/tiny-drone/assembly-8.webp" alt="Press the battery into place and secure it" width="220"></a><br><b>Secure the battery</b></td>
-<td width="5%" align="center" valign="middle"><b>→</b></td>
-<td width="30%" align="center" valign="middle"><a href="assets/tiny-drone/assembly-9.webp"><img src="assets/tiny-drone/assembly-9.webp" alt="Power on after securing the battery" width="220"></a><br><b>Power on</b></td>
-</tr>
-</table>
-
-Check the propellers, wiring, and battery mounting before applying power. [Watch the assembly and takeoff tutorial for the pre-tested board](https://www.lekaiwu.cn/tiny-drone/#调试好的-组装和起飞操作教程).
-
-<a name="电池和充电器选购"></a>
-
-### Choosing a Battery and Charger
-
-- **Recommended battery:** GNB6501S70A (Gaoneng/GNB), 1S 3.7 V, 650 mAh, 70C, with a small white Molex 51005 connector. Consider keeping several batteries to swap between flights. Check connector type and polarity before purchasing.
-- **A multi-port 1S lithium battery charger is recommended**, such as a four-port model with independent charging channels. Before purchasing, confirm support for this 1S 3.7 V LiPo battery and check the connector, polarity, and charging current.
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top"><a href="assets/tiny-drone/battery.webp"><img src="assets/tiny-drone/battery.webp" alt="GNB6501S70A battery" width="390"></a><br><b>GNB6501S70A battery</b></td>
-<td width="50%" align="center" valign="top"><a href="assets/tiny-drone/charger.webp"><img src="assets/tiny-drone/charger.webp" alt="Example of a charger with independent charging ports" width="390"></a><br><b>Independent multi-port charger</b></td>
-</tr>
-</table>
-
-<a name="04--在线烧录"></a>
-
-<a name="flash"></a>
-
-## How to Flash the Firmware
-
-Use Chrome or Edge on a computer, prepare a USB data cable, and close any tools that are using the serial port. [Open the Lekaiwu online firmware flasher](https://www.lekaiwu.cn/tools/firmware/).
-
-<table>
-<tr>
-<td width="48%" valign="top" align="center">
-<a href="assets/tiny-drone/flash-open.webp"><img src="assets/tiny-drone/flash-open.webp" alt="Online flashing home page with the Tiny-Drone card on the left outlined in red" width="420"></a><br><sub>Fig. 1 · Flight controller flashing entry</sub>
-</td>
-<td width="52%" valign="top">
-<p><strong>1. Open Tiny-Drone</strong></p>
-<p>Click the <strong>Tiny-Drone</strong> card outlined in red on the left. <strong>Tiny-Drone Controller</strong> on the right is the flashing entry for the dedicated remote controller.</p>
-</td>
-</tr>
-<tr>
-<td width="48%" valign="top" align="center">
-<a href="assets/tiny-drone/flash-version.webp"><img src="assets/tiny-drone/flash-version.webp" alt="Firmware dialog with the No RID version and Select COM Port button outlined in red" width="420"></a><br><sub>Fig. 2 · Select firmware and open the serial port dialog</sub>
-</td>
-<td width="52%" valign="top">
-<p><strong>2. Choose a firmware version</strong></p>
-<p>Click the upper red box to open the drop-down menu. For indoor assembly and testing, select the <strong>No RID version (无 RID 版)</strong> by default. Refer to the version number shown on the page.</p>
-<p><strong>Note:</strong> Before outdoor flight, switch to the Standard version (RID) (标准版（RID）). See the <a href="#guide">registration and assembly guide</a> for applicable requirements.</p>
-<p><strong>3. Open Select COM Port (选择 COM 口)</strong></p>
-<p>Connect the battery to the flight controller first. If the USB connector on the new board is already soldered and Windows Device Manager shows a valid COM port, click Select COM Port in the lower red box and select that same port. There is no need to unplug and reconnect USB.</p>
-<p>If USB is not connected yet, open the port selection dialog first, then plug in the USB data cable and select the corresponding port when it appears.</p>
-</td>
-</tr>
-<tr>
-<td width="48%" valign="top" align="center">
-<a href="assets/tiny-drone/flash-port.webp"><img src="assets/tiny-drone/flash-port.webp" alt="Browser permission dialog with example port COM5 above and the Connect button below, both outlined in red" width="420"></a><br><sub>Fig. 3 · Select the correct COM port, then click Connect</sub>
-</td>
-<td width="52%" valign="top">
-<p><strong>4. Select the port and connect</strong></p>
-<p>Click the serial port in the upper red box. The example shows <code>USB JTAG/serial debug unit (COM5)</code>; select the actual COM port shown in your Device Manager. Click <strong>Connect (连接)</strong> in the lower red box. Flashing starts automatically after permission is granted.</p>
-<p><strong>5. Wait for flashing to finish, then restart</strong></p>
-<p>Keep USB connected during flashing. When the page shows <strong>Flashing complete, please restart the device (烧录完成，请重启设备)</strong>, restart the flight controller. Once your phone can find the drone's Wi-Fi hotspot, continue to <a href="#control">connection and control</a>.</p>
-</td>
-</tr>
-</table>
-
-> **Can't find the COM port?** If the serial port appears only briefly, keep the selection dialog open, unplug and reconnect USB, then select the port as soon as it appears. If it still does not show up, follow the [USB serial troubleshooting guide](#usb).
+> **Note:** Before flashing, close any serial terminal, ESP-IDF Monitor, or other program that is using the same serial port.
 
 <details>
-<summary><b>For developers: build and flash from the command line</b></summary>
+<summary><b>For Developers: Build and Flash from the Command Line</b></summary>
+<br>
+The project is built with <b>ESP-IDF v5.5.3</b>. On Windows, download ESP-IDF from <a href="https://dl.espressif.cn/dl/esp-idf/?idf=5.5.3">Espressif</a>.
 
-The project is built with <b>ESP-IDF v5.5.3</b>. On Windows, <a href="https://dl.espressif.cn/dl/esp-idf/?idf=5.5.3">download ESP-IDF from Espressif</a>. Run the following commands in ESP-IDF PowerShell, replacing COMX with the actual device port.
-
-```powershell
-.\build.bat tiny-drone --variant both
-idf.py -p COMX flash monitor
+```bash
+./build.bat tiny-drone --variant both
+idf.py flash monitor -p COMX
 ```
 
-`--variant` accepts `main`, `rid`, or `both`. The `both` option builds both firmware variants in sequence and generates
-`flash_all.bin` and `flash_all_rid.bin` in the project root. Each includes the bootloader, partition table, initial OTA data, and application firmware, and can be flashed from address `0x0`. To build only one variant, replace `both` with `main` or `rid`.
-Omitting `--variant` builds the `main` profile by default, without USB activation or default RID broadcasting enabled. Running `idf.py build` directly also builds the `main` profile by default.
+Set `--variant` to `main`, `rid`, or `both`. `both` builds both firmware profiles and creates
+`flash_all.bin` and `flash_all_rid.bin` in the project root. Each image
+contains the bootloader, partition table, initial OTA data, and application firmware, ready to
+flash from address `0x0`. Replace `both` with `main` or `rid` to build one profile. Omitting
+`--variant` builds the `main` profile, with USB activation and RID broadcast disabled by default.
+Running `idf.py build` directly also builds the `main` profile by default.
 
 </details>
 
-<a name="-三种控制方式"></a>
-
-<a name="control"></a>
-
-## Connect with a Phone or Dedicated Controller
-
-Power on Tiny-Drone and connect to its Wi-Fi hotspot. If your phone reports that the network has no internet access, choose to stay connected.
-
-| Item | Value |
-| --- | --- |
-| Drone Wi-Fi hotspot | `TINY-DRONE_XXXXXXXXXXXX` |
-| Default Wi-Fi password | `87654321` |
-| Browser address | `http://192.168.26.28` |
+### 05 · Adjust and Test-Fly
 
 <table>
 <tr>
-<td width="33%" align="center" valign="top"><a href="assets/tiny-drone/mobile-browser-control.webp"><img src="assets/tiny-drone/mobile-browser-control.webp" alt="Tiny-Drone browser control interface" width="260"></a><br><b>Web browser · Android and iPhone</b></td>
-<td width="33%" align="center" valign="top"><a href="assets/tiny-drone/android-app-control.webp"><img src="assets/tiny-drone/android-app-control.webp" alt="Tiny-Drone Android app control interface" width="260"></a><br><b>Android app · Control, video and settings</b></td>
-<td width="33%" align="center" valign="top"><a href="assets/tiny-drone/tiny-drone-controller.webp"><img src="assets/tiny-drone/tiny-drone-controller.webp" alt="Tiny-Drone dedicated dual-stick controller" width="260"></a><br><b>Dedicated controller · Dual sticks and color screen</b></td>
+<td width="33%" align="center"><img src="assets/TinyDrone/motor-position.jpg" width="100%"><br><b>Motor Position</b><br><sub>Leave suitable clearance from the base</sub></td>
+<td width="33%" align="center"><img src="assets/TinyDrone/motor-angle.jpg" width="100%"><br><b>Motor Angle</b><br><sub>Keep the motor axis as vertical as possible</sub></td>
+<td width="33%" align="center"><img src="assets/TinyDrone/propeller-clearance.jpg" width="100%"><br><b>Propeller Depth</b><br><sub>About 2 mm clearance is recommended</sub></td>
 </tr>
 </table>
 
-Open the address above in your phone browser and make sure the control interface appears before preparing for the first flight. Android users can also use the [Tiny-Drone App](https://www.pgyer.com/tinydrone).
+---
 
-<a name="实体遥控器"></a>
+## ⚠️ Before You Fly
 
-### Dedicated Remote Controller
+- Motor interference or a low battery voltage may cause horizontal lines or other artifacts in the Wi-Fi video feed.
+- If the drone consistently yaws to one side, check motor height, propeller orientation, and installation depth.
+- Before using altitude-hold or other assisted functions, make sure basic flight is stable and the related sensors have been checked.
+- Install propellers gently. Supporting the bottom of the motor while pressing the propeller on can help prevent the coreless motor base or rear cap from being pulled loose.
 
-[Controller operation, unlocking, and firmware updates](docs/Tiny-Drone-Controller_README_解锁更新.md)
-
-The companion ESP32-C3 controller features dual sticks and a 320 × 240 color display. It connects to the drone's hotspot and can display compatible video streams and flight status. [Open the controller documentation](https://www.lekaiwu.cn/tiny-drone-controller/).
-
-<details>
-<summary><strong>Scan to download the Android app</strong></summary>
+<details open>
+<summary><b>Flight Safety and Registration</b></summary>
 <br>
-<img src="assets/android_app.webp" alt="Android app download QR code" width="160" />
+Indoor testing in a safe environment is recommended first. Before flying outdoors, make sure any required product serial number application and real-name registration have been completed, activate RID broadcasting with the device activation tool where applicable, and comply with local drone regulations.
+
+- Select **Standard (RID)** when flashing: <a href="https://www.lekaiwu.cn/tools/firmware/">Tiny-Drone Online Flasher</a>
+- After registration, activate the device here: <a href="https://www.lekaiwu.cn/tools/device-activation/">Device Activation Tool</a>
+
 </details>
 
-<a name="05--调整并试飞"></a>
+---
 
-<a name="️-飞行前请注意"></a>
-
-## Preflight Checklist
-
-Allow sufficient clear space indoors. Disconnect the battery before adjusting motors, propellers, or wiring.
-
-> [!IMPORTANT]
-> This kit is intended only for indoor electronics education, software development, assembly, debugging, and experimental validation. The complete product has not yet undergone applicable conformity assessment or comprehensive safety and reliability validation. The current RID implementation supports Broadcast Remote ID, but not Network Remote ID. Before purchasing or flying outdoors, consult the [registration and assembly guide](https://www.lekaiwu.cn/tiny-drone/#guide) and check the applicable requirements.
-
-<a name="安装注意事项"></a>
-
-<a name="install"></a>
-
-### Installation Notes
-
-Disconnect the battery and use the diagram to identify the front of the drone. The propeller positions are: front left **A–M4**, front right **B–M1**, rear left **B–M3**, and rear right **A–M2**.
-
-<a href="assets/tiny-drone/propeller-positions.webp"><img src="assets/tiny-drone/propeller-positions.webp" alt="Four propeller positions and front direction" width="280" /></a>
-
-Leave approximately **2 mm** between the underside of each propeller and the top of its motor. Keep the gaps as consistent as possible across all four propellers, and also leave clearance between the bottom of each motor and its landing foot. Before applying power, gently turn each propeller by hand to make sure nothing rubs.
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="assets/tiny-drone/propeller-clearance-display.webp">
-<img src="assets/tiny-drone/propeller-clearance-display.webp" alt="Red circle marks the clearance between the propeller and the top of the motor" width="369">
-</a><br>
-<b>Propeller-to-motor clearance</b>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="assets/tiny-drone/motor-clearance-display.webp">
-<img src="assets/tiny-drone/motor-clearance-display.webp" alt="Orange circle marks the clearance between the motor bottom and the landing foot" width="369">
-</a><br>
-<b>Motor-to-landing-foot clearance</b>
-</td>
-</tr>
-</table>
-
-<a name="注意事项"></a>
-<a name="safety"></a>
-
-### Checks Before Power-On
-
-- Keep the motors as vertical as possible, with similar mounting heights. Support the bottom of each motor while gently pressing on its propeller. With power disconnected, turn each propeller by hand to check for rubbing.
-- Make sure the battery is secure, the drone is level, and the wires cannot contact the propellers. Confirm basic flight is working before trying additional functions such as altitude hold or position hold.
-- If horizontal lines appear in the video stream, check the battery first. Motor interference or low battery voltage may make image artifacts more noticeable. [See camera and video troubleshooting](#camera).
-- Before outdoor flight, consult the [registration and assembly guide](#guide).
-
-<a name="故障排除"></a>
-
-<a name="troubleshoot"></a>
-
-<a name="-故障排除"></a>
-
-## Beginner FAQ and Troubleshooting
-
-[Full operation and troubleshooting guide (Chinese)](docs/Tiny-Drone_使用与排障.md)
-
-Find the symptom you are experiencing, then expand the corresponding question and follow the checks.
-
-[COM port not found](#usb) · [Unable to take off or flips over](#takeoff-faq) · [No camera image](#camera) · [PCB coupon unavailable](#pcb-coupon)
-
-<a name="评论区补充问答"></a>
-<a name="faq"></a>
-
-### Purchasing, Parts and PCB Fabrication
+## ❓ Troubleshooting
 
 <details>
-<summary><strong>Q. I have loose parts or a pre-tested board. Where should I start?</strong></summary>
-
-**A.** If you have components and a bare PCB, start with the BOM, PCB fabrication, and soldering. If your flight controller is already soldered and tested, go straight to the six-step assembly guide and propeller layout diagram. If the battery is already fitted and the drone can power on, follow the phone connection instructions to open the control interface, then perform the preflight checks.
-
+<summary><b>The motors do not respond when I raise the throttle after power-on</b></summary>
+<br>Check whether the status LED is blinking slowly. The MPU6050 may have failed its self-test; also make sure the drone is resting level.
 </details>
 
 <details>
-<summary><strong>Q. Do I need to flash firmware on a pre-tested version?</strong></summary>
-
-**A.** A pre-tested version supplied with working firmware can skip flashing. Refer to your order details to confirm whether firmware has been installed and whether registration and activation are required.
-
+<summary><b>The throttle does not respond after the drone hits an object</b></summary>
+<br>The drone may have detected a fall and entered emergency-stop mode. Restart the device.
 </details>
 
 <details>
-<summary><strong>Q. Which battery and charger should I choose?</strong></summary>
-
-**A.** Refer to the GNB6501S70A battery (1S 3.7 V, 650 mAh, 70C, small white Molex 51005 connector). Check the connector and polarity against the actual hardware. Choose a charger that supports this 1S LiPo battery. For multi-port charging, consider a charger with independent channels, and verify the connectors, polarity, and charging current.
-
-</details>
-
-<a name="pcb-coupon"></a>
-<a name="打板时用不了免费打样券怎么办"></a>
-
-<details>
-<summary><strong>Q. What PCB thickness should I use, and how do I use a free PCB prototyping coupon?</strong></summary>
-
-**A.** Choose a **1.6 mm** PCB to ensure the rubber grommets fit securely. If the coupon is unavailable, check the board outline and the mouse-bite holes (rows of small perforations between board sections) around the landing feet, battery retaining board, and camera mount. If you need to change the slots, first copy the design to your own EDA project, verify the part outlines and mounting holes, then export the fabrication files. Check the OSP surface finish and coupon eligibility conditions. The order page and final review determine eligibility.
-
-[See detailed repository troubleshooting (Chinese)](docs/Tiny-Drone_使用与排障.md#打板时用不了免费打样券怎么办)
-
+<summary><b>The camera does not work</b></summary>
+<br>Check the logs to confirm that the camera initialized successfully. If initialization succeeds, inspect the signal-line solder joints and make sure they are not shorted to GND, 3.3 V, or another signal.
 </details>
 
 <details>
-<summary><strong>Q. Why is the quote for five PCBs higher than expected?</strong></summary>
-
-**A.** Check the board outline, fabrication process, panel separation, and coupon eligibility. Prices mentioned in the comments reflect orders placed at that time; refer to the current quote for actual costs.
-
+<summary><b>The drone always yaws to one side after takeoff</b></summary>
+<br>Check the installation height and angle of all four motors. If the drone consistently yaws to the right, try lowering the motors on the left slightly or raising the motors on the right as appropriate.
 </details>
 
 <details>
-<summary><strong>Q. A PCB connection looks like it needs a jumper wire. What should I do?</strong></summary>
-
-**A.** Compare the schematic and PCB project for the matching revision, and identify the exact pads and nets involved. Replies in older comments refer only to the specific locations discussed at the time. If you are still unsure, provide the board revision and a clear screenshot rather than adding a jumper to an unidentified connection.
-
+<summary><b>One propeller does not spin</b></summary>
+<br>The motor may have been damaged in a collision or have a broken internal connection. Replace the motor. If the problem remains, inspect the solder joints between the MCU and the corresponding motor-driver circuit.
 </details>
 
-### Firmware Flashing, USB and Phone Connection
-
-<details>
-<summary><strong>Q. How and when should I flash the firmware?</strong></summary>
-
-**A.** For a blank board or a full firmware reflash, open the [online flashing tool](https://www.lekaiwu.cn/tools/firmware/) in Chrome or Edge on a computer. For indoor assembly and testing, select Tiny-Drone's No RID version (无 RID 版) by default. Before outdoor flight, follow the outdoor flight notice in the firmware flashing section. After checking for shorts, connect the battery first. If Device Manager shows a valid COM port, click Select COM Port and choose the same port. If USB is not connected, you can open the dialog first and then plug in the cable. Flashing begins automatically after selecting the port and connecting; restart when prompted. A pre-tested board that is already working can skip initial flashing.
-
-[Full illustrated flashing instructions](#flash) · [Repository flashing troubleshooting (Chinese)](docs/Tiny-Drone_使用与排障.md#怎么烧录固件)
-
+<details open>
+<summary><b>The propellers spin, but the drone cannot take off</b></summary>
+<br>Check that the propeller type, rotation direction, and installation position are correct.
+<br><br><div align="center"><img src="assets/TinyDrone/propeller-installation.png" width="220"></div>
 </details>
 
-<a name="usb"></a>
-<a name="usb-插上后找不到-com-口无法烧录"></a>
-
-<details>
-<summary><strong>Q. Why does my computer keep making USB connection sounds, or why is there no COM port in the flashing page?</strong></summary>
-
-**A.** Try a known-good USB data cable and make sure the battery is connected. Open Windows Device Manager and unplug and reconnect USB once to observe the list. **If a valid COM port appears only briefly**, open the flashing page first and select it as soon as it appears. **If an unknown USB device or enumeration failure is reported**, inspect the USB Type-C connector on a hand-soldered board for poor joints, unsoldered pins, and bridges. **If the list does not change at all**, try reversing the Type-C plug. If only one orientation is recognized, inspect the data pins on both sides of the connector.
-
-[Detailed USB troubleshooting in the repository (Chinese)](docs/Tiny-Drone_使用与排障.md#usb-插上后找不到-com-口无法烧录)
-
-</details>
-
-<details>
-<summary><strong>Q. How can I check the USB connector with a multimeter and verify it after rework?</strong></summary>
-
-**A.** Disconnect **both USB and the battery**. Use continuity mode to verify there is no short between VBUS (USB power) and GND. The two D+ pins should be connected to each other, as should the two D− pins, with no short between D+ and D−. Refer to the schematic and check continuity from both data lines to the MCU pins. A poor solder joint makes unreliable contact; a solder bridge connects pins that should be separate. During rework, ensure solder wets both the pin and pad. For hot-plate soldering, medium-temperature paste with a melting point of around 183°C can be used. With power disconnected, recheck for shorts, then reconnect the battery and USB to see whether the system recognizes the board.
-
-</details>
-
-<details>
-<summary><strong>Q. How do I connect my phone? Does iPhone work?</strong></summary>
-
-**A.** Connect to `TINY-DRONE_XXXXXXXXXXXX` using the default Wi-Fi password `87654321`. Android users can use the [Tiny-Drone App](https://www.pgyer.com/tinydrone). Both Android and iPhone users can open `http://192.168.26.28` in a browser. If your phone reports that the Wi-Fi network has no internet connection, choose to stay connected before opening the control page.
-
-</details>
-
-<details>
-<summary><strong>Q. I'm connected to Wi-Fi, but the control interface does not appear. Why?</strong></summary>
-
-**A.** Make sure your phone is still connected to the drone's hotspot and enter the full address `http://192.168.26.28` in the browser address bar. If the hotspot itself is not available, first confirm the battery has charge and the device has started. Then compare the symptoms with the FAQ about USB and Wi-Fi both failing after a collision.
-
-</details>
-
-### Assembly, Power-On and First Flight
-
-<details>
-<summary><strong>Q. Where do the four A/B propellers go, and how far should I press them on?</strong></summary>
-
-**A.** Disconnect the battery first. With the front of the drone facing forward, the positions are: front left **A–M4**, front right **B–M1**, rear left **B–M3**, and rear right **A–M2**. Leave approximately **2 mm** between each propeller and the top of its motor, keeping all four gaps as consistent as possible. Support the motor bottom while gently pressing on the propeller, then turn each propeller by hand to check for rubbing. Also check the gap between the motor bottom and the landing foot.
-
-</details>
-
-<details>
-<summary><strong>Q. The drone is powered on, but there is no response to the throttle. Why?</strong></summary>
-
-**A.** Leave the drone stationary on a level surface and observe the status LED. If the LED flashes slowly, check whether the MPU6050 passes its self-test and verify the module connections first.
-
-</details>
-
-<details>
-<summary><strong>Q. Why is there no throttle response after a collision?</strong></summary>
-
-**A.** The drone may have detected a fall and entered emergency-stop mode. Disconnect the power and check the propellers, motors, and battery mounting. If nothing appears damaged, place the drone on a level surface and power it on again.
-
-</details>
-
-<details>
-<summary><strong>Q. Why does one propeller fail to spin?</strong></summary>
-
-**A.** Disconnect power and check for a jammed propeller, damaged motor wires, and poor solder joints. After a collision, try a known-good motor to isolate the fault. If replacing the motor does not help, check the solder joints and continuity from the MCU to the corresponding motor driver channel.
-
-</details>
-
-<a name="takeoff-faq"></a>
-
-<details>
-<summary><strong>Q. All the propellers spin, but the drone won't take off. Why?</strong></summary>
-
-**A.** Check the A/B propeller orientation and positions against the layout diagram. Then check whether the battery is too heavy or has insufficient charge. If a propeller is installed incorrectly, disconnect power before swapping it.
-
-[Check the propeller layout](#install) · [Detailed takeoff troubleshooting (Chinese)](docs/Tiny-Drone_使用与排障.md#起飞问题)
-
-</details>
-
-<details>
-<summary><strong>Q. Why does the drone flip over as soon as it lifts off?</strong></summary>
-
-**A.** Reduce throttle and disconnect power. Check the position of each A/B propeller and make sure it rotates without rubbing. Inspect the gaps between the propellers and motor tops, using approximately 2 mm as a reference.
-
-</details>
-
-<details>
-<summary><strong>Q. The heading is stable, but the drone drifts forward, backward, left, or right. What should I do?</strong></summary>
-
-**A.** Check the assembly first, then use the app's Trim settings for small adjustments. For example, if the drone drifts to the left, slightly increase Roll Trim (left/right trim). Observe the result after each adjustment.
-
-</details>
-
-<details>
-<summary><strong>Q. Why does the drone keep rotating on its own?</strong></summary>
-
-**A.** Disconnect power and inspect the mounting heights and angles of all four motors. If the nose keeps turning counterclockwise when viewed from above, try raising the front-left motor slightly. Change only one thing at a time and observe the result.
-
-</details>
-
-### Camera, Collisions and Expansion
-
-<a name="camera"></a>
-<a name="无法识别摄像头"></a>
-
-<details>
-<summary><strong>Q. Why is the camera not detected, or why is there no image even after initialization?</strong></summary>
-
-**A.** Check the camera initialization log first. **If initialization fails**, check the FPC connector, ribbon cable, and both the **1.3 V and 2.8 V** supply rails. Disconnect power and try a known-good **OV2640** for comparison; the troubleshooting guide also lists the **OV3660**. **If initialization succeeds but there is still no image**, disconnect power and inspect signal-line solder joints and check for shorts to ground, power, or adjacent pins.
-
-[Camera ribbon cable, power supply and replacement checks (Chinese)](docs/Tiny-Drone_使用与排障.md#无法识别摄像头)
-
-</details>
-
-<details>
-<summary><strong>Q. Why are there horizontal lines in the image, or why does XC6206P132MR output only about 1.3 V?</strong></summary>
-
-**A.** Low battery voltage or motor interference can make horizontal lines more visible; check the battery first. Approximately 1.3 V is the expected output of XC6206P132MR. If video is still unavailable, check the other camera supply rail and the FPC connector as well.
-
-</details>
-
-<details>
-<summary><strong>Q. Is there a specific purchase link for the camera?</strong></summary>
-
-**A.** The current documentation does not specify a fixed supplier link. Choose a tested OV2640 with a ribbon cable and interface matching this board, then verify the video stream after receiving it.
-
-</details>
-
-<details>
-<summary><strong>Q. After a hard crash, the LEDs are off and both USB and the Wi-Fi hotspot disappear. What should I check?</strong></summary>
-
-**A.** If you have the equipment and skills for board-level measurements, check whether the MCU's EN (enable) pin remains low relative to GND after power-on. Disconnect the battery and USB, then check for a short between EN and GND. If EN stays low and no short is found, the original troubleshooting record suggests considering replacement of a nearby EN capacitor with one of the same specification, then checking EN, the status LED, USB, and the hotspot again.
-
-[USB and Wi-Fi troubleshooting after a collision (Chinese)](docs/Tiny-Drone_使用与排障.md#猛烈撞击后上电usb-和-wi-fi-都没反应)
-
-</details>
-
-<details>
-<summary><strong>Q. Are the barometer, range sensor and position-hold modules required? Can the drone maintain a fixed position continuously?</strong></summary>
-
-**A.** You can start with basic flight. The expansion board can be used for altitude hold, range sensing, or position hold. The existing position-hold software is still being optimized, and performance depends on the sensors, environment, and tuning.
-
-</details>
-
-<details>
-<summary><strong>Q. Can I convert it to 1503 brushless motors or add GPS?</strong></summary>
-
-**A.** The current project documentation does not confirm a compatible implementation. Use the functions supported by the published schematics, drivers, and firmware as your build baseline.
-
-</details>
-
-<details>
-<summary><strong>Q. What is the maximum flight distance, and where are the firmware and app sources?</strong></summary>
-
-**A.** There is currently no measured maximum Wi-Fi control range. The project publishes the [firmware](https://github.com/jonny-lekaiwu/Tiny-Drone), [Android source code](https://github.com/jonny-lekaiwu/ESP-Drone-Android), and [iOS source code](https://github.com/jonny-lekaiwu/ESP-Drone-iOS).
-
-</details>
-
-### Still Having a Problem?
-
-Note which step you are stuck on, then collect the PCB revision, firmware version, LED status, Device Manager screenshots or serial logs, and the steps you have already tried. Share this information when requesting help on [GitHub Issues](https://github.com/jonny-lekaiwu/Tiny-Drone/issues) or in the [OSHWHub project comments](https://oshwhub.com/xiaochen_study/project_wsijdhkn).
-
-<a name="相关教程与物料清单"></a>
-
-### Related Tutorials and BOM
-
-[Flight demo](https://www.lekaiwu.cn/tiny-drone/#室内飞行) · [Soldering tutorial](https://www.lekaiwu.cn/tiny-drone/#套件焊接及组装教程) · [Pre-tested board assembly](https://www.lekaiwu.cn/tiny-drone/#调试好的-组装和起飞操作教程) · [Download BOM](assets/tiny-drone/tiny-drone-bom.csv)
-
-<a name="-tiny-drone-内部硬件"></a>
-
-## Internal Hardware and Schematics
-
-The ESP32-S3 handles flight control, wireless communication, and video streaming. The ZY-MPU6050 provides six-axis motion sensing, and four motor driver channels control the coreless brushed motors. A barometer, VL53L1X range sensor, and position-hold module can be installed as needed.
-
-<details>
-<summary>ESP32-S3 MCU and ADC</summary>
-<a href="assets/tiny-drone/esp32s3-and-adc.webp"><img src="assets/tiny-drone/esp32s3-and-adc.webp" alt="ESP32-S3 MCU and battery voltage ADC circuit" /></a>
-</details>
-
-<details>
-<summary>Power Supply and Status LEDs</summary>
-<a href="assets/tiny-drone/power-supply.webp"><img src="assets/tiny-drone/power-supply.webp" alt="Power supply schematic" /></a>
-<a href="assets/tiny-drone/status-and-power-led.webp"><img src="assets/tiny-drone/status-and-power-led.webp" alt="Power and status LED circuits" /></a>
-</details>
-
-<details>
-<summary>Six-Axis Sensor and Four-Channel Motor Driver</summary>
-<a href="assets/tiny-drone/zy-mpu6050-sensor.webp"><img src="assets/tiny-drone/zy-mpu6050-sensor.webp" alt="ZY-MPU6050 sensor circuit" /></a>
-<a href="assets/tiny-drone/motor-driver.webp"><img src="assets/tiny-drone/motor-driver.webp" alt="Four-channel motor driver circuit" /></a>
-</details>
-
-<details>
-<summary>Camera and Expansion Interfaces</summary>
-<a href="assets/tiny-drone/camera-circuit.webp"><img src="assets/tiny-drone/camera-circuit.webp" alt="Camera circuit" /></a>
-<a href="assets/tiny-drone/expansion-modules.webp"><img src="assets/tiny-drone/expansion-modules.webp" alt="Expansion interfaces for the barometer and range sensor" /></a>
-</details>
-
-[View the full schematic and PCB project](https://oshwhub.com/xiaochen_study/project_wsijdhkn).
-
-<a name="guide"></a>
-
-## Registration and Assembly Guide
-
-[Visit the website for real-name registration, device activation and instructions →](https://www.lekaiwu.cn/tiny-drone/#实名登记与组装指南)
-
-<a name="开源链接"></a>
-
-<a name="-相关项目与资源"></a>
-
-## Open-Source Resources and Updates
-
-The firmware is based on Espressif's [ESP-Drone](https://github.com/espressif/esp-drone) and released under the [GPL-3.0](https://github.com/jonny-lekaiwu/Tiny-Drone/blob/main/LICENSE) license.
-
-- [Firmware source code](https://github.com/jonny-lekaiwu/Tiny-Drone) · [Tiny-Drone hardware project](https://oshwhub.com/xiaochen_study/project_wsijdhkn)
-- [Android source code](https://github.com/jonny-lekaiwu/ESP-Drone-Android) · [iOS source code](https://github.com/jonny-lekaiwu/ESP-Drone-iOS)
-- [Controller documentation](https://www.lekaiwu.cn/tiny-drone-controller/) · [Controller source code](https://github.com/jonny-lekaiwu/Tiny-Drone-Controller) · [Controller hardware project](https://oshwhub.com/xiaochen_study/project_nchmaogv)
-
-- [Full website documentation](https://www.lekaiwu.cn/tiny-drone/) · [Online firmware flasher](https://www.lekaiwu.cn/tools/firmware/) · [Repository operation and troubleshooting guide (Chinese)](docs/Tiny-Drone_使用与排障.md)
-- [Bill of materials (BOM)](docs/BOM.md) · [Controller operation, unlocking, and firmware updates](docs/Tiny-Drone-Controller_README_解锁更新.md)
-
-### Project Updates
-
-| Date | Update |
-| --- | --- |
-| 2026-12-3 | Expanded the FAQ and troubleshooting guide |
-| 2026-10-28 | Improved documentation layout |
-| 2026-10-08 | Added the online firmware flasher |
-| 2026-09-20 | Added expansion modules |
-| 2026-09-01 | Initial release |
-
-<a name="community"></a>
-<a name="交流群"></a>
-
-<a name="-学习交流"></a>
-
-### Community and Support
-
-<h3>QQ community group: 1121665218</h3>
-
-Join the discussion about building Tiny-Drone, soldering, flashing firmware, and flight tuning. You can also ask questions through [GitHub Issues](https://github.com/jonny-lekaiwu/Tiny-Drone/issues) or the [OSHWHub project comments](https://oshwhub.com/xiaochen_study/project_wsijdhkn).
-
-<details><summary>Lekaiwu WeChat official account · Project updates and technical articles</summary>
-<br>
-<img src="assets/tiny-drone/official-account-qr.webp" alt="Lekaiwu WeChat official account QR code" width="100">
-</details>
+---
+
+## 🔗 Projects & Resources
+
+- [**Tiny-Drone Source Code →**](https://github.com/jonny-lekaiwu/Tiny-Drone) — Drone firmware and project source
+- [**Android App →**](https://github.com/jonny-lekaiwu/ESP-Drone-Android) — Android controller source code
+- [**Tiny-Drone Physical Controller →**](https://github.com/jonny-lekaiwu/Tiny-Drone-Controller) — ESP32-C3 dual-joystick controller with display
+- [**Build the Physical Controller →**](https://oshwhub.com/xiaochen_study/project_nchmaogv) — Controller schematic, PCB, and hardware project
+- [**Tiny-Drone Hardware Project →**](https://oshwhub.com/xiaochen_study/project_wsijdhkn) — Schematic, PCB, technical notes, and project discussion
+- [**Tiny-Drone Documentation →**](https://www.lekaiwu.cn/tiny-drone/) — Build guide, hardware details, videos, and usage documentation
+- [**Online Flasher →**](https://www.lekaiwu.cn/tools/firmware/) — Select a firmware version and flash automatically over USB
+- [**Device Activation Tool →**](https://www.lekaiwu.cn/tools/device-activation/) — Device activation and RID-related functions after registration
+
+---

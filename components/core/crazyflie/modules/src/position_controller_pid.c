@@ -240,6 +240,98 @@ static float runPid(float input, struct pidAxis_s *axis, float setpoint, float d
 void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoint,
                                                              const state_t *state)
 {
+  /* 1:1 Crazyflie body-frame position & velocity controller for POSHOLD_MODE only.
+   * STABILIZE, ALTHOLD, and POSSET continue through the original path below unchanged. */
+  if (get_flight_mode() == POSHOLD_MODE) {
+    if (verticalLandingProtection && !verticalLandingProtectionApplied) {
+      pidReset(&this.pidZ.pid);
+      pidReset(&this.pidVZ.pid);
+      verticalLandingProtectionApplied = true;
+    } else if (!verticalLandingProtection) {
+      verticalLandingProtectionApplied = false;
+    }
+
+    /* 1:1 Crazyflie platform_defaults_cf2.h XY gains in POSHOLD_MODE:
+     * Outer pos: kp=2.0, ki=0.0 (no double-integrator slow circular drift!)
+     * Inner vel: kp=25.0, ki=1.5 with tight iLimit=4.0 deg to trim CG bias fast. */
+    this.pidX.pid.kp = 2.0f;
+    this.pidX.pid.ki = 0.0f;
+    this.pidY.pid.kp = 2.0f;
+    this.pidY.pid.ki = 0.0f;
+    this.pidVX.pid.kp = 25.0f;
+    this.pidVX.pid.ki = 1.5f;
+    this.pidVX.pid.iLimit = 4.0f;
+    this.pidVY.pid.kp = 25.0f;
+    this.pidVY.pid.ki = 1.5f;
+    this.pidVY.pid.iLimit = 4.0f;
+
+    this.pidX.pid.outputLimit = xyVelMax * velMaxOverhead;
+    this.pidY.pid.outputLimit = xyVelMax * velMaxOverhead;
+    this.pidZ.pid.outputLimit = fmaxf(zVelMax, 0.5f) * velMaxOverhead;
+
+    float cosyaw = cosf(state->attitude.yaw * (float)M_PI / 180.0f);
+    float sinyaw = sinf(state->attitude.yaw * (float)M_PI / 180.0f);
+
+    float setp_body_x = setpoint->position.x * cosyaw + setpoint->position.y * sinyaw;
+    float setp_body_y = -setpoint->position.x * sinyaw + setpoint->position.y * cosyaw;
+
+    float state_body_x = state->position.x * cosyaw + state->position.y * sinyaw;
+    float state_body_y = -state->position.x * sinyaw + state->position.y * cosyaw;
+
+    float globalvx = setpoint->velocity.x;
+    float globalvy = setpoint->velocity.y;
+
+    Axis3f setpoint_velocity;
+    setpoint_velocity.x = setpoint->velocity.x;
+    setpoint_velocity.y = setpoint->velocity.y;
+    setpoint_velocity.z = setpoint->velocity.z;
+
+    if (setpoint->mode.x == modeAbs) {
+      setpoint_velocity.x = runPid(state_body_x, &this.pidX, setp_body_x, DT);
+    } else if (!setpoint->velocity_body) {
+      setpoint_velocity.x = globalvx * cosyaw + globalvy * sinyaw;
+    }
+    if (setpoint->mode.y == modeAbs) {
+      setpoint_velocity.y = runPid(state_body_y, &this.pidY, setp_body_y, DT);
+    } else if (!setpoint->velocity_body) {
+      setpoint_velocity.y = globalvy * cosyaw - globalvx * sinyaw;
+    }
+    if (setpoint->mode.z == modeAbs) {
+      setpoint_velocity.z = runPid(state->position.z, &this.pidZ, setpoint->position.z, DT);
+    }
+
+    this.pidVX.pid.outputLimit = rpLimit * rpLimitOverhead;
+    this.pidVY.pid.outputLimit = rpLimit * rpLimitOverhead;
+    this.pidVZ.pid.outputLimit = (UINT16_MAX / 2 / thrustScale);
+
+    float state_body_vx = state->velocity.x * cosyaw + state->velocity.y * sinyaw;
+    float state_body_vy = -state->velocity.x * sinyaw + state->velocity.y * cosyaw;
+
+    attitude->pitch = -runPid(state_body_vx, &this.pidVX, setpoint_velocity.x, DT);
+    attitude->roll  = -runPid(state_body_vy, &this.pidVY, setpoint_velocity.y, DT);
+
+    attitude->roll  = constrain(attitude->roll,  -rpLimit, rpLimit);
+    attitude->pitch = constrain(attitude->pitch, -rpLimit, rpLimit);
+
+    float thrustRaw = runPid(state->velocity.z, &this.pidVZ, setpoint_velocity.z, DT);
+    float commandedThrust = thrustRaw * thrustScale + (float)getActiveThrustBase();
+    if (commandedThrust < (float)this.thrustMin) {
+      commandedThrust = (float)this.thrustMin;
+    }
+    if (commandedThrust > (float)UINT16_MAX) {
+      commandedThrust = (float)UINT16_MAX;
+    }
+    *thrust = commandedThrust;
+
+    if (verticalLandingProtection) {
+      uint16_t landingThrustCeiling = getActiveThrustBase();
+      if (*thrust > (float)landingThrustCeiling) {
+        *thrust = (float)landingThrustCeiling;
+      }
+    }
+    return;
+  }
+
   if (verticalLandingProtection && !verticalLandingProtectionApplied) {
     /* Ground contact can make the vertical estimator report a short downward
      * velocity spike. Drop accumulated vertical corrections before they can
@@ -419,6 +511,20 @@ void velocityController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
   if (*thrust < this.thrustMin) {
     *thrust = this.thrustMin;
   }
+}
+
+void positionControllerResetXYPID(void)
+{
+  pidReset(&this.pidX.pid);
+  pidReset(&this.pidY.pid);
+  pidReset(&this.pidVX.pid);
+  pidReset(&this.pidVY.pid);
+}
+
+void positionControllerResetZPID(void)
+{
+  pidReset(&this.pidZ.pid);
+  pidReset(&this.pidVZ.pid);
 }
 
 void positionControllerResetAllPID()

@@ -6,6 +6,8 @@
 #include "sensfusion6.h"
 #include "position_controller.h"
 #include "controller_pid.h"
+#include "crtp_commander.h"
+#include "poshold_state.h"
 
 #include "log.h"
 #include "debug_cf.h"
@@ -28,6 +30,18 @@ static float r_roll;
 static float r_pitch;
 static float r_yaw;
 static float accelz;
+static stab_mode_t posholdPrevModeX;
+static stab_mode_t posholdPrevModeY;
+static stab_mode_t posholdPrevModeZ;
+static bool posholdPrevModeValid = false;
+
+void controllerPidGetLastCommand(float *thrust, float *roll, float *pitch, float *yaw)
+{
+  if (thrust) *thrust = cmd_thrust;
+  if (roll) *roll = cmd_roll;
+  if (pitch) *pitch = cmd_pitch;
+  if (yaw) *yaw = cmd_yaw;
+}
 
 void controllerPidInit(void)
 {
@@ -64,6 +78,32 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                                          const state_t *state,
                                          const uint32_t tick)
 {
+  if (get_flight_mode() == POSHOLD_MODE) {
+    if (!posholdPrevModeValid) {
+      posholdPrevModeX = setpoint->mode.x;
+      posholdPrevModeY = setpoint->mode.y;
+      posholdPrevModeZ = setpoint->mode.z;
+      posholdPrevModeValid = true;
+    } else {
+      if (setpoint->mode.x != posholdPrevModeX ||
+          setpoint->mode.y != posholdPrevModeY) {
+        positionControllerResetXYPID();
+      }
+      if (setpoint->mode.z != posholdPrevModeZ) {
+        positionControllerResetZPID();
+        if (posholdPrevModeZ == modeDisable && setpoint->mode.z != modeDisable) {
+          attitudeControllerResetAllPID();
+          attitudeDesired.yaw = state->attitude.yaw;
+        }
+      }
+      posholdPrevModeX = setpoint->mode.x;
+      posholdPrevModeY = setpoint->mode.y;
+      posholdPrevModeZ = setpoint->mode.z;
+    }
+  } else {
+    posholdPrevModeValid = false;
+  }
+
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, tick)) {
     // Rate-controled YAW is moving YAW angle setpoint
     if (setpoint->mode.yaw == modeVelocity) {
@@ -132,6 +172,22 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
   else
   {
     control->thrust = actuatorThrust;
+  }
+
+  if (get_flight_mode() == POSHOLD_MODE && posholdRuntimeIsSpinupActive() &&
+      control->thrust > 0)
+  {
+    control->roll = 0;
+    control->pitch = 0;
+    control->yaw = 0;
+    cmd_thrust = control->thrust;
+    cmd_roll = 0;
+    cmd_pitch = 0;
+    cmd_yaw = 0;
+    attitudeControllerResetAllPID();
+    positionControllerResetAllPID();
+    attitudeDesired.yaw = state->attitude.yaw;
+    return;
   }
 
   if (control->thrust == 0)

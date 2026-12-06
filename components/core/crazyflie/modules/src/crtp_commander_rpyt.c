@@ -32,6 +32,11 @@
 #include "crtp_commander_high_level.h"
 #include "commander.h"
 #include "estimator.h"
+#include "estimator_kalman.h"
+#include "controller_pid.h"
+#include "poshold_state.h"
+#include "zranger2.h"
+#include "flowdeck_v1v2.h"
 #include "crtp.h"
 #include "param.h"
 #include "FreeRTOS.h"
@@ -164,6 +169,128 @@ static TickType_t posSetLowBatteryLandingStartTick = 0;
 
 static FlightMode flight_mode = STABILIZE_MODE;
 
+/* POSHOLD-only runtime state and 20 Hz flight log ring buffer. */
+extern uint32_t motor_ratios[];
+
+#define POSHOLD_TOF_FRESH_TIMEOUT_MS   400U
+#define POSHOLD_FLOW_ALIVE_TIMEOUT_MS  400U
+#define POSHOLD_FLOW_MOTION_TIMEOUT_MS 500U
+#define POSHOLD_LOG_CAPACITY           200U
+#define POSHOLD_LOG_INTERVAL_MS        50U
+
+static portMUX_TYPE posholdMux = portMUX_INITIALIZER_UNLOCKED;
+static poshold_state_t posholdCtx;
+static poshold_cmd_t posholdPendingCmd = POSHOLD_CMD_NONE;
+static float posholdStickClimbNorm = 0.0f;
+static float posholdStickBodyVxNorm = 0.0f;
+static float posholdStickBodyVyNorm = 0.0f;
+static float posholdStickYawRateDegS = 0.0f;
+static poshold_log_sample_t posholdLatestSample;
+static poshold_log_sample_t posholdLogRing[POSHOLD_LOG_CAPACITY];
+static uint32_t posholdLogHead = 0U;
+static uint32_t posholdLogCount = 0U;
+static uint32_t posholdLastLogMs = 0U;
+static uint8_t posholdLastLoggedPhase = 0xFFU;
+static uint8_t posholdLastLoggedReason = 0xFFU;
+
+static uint16_t clampAgeMs(uint32_t ageMs)
+{
+  return (ageMs > 9999U) ? 9999U : (uint16_t)ageMs;
+}
+
+void posholdRuntimeReset(void)
+{
+  portENTER_CRITICAL(&posholdMux);
+  posholdStateInit(&posholdCtx);
+  posholdPendingCmd = POSHOLD_CMD_NONE;
+  posholdStickClimbNorm = 0.0f;
+  posholdStickBodyVxNorm = 0.0f;
+  posholdStickBodyVyNorm = 0.0f;
+  posholdStickYawRateDegS = 0.0f;
+  memset(&posholdLatestSample, 0, sizeof(posholdLatestSample));
+  posholdLogHead = 0U;
+  posholdLogCount = 0U;
+  posholdLastLogMs = 0U;
+  posholdLastLoggedPhase = 0xFFU;
+  posholdLastLoggedReason = 0xFFU;
+  portEXIT_CRITICAL(&posholdMux);
+}
+
+bool posholdRuntimeRequestCommand(poshold_cmd_t cmd)
+{
+  if (flight_mode != POSHOLD_MODE) {
+    return false;
+  }
+  portENTER_CRITICAL(&posholdMux);
+  if (cmd == POSHOLD_CMD_ESTOP || posholdPendingCmd != POSHOLD_CMD_ESTOP) {
+    posholdPendingCmd = cmd;
+  }
+  portEXIT_CRITICAL(&posholdMux);
+  return true;
+}
+
+bool posholdRuntimeIsSpinupActive(void)
+{
+  return flight_mode == POSHOLD_MODE && posholdCtx.spinupActive;
+}
+
+bool posholdRuntimeIsLandingProtectionActive(void)
+{
+  return flight_mode == POSHOLD_MODE && posholdCtx.landingProtection;
+}
+
+poshold_phase_t posholdRuntimeGetPhase(void)
+{
+  return posholdCtx.phase;
+}
+
+poshold_reason_t posholdRuntimeGetReason(void)
+{
+  return posholdCtx.reason;
+}
+
+float posholdRuntimeGetTargetZ(void)
+{
+  return posholdCtx.targetZ;
+}
+
+void posholdRuntimeGetLatestSample(poshold_log_sample_t *out)
+{
+  if (!out) {
+    return;
+  }
+  portENTER_CRITICAL(&posholdMux);
+  *out = posholdLatestSample;
+  portEXIT_CRITICAL(&posholdMux);
+}
+
+uint32_t posholdRuntimeGetRingLogCount(void)
+{
+  uint32_t count;
+  portENTER_CRITICAL(&posholdMux);
+  count = posholdLogCount;
+  portEXIT_CRITICAL(&posholdMux);
+  return count;
+}
+
+bool posholdRuntimeGetRingLogEntry(uint32_t indexFromOldest, poshold_log_sample_t *out)
+{
+  if (!out) {
+    return false;
+  }
+  bool ok = false;
+  portENTER_CRITICAL(&posholdMux);
+  if (indexFromOldest < posholdLogCount) {
+    uint32_t start = (posholdLogHead + POSHOLD_LOG_CAPACITY - posholdLogCount) %
+                     POSHOLD_LOG_CAPACITY;
+    uint32_t slot = (start + indexFromOldest) % POSHOLD_LOG_CAPACITY;
+    *out = posholdLogRing[slot];
+    ok = true;
+  }
+  portEXIT_CRITICAL(&posholdMux);
+  return ok;
+}
+
 /**
  * Set flight mode deponds on the present sensors
  *
@@ -226,6 +353,7 @@ void setCommandermode(FlightMode mode){
   altHoldRelativeStableStartTick = 0;
   positionControllerSetVerticalLandingProtection(false);
   positionControllerSetVerticalDescentThrustLimit(false);
+  posholdRuntimeReset();
 }
 
 uint8_t get_flight_mode(void)
@@ -341,6 +469,133 @@ static void rotateYaw(setpoint_t *setpoint, float yawRad)
  */
 void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
 {
+  if (flight_mode == POSHOLD_MODE) {
+    const TickType_t nowTick = xTaskGetTickCount();
+    const uint32_t nowMs = T2M(nowTick);
+
+    zranger2_diag_t tofDiag = {0};
+    zRanger2GetDiag(&tofDiag);
+    flowdeck_diag_t flowDiag = {0};
+    flowdeckGetDiag(&flowDiag);
+
+    const uint32_t lastEkfTofTick = estimatorKalmanGetLastTofTick();
+    const uint32_t tofPollAgeMs = (tofDiag.lastPollTick != 0U) ? T2M(nowTick - tofDiag.lastPollTick) : 9999U;
+    const uint32_t tofValidAgeMs = (tofDiag.lastValidTick != 0U) ? T2M(nowTick - tofDiag.lastValidTick) : 9999U;
+    const uint32_t tofEkfAgeMs = (lastEkfTofTick != 0U) ? T2M(nowTick - lastEkfTofTick) : 9999U;
+    const uint32_t flowPollAgeMs = (flowDiag.lastPollTick != 0U) ? T2M(nowTick - flowDiag.lastPollTick) : 9999U;
+    const uint32_t flowMotionAgeMs = (flowDiag.lastMotionTick != 0U) ? T2M(nowTick - flowDiag.lastMotionTick) : 9999U;
+    const uint32_t linkAgeMs = T2M(commanderGetInactivityTime());
+    const float tofHeightM = rangeGet(rangeDown) * 0.001f;
+
+    poshold_input_t in = {0};
+    poshold_cmd_t cmd = POSHOLD_CMD_NONE;
+    portENTER_CRITICAL(&posholdMux);
+    in.climbNorm = posholdStickClimbNorm;
+    in.bodyVxNorm = posholdStickBodyVxNorm;
+    in.bodyVyNorm = posholdStickBodyVyNorm;
+    in.yawRateDegS = posholdStickYawRateDegS;
+    cmd = posholdPendingCmd;
+    posholdPendingCmd = POSHOLD_CMD_NONE;
+    portEXIT_CRITICAL(&posholdMux);
+
+    if (cmd == POSHOLD_CMD_NONE && crtpCommanderHighLevelIsLanding()) {
+      cmd = POSHOLD_CMD_LAND;
+    }
+
+    in.inPosHoldMode = true;
+    in.motorsLocked = motorsIsActivationLocked();
+#ifdef SITAW_TU_ENABLED
+    in.tumbled = sitAwTuDetected();
+#else
+    in.tumbled = false;
+#endif
+#if ENABLE_LOW_BATTERY_FLIGHT_PROTECTION
+    in.batteryCritical = pmIsBatteryCriticalForFlight();
+#else
+    in.batteryCritical = false;
+#endif
+    in.tofAlive = (tofDiag.measurementOk && tofPollAgeMs <= POSHOLD_TOF_FRESH_TIMEOUT_MS);
+    in.tofValidFresh = (tofValidAgeMs <= POSHOLD_TOF_FRESH_TIMEOUT_MS);
+    in.tofEkfFresh = (tofEkfAgeMs <= POSHOLD_TOF_FRESH_TIMEOUT_MS);
+    in.tofHeightM = tofHeightM;
+    in.tofRawMm = tofDiag.rawRangeMm;
+    in.tofRawStatus = tofDiag.rawStatus;
+    in.flowAlive = (flowPollAgeMs <= POSHOLD_FLOW_ALIVE_TIMEOUT_MS);
+    in.flowMotionFresh = (flowMotionAgeMs <= POSHOLD_FLOW_MOTION_TIMEOUT_MS);
+    in.linkAgeMs = linkAgeMs;
+
+    const poshold_phase_t prevPhase = posholdCtx.phase;
+    posholdStateStep(&posholdCtx, setpoint, state, &in, cmd, nowMs);
+    if ((prevPhase == POSHOLD_PHASE_GROUND && posholdCtx.phase == POSHOLD_PHASE_SPINUP) ||
+        (prevPhase == POSHOLD_PHASE_SPINUP && posholdCtx.phase == POSHOLD_PHASE_TAKEOFF)) {
+      /* Wipe any ground accelerometer XY velocity/position drift right at takeoff. */
+      estimatorKalmanRequestXYReset();
+      posholdCtx.holdX = 0.0f;
+      posholdCtx.holdY = 0.0f;
+    }
+    positionControllerSetVerticalLandingProtection(posholdCtx.landingProtection);
+    altHoldHoverActive = (posholdCtx.phase == POSHOLD_PHASE_HOVER);
+
+    poshold_log_sample_t sample = {0};
+    sample.uptimeMs = nowMs;
+    sample.flightMode = (uint8_t)flight_mode;
+    sample.phase = (uint8_t)posholdCtx.phase;
+    sample.reason = (uint8_t)posholdCtx.reason;
+    sample.targetX = posholdCtx.holdX;
+    sample.targetY = posholdCtx.holdY;
+    sample.targetZ = posholdCtx.targetZ;
+    sample.estX = state->position.x;
+    sample.estY = state->position.y;
+    sample.estZ = state->position.z;
+    sample.estVx = state->velocity.x;
+    sample.estVy = state->velocity.y;
+    sample.estVz = state->velocity.z;
+    sample.roll = state->attitude.roll;
+    sample.pitch = state->attitude.pitch;
+    sample.yaw = state->attitude.yaw;
+    controllerPidGetLastCommand(&sample.cmdThrust, &sample.cmdRoll,
+                                &sample.cmdPitch, &sample.cmdYaw);
+    sample.m1 = (uint16_t)motor_ratios[0];
+    sample.m2 = (uint16_t)motor_ratios[1];
+    sample.m3 = (uint16_t)motor_ratios[2];
+    sample.m4 = (uint16_t)motor_ratios[3];
+    sample.tofMm = (uint16_t)rangeGet(rangeDown);
+    sample.tofRawMm = tofDiag.rawRangeMm;
+    sample.tofRawStatus = tofDiag.rawStatus;
+    sample.tofOk = tofDiag.measurementOk ? 1U : 0U;
+    sample.tofPollAgeMs = clampAgeMs(tofPollAgeMs);
+    sample.tofValidAgeMs = clampAgeMs(tofValidAgeMs);
+    sample.tofEkfAgeMs = clampAgeMs(tofEkfAgeMs);
+    sample.flowMotion = flowDiag.motion;
+    sample.flowSqual = flowDiag.squal;
+    sample.flowShutter = flowDiag.shutter;
+    sample.flowDx = flowDiag.deltaX;
+    sample.flowDy = flowDiag.deltaY;
+    sample.flowPollAgeMs = clampAgeMs(flowPollAgeMs);
+    sample.flowMotionAgeMs = clampAgeMs(flowMotionAgeMs);
+    sample.batteryV = pmGetBatteryVoltage();
+    sample.linkAgeMs = clampAgeMs(linkAgeMs);
+
+    const bool eventChanged = (cmd != POSHOLD_CMD_NONE) ||
+                              (sample.phase != posholdLastLoggedPhase) ||
+                              (sample.reason != posholdLastLoggedReason);
+    const bool intervalDue = (nowMs - posholdLastLogMs) >= POSHOLD_LOG_INTERVAL_MS;
+
+    portENTER_CRITICAL(&posholdMux);
+    posholdLatestSample = sample;
+    if (eventChanged || intervalDue) {
+      posholdLogRing[posholdLogHead] = sample;
+      posholdLogHead = (posholdLogHead + 1U) % POSHOLD_LOG_CAPACITY;
+      if (posholdLogCount < POSHOLD_LOG_CAPACITY) {
+        posholdLogCount++;
+      }
+      posholdLastLogMs = nowMs;
+      posholdLastLoggedPhase = sample.phase;
+      posholdLastLoggedReason = sample.reason;
+    }
+    portEXIT_CRITICAL(&posholdMux);
+  }
+
   // Preserve the legacy RPYT behavior: yaw-mode transforms were only applied
   // outside position-set mode while yaw was controlled as a rate.
   if (posSetMode || stabilizationModeYaw != RATE)
@@ -440,6 +695,33 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
   // Thrust
   uint16_t rawThrust = values->thrust;
   updateActivationThrottle(rawThrust);
+
+  if (posHoldMode) {
+    float climbNorm = ((float)rawThrust - (float)ALT_HOLD_THRUST_CENTER) /
+                      (float)ALT_HOLD_THRUST_CENTER;
+    if (climbNorm > 1.0f) climbNorm = 1.0f;
+    if (climbNorm < -1.0f) climbNorm = -1.0f;
+
+    float bodyVxNorm = -values->pitch / 15.0f;
+    float bodyVyNorm = -values->roll / 15.0f;
+    if (bodyVxNorm > 1.0f) bodyVxNorm = 1.0f;
+    if (bodyVxNorm < -1.0f) bodyVxNorm = -1.0f;
+    if (bodyVyNorm > 1.0f) bodyVyNorm = 1.0f;
+    if (bodyVyNorm < -1.0f) bodyVyNorm = -1.0f;
+
+    portENTER_CRITICAL(&posholdMux);
+    posholdStickClimbNorm = climbNorm;
+    posholdStickBodyVxNorm = bodyVxNorm;
+    posholdStickBodyVyNorm = bodyVyNorm;
+    posholdStickYawRateDegS = values->yaw;
+    portEXIT_CRITICAL(&posholdMux);
+
+    memset(setpoint, 0, sizeof(*setpoint));
+    setpoint->mode.z = modeDisable;
+    setpoint->mode.x = modeDisable;
+    setpoint->mode.y = modeDisable;
+    return;
+  }
 
 #ifdef SITAW_TU_ENABLED
   /* A tumbled emergency stop is intentionally latched. Report the reason

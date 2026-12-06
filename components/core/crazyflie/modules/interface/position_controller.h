@@ -32,6 +32,8 @@
 // a 3D position setpoint
 void positionControllerInit();
 void positionControllerResetAllPID();
+void positionControllerResetXYPID(void);
+void positionControllerResetZPID(void);
 void positionControllerRequestVerticalReset(uint16_t takeoverThrust);
 void positionControllerSetVerticalLandingProtection(bool enabled);
 void positionControllerSetVerticalDescentThrustLimit(bool enabled);

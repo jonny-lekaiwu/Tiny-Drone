@@ -107,6 +107,57 @@
       background: rgba(0,0,0,.58);
     }
     #altitudeHoldStatus[hidden] { display: none; }
+    #posholdDiag[hidden], #posholdBar[hidden] { display: none !important; }
+    #posholdDiag {
+      position: absolute;
+      z-index: 6;
+      left: 50%;
+      top: max(44px, calc(env(safe-area-inset-top) + 40px));
+      transform: translateX(-50%);
+      padding: 3px 9px;
+      border-radius: 10px;
+      background: rgba(10,14,18,.82);
+      border: 1px solid rgba(191,228,255,.22);
+      color: #bfe4ff;
+      font: 500 10px ui-monospace, SFMono-Regular, Consolas, monospace;
+      white-space: nowrap;
+      max-width: 94vw;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: none;
+    }
+    #posholdBar {
+      position: absolute;
+      z-index: 6;
+      left: 50%;
+      bottom: max(46px, calc(env(safe-area-inset-bottom) + 40px));
+      transform: translateX(-50%);
+      display: flex;
+      flex-wrap: nowrap;
+      justify-content: center;
+      align-items: center;
+      gap: 8px;
+      max-width: min(92vw, 340px);
+      pointer-events: auto;
+    }
+    #posholdBar button {
+      min-height: 32px;
+      padding: 0 12px;
+      border-radius: 16px;
+      border: 1px solid rgba(255,255,255,.34);
+      background: rgba(15,18,22,.88);
+      color: #f6f7f9;
+      font: 650 12px system-ui, sans-serif;
+      white-space: nowrap;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+    #posholdBar button:disabled { opacity: .38; cursor: not-allowed; }
+    #phTakeoffBtn { border-color: rgba(54,200,107,.92); color: #8af0ae; }
+    #phLandBtn { border-color: rgba(88,176,255,.95); color: #a7d8ff; }
+    #phEstopBtn { border-color: rgba(255,107,107,.95); color: #ffb3b3; }
+    #phEstopBtn.armed { background: rgba(210,38,38,.92); color: #fff; border-color: #ff9c9c; }
     .shade {
       position: absolute;
       inset: 0;
@@ -351,7 +402,10 @@
       .stick { --size: clamp(140px, min(48vh, calc((100vw - 320px) / 2 - 20px)), 230px); }
       .controls { bottom: max(12px, env(safe-area-inset-bottom)); }
       .stick-label { display: none; }
-      #status { bottom: 10px; }
+      #status { bottom: 6px; padding: 5px 12px; font-size: 10px; }
+      #posholdBar { bottom: 34px; max-width: 316px; gap: 4px; }
+      #posholdBar button { min-height: 27px; padding: 0 7px; font-size: 10px; }
+      #posholdDiag { top: 42px; font-size: 9px; padding: 2px 7px; }
     }
     @media (orientation: portrait) {
       #landscapeGate { display: none; }
@@ -389,6 +443,12 @@
       }
       .stick-label { font-size: 11px; }
       #status { bottom: max(8px, env(safe-area-inset-bottom)); }
+      #posholdDiag { top: calc(38% + min(154px, calc((100vw - 24px) * .50))); font-size: 9px; }
+      #posholdBar {
+        top: calc(38% + min(176px, calc((100vw - 24px) * .57)));
+        bottom: auto;
+        max-width: calc(100vw - 20px);
+      }
     }
   </style>
 </head>
@@ -486,6 +546,12 @@
         <div class="stick-label">前后 · 左右</div>
       </div>
     </section>
+    <div id="posholdDiag" hidden>ToF:-- | Flow:-- | M:--</div>
+    <div id="posholdBar" hidden>
+      <button id="phTakeoffBtn" type="button" disabled>一键起飞</button>
+      <button id="phLandBtn" type="button" disabled>一键降落</button>
+      <button id="phEstopBtn" type="button" disabled>急停</button>
+    </div>
     <div id="status">触摸摇杆开始控制</div>
   </main>
   <script>
@@ -511,6 +577,11 @@
     const relativeHeight = document.getElementById('relativeHeight');
     const ridOperationStatus = document.getElementById('ridOperationStatus');
     const altitudeHoldStatus = document.getElementById('altitudeHoldStatus');
+    const posholdDiag = document.getElementById('posholdDiag');
+    const posholdBar = document.getElementById('posholdBar');
+    const phTakeoffBtn = document.getElementById('phTakeoffBtn');
+    const phLandBtn = document.getElementById('phLandBtn');
+    const phEstopBtn = document.getElementById('phEstopBtn');
     const THROTTLE_SEND_MIN = 50;
     const ALT_HOLD_DESCEND_MAX = 27766;
     const ALT_HOLD_CENTER = 32767;
@@ -528,6 +599,8 @@
     });
     const WS_VIDEO_MAGIC = 0x44575654;
     const WS_VIDEO_HEADER_SIZE = 34;
+    const WS_POSHOLD_TELEM_MAGIC = 0x4C485054;
+    const WS_POSHOLD_TELEM_SIZE = 120;
     let enabled = false;
     let controlWorker = null;
     let controlConnected = false;
@@ -548,10 +621,215 @@
     let fpsWindowStartedAt = 0;
     let fpsTimer = null;
     let batteryPollTimer = null;
+    let batteryPollInFlight = false;
+    let lastWsTelemetryAt = 0;
+    let preConnectProbeTimer = null;
     let currentFlightMode = 0;
     let altitudeHoldUnlocked = false;
     let ridAirborneObserved = false;
     let lastRidOperationState = 0;
+    let posholdPhase = 0;
+    let posholdReason = 0;
+    let posholdEstopConfirmTimer = null;
+    let posholdEstopArmed = false;
+    let phAutoLogging = false;
+    let phSavedCurrentSession = false;
+    let phSawActiveFlight = false;
+    let phSessionFilename = '';
+    let phRejectSaveTimer = null;
+    let phLogRows = [];
+    let phLastTelemetry = null;
+    const PH_LOG_STORAGE_KEY = 'tinyDronePosHoldLastCsv';
+    const PH_CSV_HEADER =
+      'pc_iso,uptime_ms,event,mode,phase,reason,tgt_x,tgt_y,tgt_z,' +
+      'est_x,est_y,est_z,est_vx,est_vy,est_vz,roll,pitch,yaw,' +
+      'cmd_thrust,cmd_roll,cmd_pitch,cmd_yaw,m1,m2,m3,m4,' +
+      'tof_mm,tof_raw_mm,tof_status,tof_ok,tof_poll_ms,tof_valid_ms,tof_ekf_ms,' +
+      'flow_mot,flow_squal,flow_shutter,flow_dx,flow_dy,flow_poll_ms,flow_mot_ms,' +
+      'battery_v,link_age_ms,stick_thr,stick_roll,stick_pitch,stick_yaw';
+
+    const POSHOLD_PHASE_LABELS = ['待命', '怠速', '起飞中', '定点悬停', '降落中', '急停锁定'];
+    const POSHOLD_REASON_LABELS = {
+      0: '',
+      1: '当前非定点模式',
+      2: '已触发急停（空中急停将停桨坠落）',
+      3: '检测到翻滚/跌落保护',
+      4: '电机激活锁定',
+      5: '电池电量过低',
+      6: '机身倾斜过大，请放平后起飞',
+      7: 'ToF测距失效或超时',
+      8: '光流传感器无通信',
+      9: '起飞超时未离地，已安全中止',
+      10: '手动降落',
+      11: '控制链路超时，自动降落',
+      12: '已确认落地并停桨',
+      13: 'ToF传感器I2C无响应',
+      14: '离地高度过高(>0.45m)，请放平地面起飞'
+    };
+
+    function formatTimestampForFile() {
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-` +
+             `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    }
+
+    function fmtNum(val, digits) {
+      const n = Number(val);
+      return Number.isFinite(n) ? n.toFixed(digits) : '';
+    }
+
+    function triggerCsvDownload(filename, csvText) {
+      const blob = new Blob(['\uFEFF' + csvText], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      try { localStorage.setItem(PH_LOG_STORAGE_KEY, csvText.slice(-120000)); } catch (_) {}
+      status.textContent = `日志已自动保存到下载目录(Downloads)：${filename}`;
+    }
+
+    function appendPhLogRow(data, eventTag = '') {
+      if (!data) return;
+      const motHex = Number.isFinite(Number(data.flowMotion))
+        ? '0x' + Number(data.flowMotion).toString(16).toUpperCase().padStart(2, '0') : '';
+      const vals = [
+        new Date().toISOString(),
+        data.uptimeMs ?? '',
+        eventTag,
+        data.flightMode ?? '',
+        data.posholdPhase ?? '',
+        data.posholdReason ?? '',
+        fmtNum(data.posholdTargetX, 3),
+        fmtNum(data.posholdTargetY, 3),
+        fmtNum(data.posholdTargetZ, 3),
+        fmtNum(data.estX, 3),
+        fmtNum(data.estY, 3),
+        fmtNum(data.estZ, 3),
+        fmtNum(data.estVx, 3),
+        fmtNum(data.estVy, 3),
+        fmtNum(data.estVz, 3),
+        fmtNum(data.roll, 2),
+        fmtNum(data.pitch, 2),
+        fmtNum(data.yaw, 2),
+        fmtNum(data.cmdThrust, 0),
+        fmtNum(data.cmdRoll, 0),
+        fmtNum(data.cmdPitch, 0),
+        fmtNum(data.cmdYaw, 0),
+        data.m1 ?? '',
+        data.m2 ?? '',
+        data.m3 ?? '',
+        data.m4 ?? '',
+        data.tofMm ?? '',
+        data.tofRawMm ?? '',
+        data.tofRawStatus ?? '',
+        data.tofOk ?? '',
+        data.tofPollAgeMs ?? '',
+        data.tofValidAgeMs ?? '',
+        data.tofEkfAgeMs ?? '',
+        motHex,
+        data.flowSqual ?? '',
+        data.flowShutter ?? '',
+        data.flowDx ?? '',
+        data.flowDy ?? '',
+        data.flowPollAgeMs ?? '',
+        data.flowMotionAgeMs ?? '',
+        fmtNum(data.battery, 3),
+        data.linkAgeMs ?? '',
+        state.throttle,
+        state.roll.toFixed(2),
+        state.pitch.toFixed(2),
+        state.yaw.toFixed(2)
+      ];
+      phLogRows.push(vals.join(','));
+      if (phLogRows.length > 12000) {
+        phLogRows.splice(1, 1);
+      }
+      if ((phLogRows.length & 31) === 0) {
+        try {
+          localStorage.setItem(PH_LOG_STORAGE_KEY, phLogRows.slice(-400).join('\n') + '\n');
+        } catch (_) {}
+      }
+    }
+
+    function startAutoTakeoffLogSession() {
+      if (phAutoLogging && !phSavedCurrentSession && phLogRows.length > 1) {
+        finishAndSavePhLog('auto_save_prev_session');
+      }
+      clearTimeout(phRejectSaveTimer);
+      phSessionFilename = `tiny-drone-${formatTimestampForFile()}.csv`;
+      phLogRows = [PH_CSV_HEADER];
+      phAutoLogging = true;
+      phSavedCurrentSession = false;
+      phSawActiveFlight = false;
+      if (phLastTelemetry) {
+        appendPhLogRow(phLastTelemetry, 'cmd_takeoff');
+      }
+      phRejectSaveTimer = setTimeout(() => {
+        if (phAutoLogging && !phSavedCurrentSession && !phSawActiveFlight && posholdPhase === 0) {
+          finishAndSavePhLog('takeoff_blocked');
+        }
+      }, 1500);
+    }
+
+    function finishAndSavePhLog(finalEvent = '') {
+      clearTimeout(phRejectSaveTimer);
+      phRejectSaveTimer = null;
+      if (!phAutoLogging || phSavedCurrentSession) return;
+      if (phLastTelemetry && finalEvent) {
+        appendPhLogRow(phLastTelemetry, finalEvent);
+      }
+      if (phLogRows.length <= 1) return;
+      phSavedCurrentSession = true;
+      phAutoLogging = false;
+      const name = phSessionFilename || `tiny-drone-${formatTimestampForFile()}.csv`;
+      triggerCsvDownload(name, phLogRows.join('\n') + '\n');
+    }
+
+    function syncPosHoldButtons() {
+      const isPosHold = currentFlightMode === 0x02;
+      posholdBar.hidden = !isPosHold;
+      posholdDiag.hidden = !(isPosHold && desiredConnected);
+      if (!isPosHold) return;
+      const ready = desiredConnected && controlConnected;
+      phTakeoffBtn.disabled = !ready || (posholdPhase !== 0);
+      phLandBtn.disabled = !ready || (posholdPhase === 5);
+      phEstopBtn.disabled = !ready;
+      if (!posholdEstopArmed) {
+        phEstopBtn.textContent = posholdPhase === 5 ? '解除急停' : '急停';
+      }
+    }
+
+    async function sendPosHoldCmd(cmdByte) {
+      if (!desiredConnected || currentFlightMode !== 0x02) return false;
+      if (controlConnected && controlWorker) {
+        controlWorker.postMessage({ type: 'phcmd', cmd: cmdByte });
+        return true;
+      }
+      try {
+        const body = new Uint8Array([0x50, 0x48, 0x01, cmdByte]);
+        const resp = await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body
+        });
+        return resp.ok;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function clearPosHoldEstopConfirm() {
+      clearTimeout(posholdEstopConfirmTimer);
+      posholdEstopConfirmTimer = null;
+      posholdEstopArmed = false;
+      phEstopBtn.classList.remove('armed');
+      phEstopBtn.textContent = posholdPhase === 5 ? '解除急停' : '急停';
+    }
 
     function resetDisplayedFps(running) {
       displayedFrameCount = 0;
@@ -607,16 +885,77 @@
 
       const previousAltitudeMode =
         currentFlightMode === 0x01 || currentFlightMode === 0x02;
+      const previousFlightMode = currentFlightMode;
       currentFlightMode = Number(data.flightMode);
-      const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
+      if (controlWorker) {
+        controlWorker.postMessage({ type: 'mode', mode: currentFlightMode });
+      }
+      const isPosHold = currentFlightMode === 0x02;
+      const altitudeMode = currentFlightMode === 0x01 || isPosHold;
+      if (isPosHold && previousFlightMode !== 0x02) {
+        state.throttle = ALT_HOLD_CENTER;
+        state.yaw = 0;
+        document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+        status.textContent = desiredConnected
+          ? '定点待命：请人工检查桨叶与电机后点击一键起飞（将自动按时间保存日志）'
+          : '定点模式已识别：请先点击右上角连接';
+      }
       if (previousAltitudeMode && !altitudeMode) {
         state.throttle = 0;
         state.yaw = 0;
         document.getElementById('leftKnob').style.transform = 'translate(0,88%)';
       }
+      syncPosHoldButtons();
       altitudeHoldStatus.hidden = !altitudeMode;
       if (!altitudeMode) {
         altitudeHoldUnlocked = false;
+        return;
+      }
+
+      if (isPosHold) {
+        phLastTelemetry = data;
+        const prevPhase = posholdPhase;
+        posholdPhase = Number(data.posholdPhase) || 0;
+        posholdReason = Number(data.posholdReason) || 0;
+        const targetZ = Number(data.posholdTargetZ);
+        const phaseLabel = POSHOLD_PHASE_LABELS[posholdPhase] || '未知';
+        const targetText = Number.isFinite(targetZ) && posholdPhase >= 2 && posholdPhase <= 4
+          ? ` T:${targetZ.toFixed(2)}m` : '';
+        altitudeHoldStatus.textContent = `定点-${phaseLabel}${targetText}`;
+        if (phAutoLogging) {
+          appendPhLogRow(data, '');
+          if (posholdPhase >= 1 && posholdPhase <= 4) {
+            phSawActiveFlight = true;
+          }
+          if (data.cmdAck === 2 && !phSawActiveFlight && posholdPhase === 0) {
+            finishAndSavePhLog('takeoff_rejected');
+          } else if (phSawActiveFlight && (posholdPhase === 0 || posholdPhase === 5)) {
+            finishAndSavePhLog(posholdPhase === 5 ? 'auto_save_estop' : 'auto_save_landed');
+          }
+        }
+        const motHex = Number.isFinite(Number(data.flowMotion))
+          ? '0x' + Number(data.flowMotion).toString(16).toUpperCase().padStart(2, '0') : '--';
+        posholdDiag.textContent =
+          `ToF:raw=${data.tofRawMm ?? '--'}mm st=${data.tofRawStatus ?? '-'} ok=${data.tofOk ?? '-'} ` +
+          `age=${data.tofPollAgeMs ?? '--'}/${data.tofValidAgeMs ?? '--'}ms | ` +
+          `Flow:${motHex} sq=${data.flowSqual ?? '--'} | ` +
+          `M:${data.m1 ?? 0}/${data.m2 ?? 0}/${data.m3 ?? 0}/${data.m4 ?? 0}` +
+          (phAutoLogging ? ` [REC:${phLogRows.length - 1}]` : '');
+        syncPosHoldButtons();
+        const reasonText = POSHOLD_REASON_LABELS[posholdReason] || '';
+        if (!phSavedCurrentSession || prevPhase !== posholdPhase) {
+          if (posholdPhase === 0 && reasonText) {
+            if (posholdReason !== 12 || prevPhase !== 0) {
+              status.textContent = posholdReason === 12 ? reasonText : `定点阻断：${reasonText}`;
+            }
+          } else if (posholdPhase === 5) {
+            status.textContent = '急停已锁定：请确认安全后点击解除急停';
+          } else if (posholdPhase === 3) {
+            status.textContent = '定点悬停中：左杆松手定高，右杆松手锁位，可随时点一键降落';
+          } else if (posholdPhase === 4) {
+            status.textContent = '正在降落：确认落地后将自动停桨并保存日志';
+          }
+        }
         return;
       }
 
@@ -630,14 +969,21 @@
     }
 
     async function pollBattery() {
-      if (!desiredConnected) return;
+      if (!desiredConnected || batteryPollInFlight) return;
+      if (currentFlightMode === 0x02 && (Date.now() - lastWsTelemetryAt) < 1200) {
+        return;
+      }
+      batteryPollInFlight = true;
       try {
         const response = await fetch('/api/telemetry', { cache: 'no-store' });
+        if (!response.ok) return;
         const telemetry = await response.json();
         updateBattery(Number(telemetry.battery));
         updateFlightTelemetry(telemetry);
       } catch (_) {
         /* Keep the last valid reading visible while a short reconnect happens. */
+      } finally {
+        batteryPollInFlight = false;
       }
     }
 
@@ -645,6 +991,35 @@
       clearInterval(batteryPollTimer);
       pollBattery();
       batteryPollTimer = setInterval(pollBattery, 500);
+    }
+
+    async function probeFlightModeBeforeConnect(attempt = 0) {
+      if (desiredConnected) return;
+      try {
+        const response = await fetch('/api/features', { cache: 'no-store' });
+        if (response.ok) {
+          const features = await response.json();
+          if (typeof features.version === 'string' && features.version.length > 0) {
+            firmwareVersion.textContent = features.version;
+          }
+          const fm = Number(features.flightMode);
+          if (fm === 0x02 && currentFlightMode !== 0x02) {
+            currentFlightMode = 0x02;
+            state.throttle = ALT_HOLD_CENTER;
+            document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+            syncPosHoldButtons();
+            status.textContent = '定点模式已就绪：点击右上角连接后可一键起飞';
+            return;
+          }
+          if (fm === 0x01) {
+            return;
+          }
+        }
+      } catch (_) {}
+      if (!desiredConnected && attempt < 6) {
+        clearTimeout(preConnectProbeTimer);
+        preConnectProbeTimer = setTimeout(() => probeFlightModeBeforeConnect(attempt + 1), 1200);
+      }
     }
 
     function clampTrim(value) {
@@ -792,8 +1167,11 @@
         pointerId = null;
         if (isLeft) {
           state.yaw = 0;
-          const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
-          if (altitudeMode) {
+          if (currentFlightMode === 0x02) {
+            state.throttle = ALT_HOLD_CENTER;
+            savedY = 0;
+            knob.style.transform = 'translate(0,0)';
+          } else if (currentFlightMode === 0x01) {
             knob.style.transform = `translate(0,${savedY * 113}%)`;
           } else {
             state.throttle = 0;
@@ -811,6 +1189,20 @@
       stick.addEventListener('pointercancel', event => {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
+        if (currentFlightMode === 0x02) {
+          if (isLeft) {
+            state.yaw = 0;
+            state.throttle = ALT_HOLD_CENTER;
+            savedY = 0;
+          } else {
+            state.roll = 0;
+            state.pitch = 0;
+          }
+          knob.style.transform = 'translate(0,0)';
+          enabled = true;
+          sendControl(true);
+          return;
+        }
         if (isLeft) {
           state.yaw = 0;
           const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
@@ -833,6 +1225,20 @@
       stick.addEventListener('lostpointercapture', event => {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
+        if (currentFlightMode === 0x02) {
+          if (isLeft) {
+            state.yaw = 0;
+            state.throttle = ALT_HOLD_CENTER;
+            savedY = 0;
+          } else {
+            state.roll = 0;
+            state.pitch = 0;
+          }
+          knob.style.transform = 'translate(0,0)';
+          enabled = true;
+          sendControl(true);
+          return;
+        }
         if (isLeft) {
           state.yaw = 0;
           const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
@@ -905,6 +1311,61 @@
     function handleControlMessage(data) {
         if (!(data instanceof ArrayBuffer)) return;
         const bytes = new Uint8Array(data);
+        if (bytes.byteLength === WS_POSHOLD_TELEM_SIZE) {
+          const view = new DataView(data);
+          if (view.getUint32(0, true) === WS_POSHOLD_TELEM_MAGIC) {
+            lastWsTelemetryAt = Date.now();
+            const telem = {
+              uptimeMs: view.getUint32(4, true),
+              flightMode: view.getUint8(8),
+              posholdPhase: view.getUint8(9),
+              posholdReason: view.getUint8(10),
+              ridState: view.getUint8(11),
+              altitudeHolding: view.getUint8(12) === 1,
+              tofRawStatus: view.getUint8(13),
+              tofOk: view.getUint8(14),
+              flowMotion: view.getUint8(15),
+              flowSqual: view.getUint8(16),
+              cmdAck: view.getUint8(17),
+              m1: view.getUint16(18, true),
+              m2: view.getUint16(20, true),
+              m3: view.getUint16(22, true),
+              m4: view.getUint16(24, true),
+              tofMm: view.getUint16(26, true),
+              tofRawMm: view.getInt16(28, true),
+              tofPollAgeMs: view.getUint16(30, true),
+              tofValidAgeMs: view.getUint16(32, true),
+              tofEkfAgeMs: view.getUint16(34, true),
+              flowShutter: view.getUint16(36, true),
+              flowDx: view.getInt16(38, true),
+              flowDy: view.getInt16(40, true),
+              flowPollAgeMs: view.getUint16(42, true),
+              flowMotionAgeMs: view.getUint16(44, true),
+              linkAgeMs: view.getUint16(46, true),
+              battery: view.getFloat32(48, true),
+              relativeHeight: view.getFloat32(52, true),
+              posholdTargetX: view.getFloat32(56, true),
+              posholdTargetY: view.getFloat32(60, true),
+              posholdTargetZ: view.getFloat32(64, true),
+              estX: view.getFloat32(68, true),
+              estY: view.getFloat32(72, true),
+              estZ: view.getFloat32(76, true),
+              estVx: view.getFloat32(80, true),
+              estVy: view.getFloat32(84, true),
+              estVz: view.getFloat32(88, true),
+              roll: view.getFloat32(92, true),
+              pitch: view.getFloat32(96, true),
+              yaw: view.getFloat32(100, true),
+              cmdThrust: view.getFloat32(104, true),
+              cmdRoll: view.getFloat32(108, true),
+              cmdPitch: view.getFloat32(112, true),
+              cmdYaw: view.getFloat32(116, true)
+            };
+            updateBattery(telem.battery);
+            updateFlightTelemetry(telem);
+            return;
+          }
+        }
         if (bytes.byteLength === 4) {
           const view = new DataView(data);
           cameraAvailable = bytes[1] === 1;
@@ -959,8 +1420,21 @@
         let reconnectTimer = null;
         let disconnectedAt = 0;
         let congestedAt = 0;
+        let flightMode = 0;
+        let connectedAt = 0;
         const MAX_BUFFERED_BYTES = 120;
         const MAX_CONGESTION_MS = 250;
+        const PH_PING = new Uint8Array([0x50, 0x48, 0x01, 0x00]);
+
+        function sendPosHoldPing() {
+          if (!desired || !socket || socket.readyState !== WebSocket.OPEN) return;
+          if (active && latest) return;
+          const withinBootProbe = flightMode === 0 && (Date.now() - connectedAt) < 8000;
+          if (flightMode !== 2 && !withinBootProbe) return;
+          if (socket.bufferedAmount <= MAX_BUFFERED_BYTES) {
+            socket.send(PH_PING);
+          }
+        }
 
         function connect() {
           if (!desired || !endpoint || (socket && socket.readyState <= 1)) return;
@@ -971,8 +1445,10 @@
             const outage = disconnectedAt ? Date.now() - disconnectedAt : 0;
             disconnectedAt = 0;
             congestedAt = 0;
+            connectedAt = Date.now();
             if (outage > 1000) active = false;
             postMessage({ type: 'open', outage });
+            socket.send(PH_PING);
             sendLatest();
           };
           candidate.onmessage = event => {
@@ -1010,6 +1486,7 @@
           if (message.type === 'start') {
             desired = true;
             endpoint = message.endpoint;
+            flightMode = message.mode || 0;
             connect();
           } else if (message.type === 'stop') {
             desired = false;
@@ -1023,9 +1500,16 @@
             if (message.immediate) sendLatest();
           } else if (message.type === 'active') {
             active = message.active;
+          } else if (message.type === 'mode') {
+            flightMode = message.mode || 0;
+          } else if (message.type === 'phcmd') {
+            if (socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= 1024) {
+              socket.send(new Uint8Array([0x50, 0x48, 0x01, message.cmd & 0xff]));
+            }
           }
         };
         setInterval(sendLatest, 50);
+        setInterval(sendPosHoldPing, 100);
       `;
       controlWorker = new Worker(URL.createObjectURL(
         new Blob([source], { type: 'text/javascript' })));
@@ -1036,10 +1520,18 @@
         } else if (message.type === 'open') {
           controlConnected = true;
           if (enabled && message.outage > 1000) enabled = false;
-          status.textContent = enabled ? '网页控制中' : '触摸摇杆开始控制';
+          syncPosHoldButtons();
+          if (currentFlightMode === 0x02) {
+            status.textContent = enabled
+              ? '定点控制中'
+              : '定点就绪：请人工检查桨叶与电机后点一键起飞（自动保存日志）';
+          } else {
+            status.textContent = enabled ? '网页控制中' : '触摸摇杆开始控制';
+          }
           sendControl(true);
         } else if (message.type === 'close') {
           controlConnected = false;
+          syncPosHoldButtons();
           if (desiredConnected) status.textContent = '控制连接重连中';
         }
       };
@@ -1051,7 +1543,8 @@
       const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
       controlWorker.postMessage({
         type: 'start',
-        endpoint: `${protocol}://${location.host}/ws/control`
+        endpoint: `${protocol}://${location.host}/ws/control`,
+        mode: currentFlightMode
       });
     }
 
@@ -1254,13 +1747,18 @@
       const controlOffset = 0;
       const buffer = new ArrayBuffer(15);
       const data = new DataView(buffer);
-      const commandedRoll = Math.max(-15, Math.min(15, state.roll + Number(rollTrim.value)));
-      const commandedPitch = Math.max(-15, Math.min(15, state.pitch + Number(pitchTrim.value)));
+      const isPosHold = currentFlightMode === 0x02;
+      /* In POSHOLD_MODE, roll/pitch represent horizontal velocity stick input
+       * (deadzone ±1.2°); never add manual attitude trim or the drone drifts. */
+      const trimR = isPosHold ? 0 : Number(rollTrim.value);
+      const trimP = isPosHold ? 0 : Number(pitchTrim.value);
+      const commandedRoll = Math.max(-15, Math.min(15, state.roll + trimR));
+      const commandedPitch = Math.max(-15, Math.min(15, state.pitch + trimP));
       data.setFloat32(controlOffset + 0, commandedRoll, true);
       data.setFloat32(controlOffset + 4, commandedPitch, true);
       data.setFloat32(controlOffset + 8, state.yaw, true);
-      const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
-      const throttleUnlocked = !altitudeMode || altitudeHoldUnlocked;
+      const altitudeMode = currentFlightMode === 0x01 || isPosHold;
+      const throttleUnlocked = isPosHold ? true : (!altitudeMode || altitudeHoldUnlocked);
       const throttle = enabled && throttleUnlocked &&
         state.throttle >= THROTTLE_SEND_MIN ? state.throttle : 0;
       data.setUint16(controlOffset + 12, throttle, true);
@@ -1331,16 +1829,21 @@
 
 
     function startConnections() {
+      clearTimeout(preConnectProbeTimer);
       desiredConnected = true;
       settingsButton.disabled = true;
       connectToggle.textContent = '断开';
       connectToggle.classList.add('connected');
       status.textContent = '正在连接…';
       lastRenderedFrameAt = 0;
-      currentFlightMode = 0;
+      lastWsTelemetryAt = 0;
+      if (currentFlightMode !== 0x02) {
+        currentFlightMode = 0;
+      }
       altitudeHoldUnlocked = false;
       ridAirborneObserved = false;
       lastRidOperationState = 0;
+      syncPosHoldButtons();
       resetDisplayedFps(true);
       connectControl();
       startBatteryPolling();
@@ -1349,17 +1852,24 @@
     }
 
     function stopConnections() {
+      if (phAutoLogging && !phSavedCurrentSession && phLogRows.length > 1) {
+        finishAndSavePhLog('auto_save_disconnect');
+      }
       // Disconnect both WebSockets without manufacturing a zero-throttle
       // command. Only the control WS feeds Commander setpoints, so once it is
       // closed the existing Commander WDT naturally expires. The video WS has
       // no effect on the control timestamp.
       enabled = false;
       settingsButton.disabled = false;
-      status.textContent = '已断开';
+      if (!phSavedCurrentSession) {
+        status.textContent = '已断开';
+      }
       desiredConnected = false;
       clearTimeout(videoReconnectTimer);
+      clearTimeout(phRejectSaveTimer);
       clearInterval(batteryPollTimer);
       batteryPollTimer = null;
+      batteryPollInFlight = false;
       resetDisplayedFps(false);
       if (controlWorker) controlWorker.postMessage({ type: 'stop' });
       if (videoWorker) videoWorker.postMessage({ type: 'stop' });
@@ -1377,6 +1887,9 @@
       relativeHeight.textContent = 'H:--m';
       ridOperationStatus.textContent = '运行状态-未报告';
       altitudeHoldStatus.hidden = true;
+      posholdPhase = 0;
+      syncPosHoldButtons();
+      clearPosHoldEstopConfirm();
       battery.classList.remove('low', 'critical');
       connectToggle.textContent = '连接';
       connectToggle.classList.remove('connected');
@@ -1386,6 +1899,64 @@
     connectToggle.addEventListener('click', () => {
       if (desiredConnected) stopConnections();
       else startConnections();
+    });
+
+    phTakeoffBtn.addEventListener('click', async () => {
+      if (!desiredConnected || !controlConnected || currentFlightMode !== 0x02) return;
+      clearPosHoldEstopConfirm();
+      startAutoTakeoffLogSession();
+      state.throttle = ALT_HOLD_CENTER;
+      state.roll = 0;
+      state.pitch = 0;
+      state.yaw = 0;
+      enabled = true;
+      phLandBtn.disabled = false;
+      document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+      document.getElementById('rightKnob').style.transform = 'translate(0,0)';
+      sendControl(true);
+      const ok = await sendPosHoldCmd(1);
+      status.textContent = ok
+        ? `已起飞指令，落地后自动保存 ${phSessionFilename}`
+        : '一键起飞发送失败';
+    });
+
+    phLandBtn.addEventListener('click', async () => {
+      if (!desiredConnected || currentFlightMode !== 0x02) return;
+      clearPosHoldEstopConfirm();
+      if (phAutoLogging && phLastTelemetry) appendPhLogRow(phLastTelemetry, 'cmd_land');
+      state.throttle = ALT_HOLD_CENTER;
+      state.roll = 0;
+      state.pitch = 0;
+      state.yaw = 0;
+      enabled = true;
+      sendControl(true);
+      const ok = await sendPosHoldCmd(2);
+      status.textContent = ok
+        ? '已发送一键降落指令，确认落地后自动停桨并保存日志'
+        : '一键降落发送失败';
+    });
+
+    phEstopBtn.addEventListener('click', async () => {
+      if (!desiredConnected || currentFlightMode !== 0x02) return;
+      if (posholdPhase === 5) {
+        clearPosHoldEstopConfirm();
+        await sendPosHoldCmd(4);
+        status.textContent = '已解除急停，当前处于地面待命';
+        return;
+      }
+      if (!posholdEstopArmed) {
+        posholdEstopArmed = true;
+        phEstopBtn.classList.add('armed');
+        phEstopBtn.textContent = '再点急停!';
+        status.textContent = '警告：空中急停将立即停桨并导致坠落！2.5秒内再点确认';
+        clearTimeout(posholdEstopConfirmTimer);
+        posholdEstopConfirmTimer = setTimeout(clearPosHoldEstopConfirm, 2500);
+        return;
+      }
+      clearPosHoldEstopConfirm();
+      if (phAutoLogging && phLastTelemetry) appendPhLogRow(phLastTelemetry, 'cmd_estop');
+      await sendPosHoldCmd(3);
+      emergencyStop('急停已触发：已立即停桨');
     });
 
     const settingsPanel = document.getElementById('settingsPanel');
@@ -1464,6 +2035,7 @@
     loadSettings();
     bindStick('leftStick', 'leftKnob', true);
     bindStick('rightStick', 'rightKnob', false);
+    probeFlightModeBeforeConnect();
     const landscapeQuery = matchMedia('(orientation: landscape)');
     if (landscapeQuery.addEventListener) {
       landscapeQuery.addEventListener('change', event => handleOrientationChange(event.matches));
