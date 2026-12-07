@@ -223,8 +223,8 @@
       background: white;
       transition: .18s ease;
     }
-    .switch input:checked + .track { background: #36c86b; }
-    .switch input:checked + .track::after { transform: translateX(12px); }
+    .switch input:checked ~ .track { background: #36c86b; }
+    .switch input:checked ~ .track::after { transform: translateX(12px); }
     .switch input:checked ~ .switch-text { color: #36c86b; }
     .switch-text { color: white; transition: color .18s ease; }
     #settingsPanel {
@@ -233,22 +233,54 @@
       inset: 0;
       display: none;
       place-items: center;
-      padding: 24px;
-      background: rgba(0,0,0,.62);
-      touch-action: manipulation;
+      overflow-y: auto;
+      padding: max(10px, env(safe-area-inset-top))
+               max(14px, env(safe-area-inset-right))
+               max(10px, env(safe-area-inset-bottom))
+               max(14px, env(safe-area-inset-left));
+      background: rgba(0,0,0,.66);
+      touch-action: pan-y;
     }
     #settingsPanel.open { display: grid; }
     .settings-card {
-      width: min(360px, 88vw);
-      padding: 22px;
+      width: min(390px, 90vw);
+      max-height: calc(100vh - 20px);
+      max-height: calc(100dvh - 20px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+      padding: 18px 20px;
       display: grid;
-      gap: 14px;
+      gap: 12px;
       border: 1px solid rgba(255,255,255,.25);
       border-radius: 18px;
       background: #20262d;
       box-shadow: 0 18px 60px rgba(0,0,0,.5);
     }
-    .settings-card h2 { margin: 0 0 4px; font-size: 20px; }
+    .settings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .settings-card h2 { margin: 0; font-size: 19px; }
+    .settings-header .version-setting {
+      margin-left: auto;
+      gap: 6px;
+      font-size: 12px;
+    }
+    #closeSettingsTop {
+      min-height: 30px;
+      width: 30px;
+      padding: 0;
+      border-radius: 50%;
+      background: rgba(255,255,255,.09);
+      color: #dce5ec;
+      font: 650 14px system-ui, sans-serif;
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
     .trim-setting {
       display: grid;
       grid-template-columns: 72px 1fr 48px;
@@ -256,7 +288,7 @@
       gap: 10px;
       font-size: 14px;
     }
-    .trim-setting input { width: 100%; accent-color: #36c86b; }
+    .trim-setting input { width: 100%; accent-color: #36c86b; touch-action: pan-x; }
     .trim-setting output {
       text-align: right;
       color: #79dfa0;
@@ -274,13 +306,24 @@
       color: #dce5ec;
       font-variant-numeric: tabular-nums;
     }
-    .camera-setting {
-      min-height: 34px;
+    .settings-switches-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    .setting-row {
+      min-height: 36px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0;
+      padding: 4px 10px;
+      border: 1px solid rgba(255,255,255,.12);
+      border-radius: 11px;
+      background: rgba(255,255,255,.035);
+      font-size: 13px;
+      touch-action: pan-y;
     }
+    .setting-row .switch-text { font-size: 13px; font-weight: 600; color: #dce5ec; }
     .camera-options {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -288,7 +331,7 @@
     }
     .camera-options.hidden { display: none; }
     .flip-option {
-      min-height: 44px;
+      min-height: 40px;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -298,6 +341,7 @@
       background: rgba(255,255,255,.045);
       color: #dce5ec;
       cursor: pointer;
+      touch-action: pan-y;
     }
     .flip-option input { position: absolute; opacity: 0; pointer-events: none; }
     .flip-check {
@@ -328,13 +372,20 @@
       border-color: rgba(54,200,107,.55);
       background: rgba(54,200,107,.10);
     }
+    .settings-actions {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 9px;
+    }
     .settings-card button {
-      min-height: 46px;
+      min-height: 42px;
       border: 0;
       border-radius: 12px;
       color: white;
       background: #3b4652;
-      font: 650 15px system-ui, sans-serif;
+      font: 650 14px system-ui, sans-serif;
+      cursor: pointer;
+      touch-action: pan-y;
     }
     #firmwareUpdate { background: #258bd2; }
     .controls {
@@ -419,6 +470,25 @@
       .poshold-dock { gap: 6px; }
       .poshold-dock button { min-height: 29px; padding: 0 10px; font-size: 11px; }
       #status { bottom: 5px; padding: 4px 12px; font-size: 10px; }
+      .settings-card {
+        width: min(560px, 94vw);
+        padding: 12px 16px;
+        gap: 9px;
+      }
+      .settings-card h2 { font-size: 17px; }
+      .trim-setting { font-size: 13px; gap: 8px; }
+      .settings-switches-grid {
+        grid-template-columns: 1fr 1fr;
+        gap: 7px 10px;
+      }
+      .setting-row { min-height: 32px; padding: 3px 9px; }
+      .setting-row .switch-text { font-size: 12px; }
+      .flip-option { min-height: 34px; font-size: 12px; }
+      .settings-actions {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .settings-actions button { min-height: 36px; font-size: 13px; padding: 0 8px; }
     }
     @media (orientation: portrait) {
       #landscapeGate { display: none; }
@@ -451,7 +521,7 @@
       .switch { gap: 4px; padding: 0 6px; }
       .track { width: 26px; height: 16px; }
       .track::after { top: 3px; left: 3px; width: 10px; height: 10px; }
-      .switch input:checked + .track::after { transform: translateX(10px); }
+      .switch input:checked ~ .track::after { transform: translateX(10px); }
       .stick { --size: clamp(120px, 36vw, 156px); }
       .controls {
         left: max(12px, env(safe-area-inset-left));
@@ -476,7 +546,14 @@
   </aside>
   <aside id="settingsPanel">
     <div class="settings-card">
-      <h2>设置</h2>
+      <div class="settings-header">
+        <h2>设置</h2>
+        <div class="version-setting">
+          <span>当前版本</span>
+          <output id="firmwareVersion">--</output>
+        </div>
+        <button id="closeSettingsTop" type="button" aria-label="关闭">✕</button>
+      </div>
       <label class="trim-setting">
         <span>Roll微调</span>
         <input id="rollTrim" type="range" min="-5" max="5" step="0.1" value="0">
@@ -488,11 +565,28 @@
         <output id="pitchTrimValue">+0.0°</output>
       </label>
       <div class="settings-divider"></div>
-      <label class="switch camera-setting">
-        <input id="cameraFlipSetting" type="checkbox">
-        <span class="track"></span>
-        <span class="switch-text">摄像头翻转</span>
-      </label>
+      <div class="settings-switches-grid">
+        <label class="switch setting-row">
+          <input id="cameraFlipSetting" type="checkbox">
+          <span class="switch-text">摄像头翻转</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="rotationLockSetting" type="checkbox" checked>
+          <span class="switch-text">锁定旋转</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="autoSaveLogSetting" type="checkbox" checked>
+          <span class="switch-text">自动保存日志</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="showDetailDiagSetting" type="checkbox" checked>
+          <span class="switch-text">显示详细数据</span>
+          <span class="track"></span>
+        </label>
+      </div>
       <div id="cameraFlipOptions" class="camera-options hidden">
         <label class="flip-option">
           <input id="cameraFlipHorizontal" type="checkbox" checked>
@@ -506,13 +600,11 @@
         </label>
       </div>
       <div class="settings-divider"></div>
-      <div class="version-setting">
-        <span>当前版本</span>
-        <output id="firmwareVersion">--</output>
+      <div class="settings-actions">
+        <button id="resetSettings" type="button">重置所有设置</button>
+        <button id="firmwareUpdate" type="button">固件更新</button>
+        <button id="closeSettings" type="button">关闭</button>
       </div>
-      <button id="resetSettings" type="button">重置所有设置</button>
-      <button id="firmwareUpdate" type="button">固件更新</button>
-      <button id="closeSettings" type="button">关闭</button>
     </div>
   </aside>
   <main id="app">
@@ -579,6 +671,7 @@
     const landscapeHint = document.getElementById('landscapeHint');
     const connectToggle = document.getElementById('connectToggle');
     const settingsButton = document.getElementById('settings');
+    const settingsPanel = document.getElementById('settingsPanel');
     const rollTrim = document.getElementById('rollTrim');
     const pitchTrim = document.getElementById('pitchTrim');
     const rollTrimValue = document.getElementById('rollTrimValue');
@@ -588,6 +681,10 @@
     const cameraFlipHorizontal = document.getElementById('cameraFlipHorizontal');
     const cameraFlipVertical = document.getElementById('cameraFlipVertical');
     const cameraFlipOptions = document.getElementById('cameraFlipOptions');
+    const rotationLockSetting = document.getElementById('rotationLockSetting');
+    const autoSaveLogSetting = document.getElementById('autoSaveLogSetting');
+    const showDetailDiagSetting = document.getElementById('showDetailDiagSetting');
+    const orientationToggle = document.getElementById('orientationToggle');
     const firmwareVersion = document.getElementById('firmwareVersion');
     const relativeHeight = document.getElementById('relativeHeight');
     const ridOperationStatus = document.getElementById('ridOperationStatus');
@@ -611,7 +708,10 @@
       yawLocked: true,
       cameraFlipEnabled: false,
       cameraFlipHorizontal: true,
-      cameraFlipVertical: true
+      cameraFlipVertical: true,
+      rotationLocked: true,
+      autoSaveLog: true,
+      showDetailDiag: true
     });
     const WS_VIDEO_MAGIC = 0x44575654;
     const WS_VIDEO_HEADER_SIZE = 34;
@@ -622,6 +722,8 @@
     let controlConnected = false;
     let videoWorker = null;
     let landscapeLockRequested = false;
+    let lockedExactOrientation = '';
+    let manualOrientationSwitching = false;
     let wsVideoFrameId = -1;
     let wsVideoFrame = null;
     let wsVideoReceived = 0;
@@ -814,7 +916,12 @@
       const isPosHold = currentFlightMode === 0x02;
       posholdLeftDock.hidden = !isPosHold;
       posholdRightDock.hidden = !isPosHold;
-      posholdDiag.hidden = !(isPosHold && desiredConnected);
+      posholdDiag.hidden = !(isPosHold && desiredConnected && showDetailDiagSetting.checked);
+      settingsButton.disabled = desiredConnected && !(isPosHold && posholdPhase === 0);
+      if (desiredConnected && isPosHold && posholdPhase !== 0 &&
+          settingsPanel.classList.contains('open')) {
+        settingsPanel.classList.remove('open');
+      }
       const carefreeWrap = carefree.closest('.switch');
       if (isPosHold) {
         if (carefree.checked) {
@@ -929,7 +1036,7 @@
         state.yaw = 0;
         document.getElementById('leftKnob').style.transform = 'translate(0,0)';
         status.textContent = desiredConnected
-          ? '定点待命：请人工检查桨叶与电机后点击一键起飞（将自动按时间保存日志）'
+          ? `定点待命：请人工检查桨叶与电机后点击一键起飞${autoSaveLogSetting.checked ? '（自动保存日志）' : ''}`
           : '定点模式已识别：请先点击右上角连接';
       }
       if (previousAltitudeMode && !altitudeMode) {
@@ -987,7 +1094,9 @@
           } else if (posholdPhase === 3) {
             status.textContent = '定点悬停中：左杆松手定高，右杆松手锁位，可随时点一键降落';
           } else if (posholdPhase === 4) {
-            status.textContent = '正在降落：确认落地后将自动停桨并保存日志';
+            status.textContent = autoSaveLogSetting.checked
+              ? '正在平稳降落：确认落地后自动停桨并保存日志'
+              : '正在平稳降落：确认落地后将自动停桨';
           }
         }
         return;
@@ -1081,6 +1190,84 @@
       wsVideoImage.style.transform = `scale(${scaleX},${scaleY})`;
     }
 
+    function syncOrientationUi() {
+      const isLandscape = matchMedia('(orientation: landscape)').matches;
+      orientationToggle.disabled = false;
+      orientationToggle.textContent = isLandscape ? '竖屏' : '横屏';
+    }
+
+    function getExactOrientationTarget(mode) {
+      const cur = (screen.orientation && typeof screen.orientation.type === 'string')
+        ? screen.orientation.type : '';
+      if (mode === 'landscape') {
+        return (cur === 'landscape-primary' || cur === 'landscape-secondary')
+          ? cur : 'landscape-primary';
+      }
+      return (cur === 'portrait-primary' || cur === 'portrait-secondary')
+        ? cur : 'portrait-primary';
+    }
+
+    async function lockCurrentScreenOrientation(allowFullscreenFallback = false) {
+      if (!rotationLockSetting.checked) return false;
+      const isLandscape = matchMedia('(orientation: landscape)').matches;
+      const mode = isLandscape ? 'landscape' : 'portrait';
+      const exactType = getExactOrientationTarget(mode);
+
+      async function tryLock() {
+        if (!screen.orientation || !screen.orientation.lock) return false;
+        try {
+          await screen.orientation.lock(exactType);
+          lockedExactOrientation = (screen.orientation.type && screen.orientation.type.length > 0)
+            ? screen.orientation.type : exactType;
+          return true;
+        } catch (_) {
+          try {
+            await screen.orientation.lock(mode);
+            lockedExactOrientation = (screen.orientation.type && screen.orientation.type.length > 0)
+              ? screen.orientation.type : exactType;
+            return true;
+          } catch (__) {
+            return false;
+          }
+        }
+      }
+
+      if (await tryLock()) {
+        syncOrientationUi();
+        return true;
+      }
+      if (allowFullscreenFallback && !document.fullscreenElement &&
+          document.documentElement.requestFullscreen) {
+        try {
+          await document.documentElement.requestFullscreen();
+        } catch (_) {}
+        if (await tryLock()) {
+          syncOrientationUi();
+          return true;
+        }
+      }
+      syncOrientationUi();
+      return false;
+    }
+
+    function applyRotationLock(fromUserGesture = false) {
+      syncOrientationUi();
+      if (rotationLockSetting.checked) {
+        if (fromUserGesture) {
+          const isMobile = matchMedia('(pointer: coarse)').matches;
+          lockCurrentScreenOrientation(isMobile).then(ok => {
+            landscapeLockRequested = ok;
+          });
+        }
+      } else {
+        landscapeLockRequested = false;
+        lockedExactOrientation = '';
+        if (screen.orientation && screen.orientation.unlock) {
+          try { screen.orientation.unlock(); } catch (_) {}
+        }
+      }
+    }
+
     function applySettings(settings) {
       rollTrim.value = clampTrim(settings.rollTrim);
       pitchTrim.value = clampTrim(settings.pitchTrim);
@@ -1091,8 +1278,12 @@
       cameraFlipSetting.checked = cameraFlip.checked;
       cameraFlipHorizontal.checked = settings.cameraFlipHorizontal !== false;
       cameraFlipVertical.checked = settings.cameraFlipVertical !== false;
+      rotationLockSetting.checked = settings.rotationLocked !== false;
+      autoSaveLogSetting.checked = settings.autoSaveLog !== false;
+      showDetailDiagSetting.checked = settings.showDetailDiag !== false;
       updateTrimLabels();
       applyCameraFlip();
+      applyRotationLock(false);
     }
 
     function saveSettings() {
@@ -1103,7 +1294,10 @@
         yawLocked: yawLocked.checked,
         cameraFlipEnabled: cameraFlip.checked,
         cameraFlipHorizontal: cameraFlipHorizontal.checked,
-        cameraFlipVertical: cameraFlipVertical.checked
+        cameraFlipVertical: cameraFlipVertical.checked,
+        rotationLocked: rotationLockSetting.checked,
+        autoSaveLog: autoSaveLogSetting.checked,
+        showDetailDiag: showDetailDiagSetting.checked
       };
       try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings)); }
       catch (_) { /* Private browsing or disabled storage: keep session values. */ }
@@ -1176,10 +1370,23 @@
           status.textContent = '控制连接中';
           return;
         }
-        if (!landscapeLockRequested &&
-            matchMedia('(orientation: landscape)').matches) {
+        if (currentFlightMode === 0x02) {
+          const box = stick.getBoundingClientRect();
+          const radius = box.width / 2;
+          const initDist = radius > 0
+            ? Math.hypot((event.clientX - box.left - radius) / radius,
+                         (event.clientY - box.top - radius) / radius)
+            : 0;
+          /* Reject accidental palm/bezel touches on the outer stick ring (>0.65R)
+           * when holding the phone in landscape; intentional thumb drags start
+           * on/near the center knob and can drag freely out to 100%. */
+          if (initDist > 0.65) {
+            return;
+          }
+        }
+        if (rotationLockSetting.checked && !landscapeLockRequested) {
           landscapeLockRequested = true;
-          enterLandscape().then(success => {
+          lockCurrentScreenOrientation(false).then(success => {
             landscapeLockRequested = success;
           });
         }
@@ -1558,7 +1765,7 @@
           if (currentFlightMode === 0x02) {
             status.textContent = enabled
               ? '定点控制中'
-              : '定点就绪：请人工检查桨叶与电机后点一键起飞（自动保存日志）';
+              : `定点就绪：请人工检查桨叶与电机后点一键起飞${autoSaveLogSetting.checked ? '（自动保存日志）' : ''}`;
           } else {
             status.textContent = enabled ? '网页控制中' : '触摸摇杆开始控制';
           }
@@ -1686,6 +1893,7 @@
     }
 
     async function enterLandscape() {
+      manualOrientationSwitching = true;
       let fullscreenReady = Boolean(document.fullscreenElement);
       let orientationReady = matchMedia('(orientation: landscape)').matches;
       let orientationLocked = false;
@@ -1703,22 +1911,46 @@
       }
 
       if (screen.orientation && screen.orientation.lock) {
+        /* When rotationLockSetting is enabled, lock to a single exact angle
+         * ('landscape-primary' or current 'landscape-secondary') rather than
+         * generic 'landscape' so 0 deg <-> 180 deg gravity flips are blocked. */
+        const targetLock = rotationLockSetting.checked
+          ? getExactOrientationTarget('landscape')
+          : 'landscape';
         try {
-          await screen.orientation.lock('landscape');
+          await screen.orientation.lock(targetLock);
           orientationReady = true;
           orientationLocked = true;
+          lockedExactOrientation = rotationLockSetting.checked
+            ? ((screen.orientation.type && screen.orientation.type.startsWith('landscape'))
+                ? screen.orientation.type : targetLock)
+            : '';
         } catch (error) {
-          orientationReady = matchMedia('(orientation: landscape)').matches;
+          try {
+            await screen.orientation.lock('landscape');
+            orientationReady = true;
+            orientationLocked = true;
+            lockedExactOrientation = rotationLockSetting.checked
+              ? ((screen.orientation.type && screen.orientation.type.startsWith('landscape'))
+                  ? screen.orientation.type : 'landscape-primary')
+              : '';
+          } catch (_) {
+            orientationReady = matchMedia('(orientation: landscape)').matches;
+          }
         }
       }
 
+      manualOrientationSwitching = false;
+      landscapeLockRequested = orientationLocked;
       if (!orientationReady) {
-        landscapeHint.textContent = '当前浏览器无法锁定方向，请直接横放手机';
+        landscapeHint.textContent = '当前浏览器无法自动横屏，请直接横放手机';
       }
+      syncOrientationUi();
       return orientationLocked;
     }
 
     async function enterPortraitMode() {
+      manualOrientationSwitching = true;
       landscapeLockRequested = false;
 
       let portraitLocked = false;
@@ -1730,37 +1962,58 @@
         /* Orientation lock may still work without fullscreen. */
       }
 
-      try {
-        if (screen.orientation && screen.orientation.lock) {
-          await screen.orientation.lock('portrait');
+      if (screen.orientation && screen.orientation.lock) {
+        const targetLock = rotationLockSetting.checked
+          ? getExactOrientationTarget('portrait')
+          : 'portrait';
+        try {
+          await screen.orientation.lock(targetLock);
           portraitLocked = true;
+          lockedExactOrientation = rotationLockSetting.checked
+            ? ((screen.orientation.type && screen.orientation.type.startsWith('portrait'))
+                ? screen.orientation.type : targetLock)
+            : '';
+        } catch (error) {
+          try {
+            await screen.orientation.lock('portrait');
+            portraitLocked = true;
+            lockedExactOrientation = rotationLockSetting.checked
+              ? ((screen.orientation.type && screen.orientation.type.startsWith('portrait'))
+                  ? screen.orientation.type : 'portrait-primary')
+              : '';
+          } catch (_) {
+            portraitLocked = false;
+          }
         }
-      } catch (error) {
-        portraitLocked = false;
       }
 
+      manualOrientationSwitching = false;
       if (!portraitLocked) {
-        try {
-          if (screen.orientation && screen.orientation.unlock) {
-            screen.orientation.unlock();
+        lockedExactOrientation = '';
+        if (!rotationLockSetting.checked) {
+          try {
+            if (screen.orientation && screen.orientation.unlock) {
+              screen.orientation.unlock();
+            }
+          } catch (error) {
+            /* The browser may not implement orientation unlocking. */
           }
-        } catch (error) {
-          /* The browser may not implement orientation unlocking. */
-        }
-        try {
-          if (document.fullscreenElement && document.exitFullscreen) {
-            await document.exitFullscreen();
+          try {
+            if (document.fullscreenElement && document.exitFullscreen) {
+              await document.exitFullscreen();
+            }
+          } catch (error) {
+            /* Exiting fullscreen can be rejected while the page is changing. */
           }
-        } catch (error) {
-          /* Exiting fullscreen can be rejected while the page is changing. */
         }
         landscapeHint.textContent = '无法自动切换竖屏，请将手机竖直放置';
       }
+      syncOrientationUi();
+      return portraitLocked;
     }
 
     function handleOrientationChange(isLandscape) {
-      document.getElementById('orientationToggle').textContent =
-        isLandscape ? '竖屏' : '横屏';
+      syncOrientationUi();
       if (isLandscape) {
         landscapeHint.textContent = '已进入横屏控制';
       } else {
@@ -1769,6 +2022,9 @@
     }
 
     function toggleOrientation() {
+      /* Manual portrait/landscape switching is always allowed even when
+       * connected and even when rotationLockSetting is enabled; rotation lock
+       * only blocks automatic gravity flips (including 0 <-> 180 deg). */
       if (matchMedia('(orientation: landscape)').matches) {
         enterPortraitMode();
       } else {
@@ -1786,8 +2042,11 @@
        * (deadzone ±1.2°); never add manual attitude trim or the drone drifts. */
       const trimR = isPosHold ? 0 : Number(rollTrim.value);
       const trimP = isPosHold ? 0 : Number(pitchTrim.value);
-      const commandedRoll = Math.max(-15, Math.min(15, state.roll + trimR));
-      const commandedPitch = Math.max(-15, Math.min(15, state.pitch + trimP));
+      /* During automatic POSHOLD spinup (1), takeoff climb (2), and landing (4),
+       * keep horizontal stick zeroed so accidental touches never bank the craft. */
+      const blockAutoXY = isPosHold && (posholdPhase === 1 || posholdPhase === 2 || posholdPhase === 4);
+      const commandedRoll = blockAutoXY ? 0 : Math.max(-15, Math.min(15, state.roll + trimR));
+      const commandedPitch = blockAutoXY ? 0 : Math.max(-15, Math.min(15, state.pitch + trimP));
       data.setFloat32(controlOffset + 0, commandedRoll, true);
       data.setFloat32(controlOffset + 4, commandedPitch, true);
       data.setFloat32(controlOffset + 8, state.yaw, true);
@@ -1932,14 +2191,34 @@
     }
 
     connectToggle.addEventListener('click', () => {
-      if (desiredConnected) stopConnections();
-      else startConnections();
+      if (desiredConnected) {
+        stopConnections();
+      } else {
+        if (rotationLockSetting.checked) {
+          const isMobile = matchMedia('(pointer: coarse)').matches;
+          lockCurrentScreenOrientation(isMobile).then(ok => {
+            landscapeLockRequested = ok;
+          });
+        }
+        startConnections();
+      }
     });
 
     phTakeoffBtn.addEventListener('click', async () => {
       if (!desiredConnected || !controlConnected || currentFlightMode !== 0x02) return;
       clearPosHoldEstopConfirm();
-      startAutoTakeoffLogSession();
+      if (rotationLockSetting.checked && !landscapeLockRequested) {
+        lockCurrentScreenOrientation(false).then(ok => {
+          landscapeLockRequested = ok;
+        });
+      }
+      if (autoSaveLogSetting.checked) {
+        startAutoTakeoffLogSession();
+      } else {
+        phAutoLogging = false;
+        phSavedCurrentSession = false;
+        phSawActiveFlight = false;
+      }
       state.throttle = ALT_HOLD_CENTER;
       state.roll = 0;
       state.pitch = 0;
@@ -1951,7 +2230,9 @@
       sendControl(true);
       const ok = await sendPosHoldCmd(1);
       status.textContent = ok
-        ? `已起飞指令，落地后自动保存 ${phSessionFilename}`
+        ? (autoSaveLogSetting.checked
+            ? `已起飞指令，落地后自动保存 ${phSessionFilename}`
+            : '已发送一键起飞指令')
         : '一键起飞发送失败';
       /* Fast automatic retry if first takeoff pulse hit a transient link/sensor warmup. */
       clearTimeout(phTakeoffRetryTimer);
@@ -1966,7 +2247,9 @@
         }
         sendControl(true);
         await sendPosHoldCmd(1);
-        status.textContent = `首次起飞未就绪，已自动快速重试起飞 (${phSessionFilename})`;
+        status.textContent = autoSaveLogSetting.checked
+          ? `首次起飞未就绪，已自动快速重试起飞 (${phSessionFilename})`
+          : '首次起飞未就绪，已自动快速重试起飞';
       }, 320);
     });
 
@@ -1984,7 +2267,9 @@
       sendControl(true);
       const ok = await sendPosHoldCmd(2);
       status.textContent = ok
-        ? '已发送一键降落指令，确认落地后自动停桨并保存日志'
+        ? (autoSaveLogSetting.checked
+            ? '已发送一键降落指令，平稳降落确认后自动停桨并保存日志'
+            : '已发送一键降落指令，平稳降落确认后将自动停桨')
         : '一键降落发送失败';
     });
 
@@ -2013,7 +2298,6 @@
       emergencyStop('急停已触发：已立即停桨');
     });
 
-    const settingsPanel = document.getElementById('settingsPanel');
     async function loadFirmwareVersion() {
       try {
         const response = await fetch('/api/features', { cache: 'no-store' });
@@ -2031,8 +2315,36 @@
     document.getElementById('closeSettings').addEventListener('click', () => {
       settingsPanel.classList.remove('open');
     });
+    document.getElementById('closeSettingsTop').addEventListener('click', () => {
+      settingsPanel.classList.remove('open');
+    });
+    settingsPanel.addEventListener('click', event => {
+      if (event.target === settingsPanel) {
+        settingsPanel.classList.remove('open');
+      }
+    });
     rollTrim.addEventListener('input', () => { updateTrimLabels(); saveSettings(); });
     pitchTrim.addEventListener('input', () => { updateTrimLabels(); saveSettings(); });
+    rotationLockSetting.addEventListener('change', () => {
+      applyRotationLock(true);
+      saveSettings();
+      status.textContent = rotationLockSetting.checked
+        ? '已开启防自动翻转锁定（仍可随时点击顶部「横屏/竖屏」手动切换）'
+        : '已关闭旋转锁定，屏幕可随手机重力自由旋转';
+    });
+    autoSaveLogSetting.addEventListener('change', () => {
+      if (!autoSaveLogSetting.checked && phAutoLogging) {
+        clearTimeout(phRejectSaveTimer);
+        phRejectSaveTimer = null;
+        phAutoLogging = false;
+      }
+      saveSettings();
+      syncPosHoldButtons();
+    });
+    showDetailDiagSetting.addEventListener('change', () => {
+      saveSettings();
+      syncPosHoldButtons();
+    });
     cameraFlip.addEventListener('change', () => {
       applyCameraFlip();
       saveSettings();
@@ -2071,7 +2383,8 @@
     });
     document.getElementById('firmwareUpdate').addEventListener('click', () => {
       emergencyStop('已停止控制');
-        sendControl(true);
+      sendControl(true);
+      if (desiredConnected) stopConnections();
       setTimeout(() => { location.href = '/update'; }, 60);
     });
     document.getElementById('enterLandscape').addEventListener('click', enterLandscape);
@@ -2101,11 +2414,21 @@
     } else {
       landscapeQuery.addListener(event => handleOrientationChange(event.matches));
     }
+    if (screen.orientation && screen.orientation.addEventListener) {
+      screen.orientation.addEventListener('change', () => {
+        syncOrientationUi();
+        if (rotationLockSetting.checked && !manualOrientationSwitching &&
+            lockedExactOrientation && screen.orientation.type &&
+            screen.orientation.type !== lockedExactOrientation &&
+            screen.orientation.lock) {
+          screen.orientation.lock(lockedExactOrientation).catch(() => {});
+        }
+      });
+    }
     landscapeHint.textContent = landscapeQuery.matches
       ? '已进入横屏控制'
       : '请将手机横放，页面会自动切换';
-    document.getElementById('orientationToggle').textContent =
-      landscapeQuery.matches ? '竖屏' : '横屏';
+    syncOrientationUi();
     setInterval(() => {
       const now = performance.now();
     }, 500);

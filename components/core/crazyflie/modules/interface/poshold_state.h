@@ -61,6 +61,7 @@ typedef struct {
   uint8_t  tofRawStatus;    /* raw VL53L1X RangeStatus */
   bool     flowAlive;       /* PMW3901 SPI polling alive within 400 ms */
   bool     flowMotionFresh; /* PMW3901 motion==0xB0 within 500 ms (diagnostic) */
+  uint8_t  flowSqual;       /* PMW3901 surface quality (0 = unknown/legacy caller) */
   uint32_t linkAgeMs;       /* elapsed ms since last valid control packet */
 } poshold_input_t;
 
@@ -84,6 +85,7 @@ typedef struct {
   bool             xyMoving;
   bool             xyBraking;
   bool             landingProtection;
+  bool             touchdownSpoolActive;
   bool             spinupActive;
 } poshold_state_t;
 
@@ -147,6 +149,7 @@ void posholdRuntimeReset(void);
 bool posholdRuntimeRequestCommand(poshold_cmd_t cmd);
 bool posholdRuntimeIsSpinupActive(void);
 bool posholdRuntimeIsLandingProtectionActive(void);
+bool posholdRuntimeIsTouchdownSpoolActive(void);
 poshold_phase_t posholdRuntimeGetPhase(void);
 poshold_reason_t posholdRuntimeGetReason(void);
 float posholdRuntimeGetTargetZ(void);

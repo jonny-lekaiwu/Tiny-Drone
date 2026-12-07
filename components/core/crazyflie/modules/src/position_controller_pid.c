@@ -97,11 +97,19 @@ static bool posholdVelDerivValid = false;
 static float posholdPrevBodyVx = 0.0f;
 static float posholdPrevBodyVy = 0.0f;
 static uint16_t posholdTakeoffRampSteps = 0U;
+static volatile bool posholdLandingActive = false;
+static volatile bool posholdTouchdownSpoolActive = false;
+static bool posholdLandingApplied = false;
+static bool posholdTouchdownSpoolApplied = false;
+static float posholdLastAirborneThrust = 0.0f;
+static float posholdLandingCeiling = 0.0f;
 
 #define POSHOLD_VEL_DERIV_LPF_HZ 6.0f
 #define POSHOLD_VEL_MEAS_KD      0.75f
 #define POSHOLD_RP_LIMIT_DEG     12.0f
-#define POSHOLD_TAKEOFF_RAMP_STEPS 25U
+#define POSHOLD_TAKEOFF_RAMP_STEPS 16U
+#define POSHOLD_SPOOL_DOWN_RATE_PER_S    28000.0f
+#define POSHOLD_LANDING_MAX_MARGIN       1200.0f
 
 #define VERTICAL_TAKEOVER_BLEND_STEPS 60U
 
@@ -121,6 +129,12 @@ void positionControllerSetVerticalLandingProtection(bool enabled)
 void positionControllerSetVerticalDescentThrustLimit(bool enabled)
 {
   verticalDescentThrustLimit = enabled;
+}
+
+void positionControllerSetPosHoldLanding(bool landingActive, bool spoolDownActive)
+{
+  posholdLandingActive = landingActive;
+  posholdTouchdownSpoolActive = landingActive && spoolDownActive;
 }
 
 #define DT (float)(1.0f/POSITION_RATE)
@@ -256,12 +270,21 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
   /* 1:1 Crazyflie body-frame position & velocity controller for POSHOLD_MODE only.
    * STABILIZE, ALTHOLD, and POSSET continue through the original path below unchanged. */
   if (get_flight_mode() == POSHOLD_MODE) {
-    if (verticalLandingProtection && !verticalLandingProtectionApplied) {
+    if (posholdLandingActive && !posholdLandingApplied) {
+      /* Preserve pidVZ integral on HOVER -> LANDING so battery-compensated
+       * hover thrust (~44000 at 3.38V) supports a gentle controlled flare
+       * instead of dropping abruptly to thrustBase (40000). */
       pidReset(&this.pidZ.pid);
-      pidReset(&this.pidVZ.pid);
-      verticalLandingProtectionApplied = true;
-    } else if (!verticalLandingProtection) {
-      verticalLandingProtectionApplied = false;
+      const float baseHover = (posholdLastAirborneThrust > (float)this.thrustBase)
+                                  ? posholdLastAirborneThrust
+                                  : (float)this.thrustBase;
+      posholdLandingCeiling = constrain(baseHover + POSHOLD_LANDING_MAX_MARGIN,
+                                        (float)this.thrustBase, 58000.0f);
+      posholdLandingApplied = true;
+      posholdTouchdownSpoolApplied = false;
+    } else if (!posholdLandingActive) {
+      posholdLandingApplied = false;
+      posholdTouchdownSpoolApplied = false;
     }
 
     /* Tuned for Tiny-Drone camera airframe (identified ~220 ms attitude lag):
@@ -345,17 +368,37 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     posholdPrevBodyVx = state_body_vx;
     posholdPrevBodyVy = state_body_vy;
 
-    const float vxOut = runPid(state_body_vx, &this.pidVX, setpoint_velocity.x, DT) -
-                        POSHOLD_VEL_MEAS_KD * dvxFilt;
-    const float vyOut = runPid(state_body_vy, &this.pidVY, setpoint_velocity.y, DT) -
-                        POSHOLD_VEL_MEAS_KD * dvyFilt;
+    float vxOut = runPid(state_body_vx, &this.pidVX, setpoint_velocity.x, DT) -
+                  POSHOLD_VEL_MEAS_KD * dvxFilt;
+    float vyOut = runPid(state_body_vy, &this.pidVY, setpoint_velocity.y, DT) -
+                  POSHOLD_VEL_MEAS_KD * dvyFilt;
+
+    float rpLimitNow = POSHOLD_RP_LIMIT_DEG;
+    if (posholdLandingActive && state->position.z < 0.10f) {
+      /* Compensate kalman_core z_g=0.10m optical-flow clamp below 10cm while
+       * preserving learned pidVX/pidVY integral level trim. */
+      const float zScale = constrain(state->position.z / 0.10f, 0.45f, 1.0f);
+      const float vxTrim = this.pidVX.pid.integ * this.pidVX.pid.ki;
+      const float vyTrim = this.pidVY.pid.integ * this.pidVY.pid.ki;
+      vxOut = vxTrim + (vxOut - vxTrim) * zScale;
+      vyOut = vyTrim + (vyOut - vyTrim) * zScale;
+      rpLimitNow = 4.5f;
+    }
 
     attitude->pitch = -vxOut;
     attitude->roll  = -vyOut;
 
-    attitude->roll  = constrain(attitude->roll,  -POSHOLD_RP_LIMIT_DEG, POSHOLD_RP_LIMIT_DEG);
-    attitude->pitch = constrain(attitude->pitch, -POSHOLD_RP_LIMIT_DEG, POSHOLD_RP_LIMIT_DEG);
+    attitude->roll  = constrain(attitude->roll,  -rpLimitNow, rpLimitNow);
+    attitude->pitch = constrain(attitude->pitch, -rpLimitNow, rpLimitNow);
 
+    if (posholdLandingActive && state->position.z <= 0.095f &&
+        state->velocity.z > -0.10f && !posholdTouchdownSpoolActive) {
+      /* Bleed ground-effect float (<9.5cm) smoothly so the drone sinks through
+       * the air cushion in ~0.45s instead of floating sideways for ~1.7s. */
+      this.pidVZ.pid.integ = constrain(this.pidVZ.pid.integ - 0.45f * DT,
+                                       -this.pidVZ.pid.iLimit,
+                                       this.pidVZ.pid.iLimit);
+    }
     float thrustRaw = runPid(state->velocity.z, &this.pidVZ, setpoint_velocity.z, DT);
     float commandedThrust = thrustRaw * thrustScale + (float)getActiveThrustBase();
     if (commandedThrust < (float)this.thrustMin) {
@@ -366,21 +409,42 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     }
     *thrust = commandedThrust;
 
-    if (posholdTakeoffRampSteps > 0U && !verticalLandingProtection) {
+    if (posholdTakeoffRampSteps > 0U && !posholdLandingActive) {
       const float progress =
           (float)(POSHOLD_TAKEOFF_RAMP_STEPS + 1U - posholdTakeoffRampSteps) /
           (float)POSHOLD_TAKEOFF_RAMP_STEPS;
-      const float rampCeiling = 24000.0f + progress * (50000.0f - 24000.0f);
+      const float rampCeiling = 32000.0f + progress * (54000.0f - 32000.0f);
       if (*thrust > rampCeiling) {
         *thrust = rampCeiling;
       }
       posholdTakeoffRampSteps--;
     }
 
-    if (verticalLandingProtection) {
-      uint16_t landingThrustCeiling = getActiveThrustBase();
-      if (*thrust > (float)landingThrustCeiling) {
-        *thrust = (float)landingThrustCeiling;
+    if (posholdLandingActive) {
+      if (posholdTouchdownSpoolActive) {
+        if (!posholdTouchdownSpoolApplied) {
+          /* Lock ceiling to current ground-cushion-adapted thrust and ramp down
+           * smoothly (-20000/s) for soft weight transfer with zero rebound. */
+          if (posholdLandingCeiling > *thrust) {
+            posholdLandingCeiling = *thrust;
+          }
+          posholdTouchdownSpoolApplied = true;
+        }
+        posholdLandingCeiling -= POSHOLD_SPOOL_DOWN_RATE_PER_S * DT;
+        if (posholdLandingCeiling < (float)this.thrustMin) {
+          posholdLandingCeiling = (float)this.thrustMin;
+        }
+      } else {
+        posholdTouchdownSpoolApplied = false;
+      }
+      if (*thrust > posholdLandingCeiling) {
+        *thrust = posholdLandingCeiling;
+      }
+    } else if (setpoint->mode.z != modeDisable) {
+      if (posholdLastAirborneThrust <= 0.0f) {
+        posholdLastAirborneThrust = *thrust;
+      } else {
+        posholdLastAirborneThrust += 0.08f * (*thrust - posholdLastAirborneThrust);
       }
     }
     return;
@@ -582,10 +646,19 @@ void positionControllerResetXYPID(void)
   posholdVelDerivValid = false;
 }
 
+void positionControllerResetPosZPID(void)
+{
+  pidReset(&this.pidZ.pid);
+}
+
 void positionControllerResetZPID(void)
 {
   pidReset(&this.pidZ.pid);
   pidReset(&this.pidVZ.pid);
+  posholdLandingApplied = false;
+  posholdTouchdownSpoolApplied = false;
+  posholdLastAirborneThrust = 0.0f;
+  posholdLandingCeiling = 0.0f;
   if (get_flight_mode() == POSHOLD_MODE) {
     posholdTakeoffRampSteps = POSHOLD_TAKEOFF_RAMP_STEPS;
   }
@@ -605,6 +678,12 @@ void positionControllerResetAllPID()
   verticalDescentThrustLimit = false;
   posholdVelDerivValid = false;
   posholdTakeoffRampSteps = 0U;
+  posholdLandingActive = false;
+  posholdTouchdownSpoolActive = false;
+  posholdLandingApplied = false;
+  posholdTouchdownSpoolApplied = false;
+  posholdLastAirborneThrust = 0.0f;
+  posholdLandingCeiling = 0.0f;
 }
 
 LOG_GROUP_START(posCtl)

@@ -3,6 +3,7 @@
 #include "stabilizer_types.h"
 
 #include "attitude_controller.h"
+#include "pid.h"
 #include "sensfusion6.h"
 #include "position_controller.h"
 #include "controller_pid.h"
@@ -34,6 +35,30 @@ static stab_mode_t posholdPrevModeX;
 static stab_mode_t posholdPrevModeY;
 static stab_mode_t posholdPrevModeZ;
 static bool posholdPrevModeValid = false;
+
+extern PidObject pidRollRate;
+extern PidObject pidPitchRate;
+extern PidObject pidYawRate;
+extern PidObject pidRoll;
+extern PidObject pidPitch;
+
+/* Empirical Tiny-Drone V1.0 camera hover torque trim seeds (~85% of steady hover
+ * cmd_roll=+2600, cmd_pitch=-10800, cmd_yaw=+3400 observed across flight logs),
+ * continuously refined during steady hands-off POSHOLD hover. */
+static bool posholdHoverTrimInited = false;
+static float posholdHoverRollRateInteg = 0.0f;
+static float posholdHoverPitchRateInteg = 0.0f;
+static float posholdHoverYawRateInteg = 0.0f;
+
+static void posholdEnsureHoverTrimInit(void)
+{
+  if (!posholdHoverTrimInited) {
+    posholdHoverRollRateInteg = 2200.0f / (float)PID_ROLL_RATE_KI;
+    posholdHoverPitchRateInteg = -9200.0f / (float)PID_PITCH_RATE_KI;
+    posholdHoverYawRateInteg = -2400.0f / (float)PID_YAW_RATE_KI;
+    posholdHoverTrimInited = true;
+  }
+}
 
 void controllerPidGetLastCommand(float *thrust, float *roll, float *pitch, float *yaw)
 {
@@ -97,10 +122,20 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         }
       }
       if (setpoint->mode.z != posholdPrevModeZ) {
-        positionControllerResetZPID();
-        if (posholdPrevModeZ == modeDisable && setpoint->mode.z != modeDisable) {
-          attitudeControllerResetAllPID();
-          attitudeDesired.yaw = state->attitude.yaw;
+        if (posholdPrevModeZ == modeDisable || setpoint->mode.z == modeDisable) {
+          positionControllerResetZPID();
+          if (posholdPrevModeZ == modeDisable && setpoint->mode.z != modeDisable) {
+            posholdEnsureHoverTrimInit();
+            attitudeControllerResetAllPID();
+            pidRollRate.integ = posholdHoverRollRateInteg;
+            pidPitchRate.integ = posholdHoverPitchRateInteg;
+            pidYawRate.integ = posholdHoverYawRateInteg;
+            attitudeDesired.yaw = state->attitude.yaw;
+          }
+        } else {
+          /* Switching modeAbs <-> modeVelocity in mid-air (HOVER -> LANDING):
+           * reset outer pidZ only and preserve pidVZ battery-hover integral. */
+          positionControllerResetPosZPID();
         }
       }
       posholdPrevModeX = setpoint->mode.x;
@@ -151,6 +186,27 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                                 attitudeDesired.roll, attitudeDesired.pitch, attitudeDesired.yaw,
                                 &rateDesired.roll, &rateDesired.pitch, &rateDesired.yaw);
 
+    if (get_flight_mode() == POSHOLD_MODE) {
+      /* Eliminate 5x staircase spikes from 100 Hz EKF yaw feeding 500 Hz
+       * unfiltered PID_YAW_KD (which saturated cmd_yaw to +-32767 during climb).
+       * Inner pidYawRate still damps true 500 Hz gyro.z directly. */
+      const float yawErr = capAngle(attitudeDesired.yaw - state->attitude.yaw);
+      rateDesired.yaw = (float)PID_YAW_KP * yawErr;
+      if (rateDesired.yaw > 90.0f) rateDesired.yaw = 90.0f;
+      if (rateDesired.yaw < -90.0f) rateDesired.yaw = -90.0f;
+
+      /* Prevent ground-tilt integrator windup while skids are still bearing weight. */
+      if (setpoint->mode.z != modeDisable && actuatorThrust < 36000.0f &&
+          state->position.z < 0.025f) {
+        posholdEnsureHoverTrimInit();
+        pidRoll.integ = 0.0f;
+        pidPitch.integ = 0.0f;
+        pidRollRate.integ = posholdHoverRollRateInteg;
+        pidPitchRate.integ = posholdHoverPitchRateInteg;
+        pidYawRate.integ = posholdHoverYawRateInteg;
+      }
+    }
+
     // For roll and pitch, if velocity mode, overwrite rateDesired with the setpoint
     // value. Also reset the PID to avoid error buildup, which can lead to unstable
     // behavior if level mode is engaged later
@@ -172,6 +228,60 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                                         &control->yaw);
 
     control->yaw = -control->yaw;
+
+    if (get_flight_mode() == POSHOLD_MODE) {
+      /* Cap yaw authority in POSHOLD so yaw transients can never clip diagonal
+       * motors at 65535 and starve roll/pitch leveling during climb. */
+      if (control->yaw > 10000) control->yaw = 10000;
+      if (control->yaw < -10000) control->yaw = -10000;
+
+      /* Prevent uneven skid floor contact during landing (<3.8cm or spool-down)
+       * from slamming cmd_roll/cmd_pitch to +-32767 (seen in 201740 & 201912
+       * when battery=3.3-3.5V keeps landing thrust at 37000-46000 > 35000). */
+      if (posholdRuntimeIsLandingProtectionActive() &&
+          (posholdRuntimeIsTouchdownSpoolActive() || state->position.z <= 0.038f)) {
+        posholdEnsureHoverTrimInit();
+        const float trimRoll = posholdHoverRollRateInteg * (float)PID_ROLL_RATE_KI;
+        const float trimPitch = posholdHoverPitchRateInteg * (float)PID_PITCH_RATE_KI;
+        const float maxDelta = posholdRuntimeIsTouchdownSpoolActive() ? 3200.0f : 4800.0f;
+        float rCmd = (float)control->roll;
+        float pCmd = (float)control->pitch;
+        if (rCmd > trimRoll + maxDelta) rCmd = trimRoll + maxDelta;
+        if (rCmd < trimRoll - maxDelta) rCmd = trimRoll - maxDelta;
+        if (pCmd > trimPitch + maxDelta) pCmd = trimPitch + maxDelta;
+        if (pCmd < trimPitch - maxDelta) pCmd = trimPitch - maxDelta;
+        control->roll = (int16_t)rCmd;
+        control->pitch = (int16_t)pCmd;
+        if (control->yaw > 3500) control->yaw = 3500;
+        if (control->yaw < -3500) control->yaw = -3500;
+        pidRollRate.integ = posholdHoverRollRateInteg;
+        pidPitchRate.integ = posholdHoverPitchRateInteg;
+      }
+
+      /* Smoothly blend differential torque across skid unweighting / spool-down. */
+      if (setpoint->mode.z != modeDisable && actuatorThrust < 35000.0f &&
+          state->position.z < 0.03f) {
+        float scale = (actuatorThrust - 16000.0f) / (35000.0f - 16000.0f);
+        if (scale < 0.0f) scale = 0.0f;
+        if (scale > 1.0f) scale = 1.0f;
+        control->roll = (int16_t)((float)control->roll * scale);
+        control->pitch = (int16_t)((float)control->pitch * scale);
+        control->yaw = (int16_t)((float)control->yaw * scale);
+      }
+
+      /* Continuously refine learned CG torque trim in calm hands-off hover. */
+      if (setpoint->mode.x == modeAbs && setpoint->mode.y == modeAbs &&
+          setpoint->mode.z == modeAbs && state->position.z > 0.25f &&
+          fabsf(state->velocity.x) < 0.08f && fabsf(state->velocity.y) < 0.08f &&
+          fabsf(state->velocity.z) < 0.08f &&
+          fabsf(state->attitude.roll) < 2.5f && fabsf(state->attitude.pitch) < 2.5f) {
+        posholdEnsureHoverTrimInit();
+        const float alpha = 0.002f;
+        posholdHoverRollRateInteg += alpha * (pidRollRate.integ - posholdHoverRollRateInteg);
+        posholdHoverPitchRateInteg += alpha * (pidPitchRate.integ - posholdHoverPitchRateInteg);
+        posholdHoverYawRateInteg += alpha * (pidYawRate.integ - posholdHoverYawRateInteg);
+      }
+    }
 
     cmd_thrust = control->thrust;
     cmd_roll = control->roll;

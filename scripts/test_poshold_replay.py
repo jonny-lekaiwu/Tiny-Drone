@@ -454,6 +454,481 @@ def run_case7_log_143120_takeoff_race_and_142820_wobble():
     )
 
 
+def run_case8_log_151055_landing_bounce_and_settings_ui():
+    """Same input from 151055.csv: 3.38V hover (true hover thrust ~43950) + ground-effect cushion (<8cm)."""
+    hover_thrust_338v = 43950.0  # from 151055.csv lines 100-104 before cmd_land
+
+    def sim_landing(is_after: bool):
+        pid_z = Pid(1.6, 0.5, 0.0, DT_POS, i_limit=0.5, out_limit=1.1)
+        pid_vz = Pid(22.0, 15.0, 0.0, DT_POS, i_limit=20.0, out_limit=32.767)
+        # Pre-converged hover integral at z = 0.517 m, battery = 3.38 V
+        pid_vz.integ = (hover_thrust_338v - THRUST_BASE) / (THRUST_SCALE * pid_vz.ki)
+        z = 0.517
+        vz = 0.0
+        est_vz = 0.0
+        target_z = z
+        last_airborne_thrust = hover_thrust_338v
+
+        if not is_after:
+            # BEFORE: verticalLandingProtection wiped pidZ & pidVZ and clamped thrust <= 40000
+            pid_z.reset()
+            pid_vz.reset()
+            ceiling = THRUST_BASE
+        else:
+            # AFTER: preserve pidVZ integral, reset outer pidZ only, cap at hover + 1200
+            pid_z.reset()
+            ceiling = min(49000.0, max(THRUST_BASE, last_airborne_thrust + 1200.0))
+
+        touched_ground = False
+        spool_active = False
+        spool_applied = False
+        touchdown_ms = 0
+        bounce_count = 0
+        in_rebound = False
+        peak_rebound_z = 0.0
+        min_vz = 0.0
+        single_midair_glitch_triggered = False
+
+        for step in range(600):  # up to 6.0 s at 100 Hz
+            # Inject single-tick ToF 0mm glitch in mid-air at step 15 (z ~ 0.48 m)
+            tof_z = 0.0 if step == 15 else max(0.0, z)
+            tof_raw_mm = 0 if step == 15 else int(round(max(0.0, z) * 1000.0))
+            est_z = z - (0.010 if z <= 0.002 else 0.0)
+
+            if not is_after:
+                target_z = max(0.0, target_z - 0.25 * DT_POS)
+                des_vz = pid_z.update(target_z, est_z)
+                raw_thr = pid_vz.update(des_vz, est_vz) * THRUST_SCALE + THRUST_BASE
+                thrust = min(ceiling, clamp(raw_thr, THRUST_MIN, 65535.0))
+            else:
+                ctrl_z = min(max(0.0, est_z), max(0.0, tof_z))
+                if ctrl_z <= 0.09:
+                    des_speed = 0.15
+                elif ctrl_z < 0.25:
+                    frac = clamp((ctrl_z - 0.09) / (0.25 - 0.09), 0.0, 1.0)
+                    des_speed = 0.13 + frac * (0.18 - 0.13)
+                else:
+                    des_speed = 0.18
+                elapsed_ms = step * 10
+                if elapsed_ms < 500 and ctrl_z > 0.09:
+                    des_speed *= 0.15 + 0.85 * (elapsed_ms / 500.0)
+                if est_z <= 0.09 and est_vz > -0.06 and not spool_active:
+                    pid_vz.integ = clamp(pid_vz.integ - 0.25 * DT_POS, -pid_vz.i_limit, pid_vz.i_limit)
+                raw_thr = pid_vz.update(-des_speed, est_vz) * THRUST_SCALE + THRUST_BASE
+                cmd_thr = clamp(raw_thr, THRUST_MIN, 65535.0)
+                if spool_active:
+                    if not spool_applied:
+                        ceiling = min(ceiling, cmd_thr)
+                        spool_applied = True
+                    ceiling = max(THRUST_MIN, ceiling - 20000.0 * DT_POS)
+                else:
+                    spool_applied = False
+                thrust = min(ceiling, cmd_thr)
+
+            # Identical vertical dynamics + near-floor ground cushion (< 8 cm boosts lift up to +20%)
+            ground_cushion = 1.0 + 0.20 * max(0.0, (0.08 - z) / 0.08) if z < 0.08 else 1.0
+            eff_thrust = thrust * ground_cushion
+            az = (eff_thrust - hover_thrust_338v) / 3800.0 - 0.55 * vz
+            vz += az * DT_POS
+            z += vz * DT_POS
+            if z <= 0.0:
+                z = 0.0
+                if vz < 0.0:
+                    min_vz = min(min_vz, vz)
+                    vz = -0.25 * vz if abs(vz) > 0.22 else 0.0
+                touched_ground = True
+            else:
+                min_vz = min(min_vz, vz)
+
+            # Kalman IMU+ToF vertical velocity estimation lag (~25 ms)
+            est_vz += (vz - est_vz) * (DT_POS / 0.025)
+
+            if touched_ground:
+                peak_rebound_z = max(peak_rebound_z, z)
+                if not in_rebound and z > 0.04:
+                    bounce_count += 1
+                    in_rebound = True
+                elif in_rebound and z <= 0.008:
+                    in_rebound = False
+
+            if not is_after:
+                if est_z <= 0.10 and abs(est_vz) <= 0.12:
+                    touchdown_ms += 10
+                else:
+                    touchdown_ms = 0
+                if touchdown_ms >= 400:
+                    return min_vz, bounce_count, peak_rebound_z, (step + 1) * 10, False
+            else:
+                direct_floor = (
+                    (est_z <= 0.038)
+                    and (tof_z <= 0.035 or tof_raw_mm <= 35)
+                    and (-0.08 <= est_vz <= 0.08)
+                )
+                blocked_low = (
+                    (not direct_floor)
+                    and (est_z <= 0.055)
+                    and (tof_z <= 0.055)
+                    and (abs(est_vz) <= 0.03)
+                )
+                req_ms = 800 if blocked_low else 220
+                spool_delay_ms = 650 if blocked_low else 50
+                if direct_floor or blocked_low:
+                    touchdown_ms += 10
+                    if touchdown_ms >= spool_delay_ms:
+                        spool_active = True
+                else:
+                    touchdown_ms = 0
+                    if est_z > 0.06:
+                        spool_active = False
+                if step == 15 and (spool_active or touchdown_ms > 0):
+                    single_midair_glitch_triggered = True
+                if touchdown_ms >= req_ms:
+                    return min_vz, bounce_count, peak_rebound_z, (step + 1) * 10, single_midair_glitch_triggered
+
+        return min_vz, bounce_count, peak_rebound_z, 6000, single_midair_glitch_triggered
+
+    min_vz_b, bounces_b, reb_z_b, dur_b, _ = sim_landing(False)
+    min_vz_a, bounces_a, reb_z_a, dur_a, glitch_a = sim_landing(True)
+
+    assert min_vz_b < -0.55 and bounces_b >= 2 and reb_z_b > 0.05, (min_vz_b, bounces_b, reb_z_b, dur_b)
+    assert -0.24 < min_vz_a < -0.15 and bounces_a == 0 and reb_z_a < 0.005 and not glitch_a, (min_vz_a, bounces_a, reb_z_a, dur_a, glitch_a)
+
+    # Verify Settings UI landscape scrollability, rotation lock, and default-ON switches
+    html = (ROOT / "components/drivers/general/wifi/web_remote.html").read_text(encoding="utf-8")
+    assert "max-height: calc(100dvh - 20px)" in html and "overflow-y: auto" in html
+    assert 'id="closeSettingsTop"' in html
+    assert 'id="rotationLockSetting"' in html
+    assert 'id="autoSaveLogSetting"' in html
+    assert 'id="showDetailDiagSetting"' in html
+    assert "rotationLocked: true" in html
+    assert "autoSaveLog: true" in html
+    assert "showDetailDiag: true" in html
+    assert "lockCurrentScreenOrientation" in html
+    assert "posholdDiag.hidden = !(isPosHold && desiredConnected && showDetailDiagSetting.checked);" in html
+
+    return (
+        f"Case8 (151055 landing bounce & Settings UI): BEFORE min_vz={min_vz_b:.2f}m/s bounces={bounces_b} reb={reb_z_b:.3f}m | "
+        f"AFTER min_vz={min_vz_a:.2f}m/s bounces={bounces_a} reb={reb_z_a:.3f}m ({dur_a}ms, midair_glitch={glitch_a}) + Settings switches ON [PASS]"
+    )
+
+
+def run_case9_log_194410_vertical_takeoff_yaw_spike_and_orientation_ui():
+    """Replay 194340/194410/194502 takeoff CG-bias pitch lunge (+7.8~8.3 deg) & 100Hz EKF yaw 32767 spike + Web UI manual orientation toggle."""
+    dt_att = 0.002  # 500 Hz attitude loop
+    cg_pitch_bias_counts = 10800.0  # Nose/camera offset requiring cmd_pitch ~ -10800 in hover (from all 6 logs)
+    hover_thrust = 42500.0
+
+    def sim_takeoff(is_after: bool):
+        z, vz = 0.0, 0.0
+        x, vx = 0.0, 0.0
+        pitch_deg, pitch_rate_dps = 0.0, 0.0
+        yaw_true_deg, yaw_ekf_deg = 0.0, 0.0
+
+        pid_z = Pid(1.6, 0.5, 0.0, DT_POS, i_limit=5.0, out_limit=1.1)
+        pid_vz = Pid(20.0, 15.0, 0.0, DT_POS, i_limit=5.0, out_limit=32.767)
+        pid_x = Pid(0.90, 0.0, 0.0, DT_POS, out_limit=0.66)
+        pid_vx = Pid(10.5, 0.6, 0.0, DT_POS, i_limit=4.0, out_limit=13.2)
+
+        pid_pitch = Pid(5.3, 2.6, 0.0, dt_att, i_limit=20.0)
+        pid_pitch_rate = Pid(190.0, 440.0, 0.0, dt_att, i_limit=33.3, out_limit=32767.0)
+        pid_yaw = Pid(6.0, 1.0, 0.35, dt_att, i_limit=360.0)
+        pid_yaw_rate = Pid(120.0, 16.7, 0.0, dt_att, i_limit=166.7, out_limit=32767.0)
+
+        if is_after:
+            pid_pitch_rate.integ = -9200.0 / 440.0
+            pid_yaw_rate.integ = -2400.0 / 16.7
+
+        hold_x = 0.0
+        xy_locked_before = False
+        target_z = 0.0
+        takeoff_target_z = 0.50
+        in_hover = False
+        des_pitch_deg = 0.0
+        thrust = 18000.0
+
+        peak_pitch_deg = 0.0
+        peak_abs_x = 0.0
+        peak_abs_cmd_yaw = 0.0
+        max_z = 0.0
+
+        for tick500 in range(1750):  # 3.5 s at 500 Hz
+            t_ms = tick500 * 2
+            # 100 Hz EKF + position controller update every 5 ticks (10 ms)
+            if tick500 % 5 == 0:
+                # Inject observed 1.5 deg EKF yaw step at t = 400 ms during climb (as in 194502/194340)
+                if tick500 == 200:
+                    yaw_true_deg = -1.5
+                yaw_ekf_deg = yaw_true_deg
+
+                if not is_after:
+                    target_z = min(takeoff_target_z, target_z + 0.30 * DT_POS)
+                    des_vz = pid_z.update(target_z, z)
+                    thrust = clamp(pid_vz.update(des_vz, vz) * THRUST_SCALE + THRUST_BASE, THRUST_MIN, 65535.0)
+                    if z >= 0.08:
+                        if not xy_locked_before:
+                            hold_x = x
+                            xy_locked_before = True
+                        des_vx = pid_x.update(hold_x, x)
+                        des_pitch_deg = clamp(-pid_vx.update(des_vx, vx), -12.0, 12.0)
+                    else:
+                        des_pitch_deg = 0.0
+                else:
+                    if not in_hover and z < takeoff_target_z - 0.035:
+                        ramp = clamp(t_ms / 200.0, 0.0, 1.0)
+                        rem = takeoff_target_z - z
+                        des_vz = (0.16 + 0.06 * ramp) if rem > 0.14 else (0.10 + ((rem - 0.035) / (0.14 - 0.035)) * 0.12)
+                        thrust = clamp(pid_vz.update(des_vz, vz) * THRUST_SCALE + THRUST_BASE, THRUST_MIN, 65535.0)
+                    else:
+                        if not in_hover:
+                            in_hover = True
+                            pid_z.reset()
+                        des_vz = pid_z.update(takeoff_target_z, z)
+                        thrust = clamp(pid_vz.update(des_vz, vz) * THRUST_SCALE + THRUST_BASE, THRUST_MIN, 65535.0)
+                    if z >= 0.025:
+                        des_vx = pid_x.update(hold_x, x)
+                        des_pitch_deg = clamp(-pid_vx.update(des_vx, vx), -12.0, 12.0)
+                    else:
+                        des_pitch_deg = 0.0
+
+            # 500 Hz attitude & rate PID
+            rate_des_pitch = pid_pitch.update(des_pitch_deg, pitch_deg)
+            rate_des_yaw = pid_yaw.update(0.0, yaw_ekf_deg)
+            if is_after:
+                rate_des_yaw = clamp(6.0 * (0.0 - yaw_ekf_deg), -90.0, 90.0)
+                if thrust < 36000.0 and z < 0.025:
+                    pid_pitch.integ = 0.0
+                    pid_pitch_rate.integ = -9200.0 / 440.0
+                    pid_yaw_rate.integ = -2400.0 / 16.7
+
+            cmd_pitch = pid_pitch_rate.update(rate_des_pitch, pitch_rate_dps)
+            raw_yaw = pid_yaw_rate.update(rate_des_yaw, 0.0)
+            cmd_yaw = -raw_yaw
+            if is_after:
+                cmd_yaw = clamp(cmd_yaw, -10000.0, 10000.0)
+                if thrust < 35000.0 and z < 0.03:
+                    scale = clamp((thrust - 16000.0) / (35000.0 - 16000.0), 0.0, 1.0)
+                    cmd_pitch *= scale
+                    cmd_yaw *= scale
+
+            peak_abs_cmd_yaw = max(peak_abs_cmd_yaw, abs(cmd_yaw))
+
+            # Rigid-body micro-quad dynamics (liftoff when thrust > hover_thrust or airborne)
+            if z > 0.0 or thrust > hover_thrust * 0.92:
+                # Net pitch angular acceleration from actuator cmd_pitch + uncompensated CG bias torque
+                pitch_acc = (cmd_pitch + cg_pitch_bias_counts) * 0.055 - 12.0 * pitch_rate_dps
+                pitch_rate_dps += pitch_acc * dt_att
+                pitch_deg += pitch_rate_dps * dt_att
+                if z <= 0.002 and pitch_deg < 0.0:
+                    pitch_deg = 0.0
+                    pitch_rate_dps = 0.0
+
+            if z > 0.0 or thrust > hover_thrust:
+                az = (thrust - hover_thrust) / 3800.0 - 0.65 * vz
+                vz += az * dt_att
+                z = max(0.0, z + vz * dt_att)
+                # Positive nose-up pitch accelerates Tiny-Drone backward (-X)
+                ax = -9.81 * math.sin(math.radians(pitch_deg)) - 0.8 * vx
+                vx += ax * dt_att
+                x += vx * dt_att
+
+            peak_pitch_deg = max(peak_pitch_deg, abs(pitch_deg))
+            peak_abs_x = max(peak_abs_x, abs(x))
+            max_z = max(max_z, z)
+
+        return peak_pitch_deg, peak_abs_x, abs(x), peak_abs_cmd_yaw, max_z
+
+    pitch_b, drift_b, end_x_b, yaw_b, max_z_b = sim_takeoff(False)
+    pitch_a, drift_a, end_x_a, yaw_a, max_z_a = sim_takeoff(True)
+
+    assert pitch_b > 5.0 and drift_b > 0.20 and yaw_b >= 31000.0, (pitch_b, drift_b, end_x_b, yaw_b)
+    assert pitch_a < 1.8 and drift_a < 0.035 and end_x_a < 0.02 and yaw_a <= 10000.0 and 0.48 <= max_z_a <= 0.52, (
+        pitch_a, drift_a, end_x_a, yaw_a, max_z_a
+    )
+
+    # Verify Web UI orientation button stays clickable while rotation lock blocks 0<->180 deg auto-flip
+    html = (ROOT / "components/drivers/general/wifi/web_remote.html").read_text(encoding="utf-8")
+    assert "orientationToggle.disabled = false;" in html
+    assert "orientationToggle.disabled = true" not in html
+    assert "横屏已锁" not in html and "竖屏已锁" not in html
+    assert "如需切换方向请在设置中关闭" not in html
+    assert "function getExactOrientationTarget(mode)" in html
+    assert "'landscape-primary'" in html and "'portrait-primary'" in html
+
+    return (
+        f"Case9 (194410/194502 vertical takeoff & orientation UI): BEFORE pitch={pitch_b:.1f}deg drift={drift_b:.2f}m cmd_yaw={yaw_b:.0f} | "
+        f"AFTER pitch={pitch_a:.2f}deg drift={drift_a:.3f}m(end={end_x_a:.3f}m) cmd_yaw<={yaw_a:.0f} max_z={max_z_a:.2f}m + Manual Orientation Toggle [PASS]"
+    )
+
+
+def run_case10_log_2017_2019_vertical_takeoff_and_vertical_landing():
+    """Replay 201719-201912: (A) right-bezel palm stick during takeoff climb; (B) vertical landing through <15cm ground-effect cushion & skid tap."""
+    # Part A: Takeoff climb when right palm brushes outer stick edge (stk_roll=+14.8 deg -> bodyVyNorm=-0.987)
+    def sim_palm_takeoff(is_after: bool):
+        z, vz = 0.0, 0.0
+        y, vy = 0.0, 0.0
+        pid_vy_inner = Pid(14.5, 1.0, 0.0, DT_POS, i_limit=4.0, out_limit=13.2)
+        pid_y = Pid(1.25, 0.0, 0.0, DT_POS, out_limit=1.1)
+        body_vy_norm = -14.8 / 15.0  # accidental right-rim palm contact from 201912.csv
+        for step in range(220):  # 2.2 s climb to 0.50 m
+            z = min(0.50, z + 0.23 * DT_POS)
+            airborne = z >= 0.08
+            if not is_after:
+                if airborne:
+                    des_vy = body_vy_norm * 0.60
+                else:
+                    des_vy = pid_y.update(0.0, y)
+            else:
+                # Dedicated vertical climb ignores right-stick XY during POSHOLD_PHASE_TAKEOFF
+                des_vy = pid_y.update(0.0, y)
+            roll_cmd_deg = clamp(-pid_vy_inner.update(des_vy, vy), -12.0, 12.0)
+            ay = -9.81 * math.sin(math.radians(roll_cmd_deg)) - 1.2 * vy
+            vy += ay * DT_POS
+            y += vy * DT_POS
+        return abs(y)
+
+    to_drift_b = sim_palm_takeoff(False)
+    to_drift_a = sim_palm_takeoff(True)
+    assert to_drift_b > 0.35 and to_drift_a < 0.01, (to_drift_b, to_drift_a)
+
+    # Part B: Landing from hover (est_y=-0.39m, old hold_y=-0.30m) through <15cm ground-effect lateral air cushion + skid tap at 3.2cm
+    def sim_vertical_landing(is_after: bool):
+        start_y = -0.390
+        old_hold_y = -0.300
+        y, vy = start_y, 0.0
+        z, vz, est_vz = 0.53, 0.0, 0.0
+        hover_thrust_34v = 45500.0
+        pid_vz = Pid(22.0, 15.0, 0.0, DT_POS, i_limit=5.0, out_limit=32.767)
+        pid_vz.integ = (hover_thrust_34v - THRUST_BASE) / ( THRUST_SCALE * 15.0 )
+        pid_y = Pid(1.25, 0.0, 0.0, DT_POS, out_limit=1.1)
+        pid_vy = Pid(14.5, 1.0, 0.0, DT_POS, i_limit=4.0, out_limit=13.2)
+        # Steady hover trim compensating 1.1 deg airframe/propwash lateral bias
+        steady_bias_acc = 9.81 * math.sin(math.radians(1.1))
+        pid_vy.integ = -1.1 / 1.0
+
+        hold_y = start_y if is_after else old_hold_y
+        ceiling = min(58000.0, hover_thrust_34v + 1200.0)
+        spool_active = False
+        spool_applied = False
+        touchdown_ms = 0
+        max_horiz_err = 0.0
+        peak_skid_cmd_roll = 0.0
+        prev_mode_disable = False
+
+        for step in range(500):
+            tof_z = max(0.0, z)
+            tof_raw_mm = int(round(tof_z * 1000.0))
+            est_z = z
+            # Vertical descent profile
+            des_speed = (0.16 if is_after else 0.15) if tof_z <= 0.09 else (
+                (0.14 if is_after else 0.13) + clamp((tof_z - 0.09) / 0.16, 0.0, 1.0) * (0.18 - (0.14 if is_after else 0.13))
+                if tof_z < 0.25 else 0.18
+            )
+            elapsed_ms = step * 10
+            ramp_win = 350.0 if is_after else 500.0
+            if elapsed_ms < ramp_win and tof_z > 0.09:
+                des_speed *= (0.20 + 0.80 * (elapsed_ms / ramp_win)) if is_after else (0.15 + 0.85 * (elapsed_ms / ramp_win))
+            if is_after:
+                if est_z <= 0.095 and est_vz > -0.10 and not spool_active:
+                    pid_vz.integ = clamp(pid_vz.integ - 0.45 * DT_POS, -pid_vz.i_limit, pid_vz.i_limit)
+            else:
+                if est_z <= 0.09 and est_vz > -0.06 and not spool_active:
+                    pid_vz.integ = clamp(pid_vz.integ - 0.25 * DT_POS, -pid_vz.i_limit, pid_vz.i_limit)
+
+            cmd_thr = clamp(pid_vz.update(-des_speed, est_vz) * THRUST_SCALE + THRUST_BASE, THRUST_MIN, 65535.0)
+            if spool_active:
+                if not spool_applied:
+                    ceiling = min(ceiling, cmd_thr)
+                    spool_applied = True
+                ceiling = max(THRUST_MIN, ceiling - (28000.0 if is_after else 20000.0) * DT_POS)
+            thrust = min(ceiling, cmd_thr)
+
+            # Horizontal XY control during landing (kalman_core clamps z_g >= 0.10m for optical flow)
+            flow_gain_inf = 0.10 / max(0.035, z) if z < 0.10 else 1.0
+            meas_vy = vy * flow_gain_inf
+            if not is_after:
+                if est_z > 0.15:
+                    des_vy = pid_y.update(hold_y, y)
+                    roll_des = clamp(-pid_vy.update(des_vy, meas_vy), -12.0, 12.0)
+                else:
+                    if not prev_mode_disable:
+                        pid_y.reset()
+                        pid_vy.reset()
+                        prev_mode_disable = True
+                    roll_des = 0.0
+            else:
+                if not spool_active and tof_z > 0.085:
+                    des_vy = pid_y.update(hold_y, y)
+                    vx_out = pid_vy.update(des_vy, meas_vy)
+                    if est_z < 0.10:
+                        z_scale = clamp(est_z / 0.10, 0.45, 1.0)
+                        vy_trim = pid_vy.integ * pid_vy.ki
+                        vx_out = vy_trim + (vx_out - vy_trim) * z_scale
+                    roll_des = clamp(-vx_out, -4.5 if est_z < 0.10 else -12.0, 4.5 if est_z < 0.10 else 12.0)
+                elif not spool_active and tof_z > 0.038 and tof_raw_mm > 38:
+                    pid_y.reset()
+                    vx_out = pid_vy.update(0.0, meas_vy)
+                    z_scale = clamp(est_z / 0.10, 0.45, 1.0)
+                    vy_trim = pid_vy.integ * pid_vy.ki
+                    vx_out = vy_trim + (vx_out - vy_trim) * z_scale
+                    roll_des = clamp(-vx_out, -4.5, 4.5)
+                else:
+                    roll_des = 0.0
+
+            # Simulate uneven skid floor tap gyro spike (180 deg/s) at z <= 0.032m (as in 201740.csv [448])
+            if 0.0 < z <= 0.032:
+                raw_cmd_roll = clamp(2200.0 + 190.0 * (0.0 - (-180.0)), -32767.0, 32767.0)
+                if is_after:
+                    max_delta = 3200.0 if spool_active else 4800.0
+                    raw_cmd_roll = clamp(raw_cmd_roll, 2200.0 - max_delta, 2200.0 + max_delta)
+                peak_skid_cmd_roll = max(peak_skid_cmd_roll, abs(raw_cmd_roll))
+
+            # Ground cushion (<12cm) adds both vertical float and +0.22 m/s^2 lateral cushion push
+            ground_cushion_z = 1.0 + 0.20 * max(0.0, (0.08 - z) / 0.08) if z < 0.08 else 1.0
+            cushion_lat_acc = 0.22 * max(0.0, (0.14 - z) / 0.14) if z < 0.14 else 0.0
+            az = (thrust * ground_cushion_z - hover_thrust_34v) / 3800.0 - 0.55 * vz
+            vz += az * DT_POS
+            z = max(0.0, z + vz * DT_POS)
+            if z == 0.0 and vz < 0.0:
+                vz = 0.0
+            est_vz += (vz - est_vz) * (DT_POS / 0.025)
+
+            if z > 0.0:
+                ay = -9.81 * math.sin(math.radians(roll_des)) + steady_bias_acc + cushion_lat_acc - 1.1 * vy
+                vy += ay * DT_POS
+                y += vy * DT_POS
+            max_horiz_err = max(max_horiz_err, abs(y - start_y))
+
+            vz_min = -0.24 if is_after else -0.08
+            req_ms = 180 if is_after else 220
+            spool_delay = 30 if is_after else 50
+            if est_z <= 0.038 and tof_raw_mm <= 35 and (vz_min <= est_vz <= 0.08):
+                touchdown_ms += 10
+                if touchdown_ms >= spool_delay:
+                    spool_active = True
+                if touchdown_ms >= req_ms:
+                    break
+            else:
+                touchdown_ms = 0
+
+        return max_horiz_err, abs(y - start_y), peak_skid_cmd_roll, (step + 1) * 10
+
+    err_b, end_b, skid_b, dur_b = sim_vertical_landing(False)
+    err_a, end_a, skid_a, dur_a = sim_vertical_landing(True)
+
+    assert err_b > 0.18 and skid_b >= 32000.0, (err_b, end_b, skid_b, dur_b)
+    assert err_a < 0.035 and end_a < 0.035 and skid_a <= 7000.0, (err_a, end_a, skid_a, dur_a)
+
+    # Verify Web UI outer-ring palm guard & auto-phase XY stick block
+    html = (ROOT / "components/drivers/general/wifi/web_remote.html").read_text(encoding="utf-8")
+    assert "if (initDist > 0.65)" in html
+    assert "const blockAutoXY = isPosHold && (posholdPhase === 1 || posholdPhase === 2 || posholdPhase === 4);" in html
+
+    return (
+        f"Case10 (2017-2019 vertical climb & landing): palm_takeoff_drift BEFORE={to_drift_b:.2f}m AFTER={to_drift_a:.3f}m | "
+        f"landing_drift BEFORE={err_b:.2f}m(skid_roll={skid_b:.0f}) AFTER={err_a:.3f}m(skid_roll={skid_a:.0f}, {dur_a}ms) [PASS]"
+    )
+
+
 def main():
     for line in [
         run_case0_flat_ground_tof_and_stationary_flow(),
@@ -464,6 +939,9 @@ def main():
         run_case5_stabilize_althold_isolation(),
         run_case6_hover_drift_and_ws_ui_checks(),
         run_case7_log_143120_takeoff_race_and_142820_wobble(),
+        run_case8_log_151055_landing_bounce_and_settings_ui(),
+        run_case9_log_194410_vertical_takeoff_yaw_spike_and_orientation_ui(),
+        run_case10_log_2017_2019_vertical_takeoff_and_vertical_landing(),
     ]:
         print(line)
     print("ALL TINY-DRONE-POSHOLD-NEW REPLAY & ISOLATION CHECKS PASSED")

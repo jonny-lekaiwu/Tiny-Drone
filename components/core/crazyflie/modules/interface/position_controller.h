@@ -35,9 +35,11 @@ void positionControllerResetAllPID();
 void positionControllerResetXYPID(void);
 void positionControllerResetPosXYPID(void);
 void positionControllerResetZPID(void);
+void positionControllerResetPosZPID(void);
 void positionControllerRequestVerticalReset(uint16_t takeoverThrust);
 void positionControllerSetVerticalLandingProtection(bool enabled);
 void positionControllerSetVerticalDescentThrustLimit(bool enabled);
+void positionControllerSetPosHoldLanding(bool landingActive, bool spoolDownActive);
 void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoint,
                                                              const state_t *state);
 void velocityController(float* thrust, attitude_t *attitude, setpoint_t *setpoint,

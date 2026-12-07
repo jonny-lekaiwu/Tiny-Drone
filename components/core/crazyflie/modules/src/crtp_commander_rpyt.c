@@ -239,6 +239,12 @@ bool posholdRuntimeIsLandingProtectionActive(void)
   return flight_mode == POSHOLD_MODE && posholdCtx.landingProtection;
 }
 
+bool posholdRuntimeIsTouchdownSpoolActive(void)
+{
+  return flight_mode == POSHOLD_MODE && posholdCtx.landingProtection &&
+         posholdCtx.touchdownSpoolActive;
+}
+
 poshold_phase_t posholdRuntimeGetPhase(void)
 {
   return posholdCtx.phase;
@@ -353,6 +359,7 @@ void setCommandermode(FlightMode mode){
   altHoldRelativeStableStartTick = 0;
   positionControllerSetVerticalLandingProtection(false);
   positionControllerSetVerticalDescentThrustLimit(false);
+  positionControllerSetPosHoldLanding(false, false);
   posholdRuntimeReset();
 }
 
@@ -522,6 +529,7 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
     in.tofRawStatus = tofDiag.rawStatus;
     in.flowAlive = (flowPollAgeMs <= POSHOLD_FLOW_ALIVE_TIMEOUT_MS);
     in.flowMotionFresh = (flowMotionAgeMs <= POSHOLD_FLOW_MOTION_TIMEOUT_MS);
+    in.flowSqual = flowDiag.squal;
     in.linkAgeMs = linkAgeMs;
 
     const poshold_phase_t prevPhase = posholdCtx.phase;
@@ -533,7 +541,9 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
       posholdCtx.holdX = 0.0f;
       posholdCtx.holdY = 0.0f;
     }
-    positionControllerSetVerticalLandingProtection(posholdCtx.landingProtection);
+    positionControllerSetVerticalLandingProtection(false);
+    positionControllerSetPosHoldLanding(posholdCtx.landingProtection,
+                                        posholdCtx.touchdownSpoolActive);
     altHoldHoverActive = (posholdCtx.phase == POSHOLD_PHASE_HOVER);
 
     poshold_log_sample_t sample = {0};
