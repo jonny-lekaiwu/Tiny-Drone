@@ -212,70 +212,70 @@ Follow the clips in order to see the hand movements and part placement. Enable s
 <a name="组装视频-安装电机"></a>
 #### 01 · Install the motors
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-install-motors)
+https://github.com/user-attachments/assets/92fed5b8-a20b-402b-a7c9-0670890a4c80
 
 <a name="assembly-video-2"></a>
 <a name="video-check-propellers"></a>
 <a name="组装视频-安装前观察桨叶"></a>
 #### 02 · Check the propellers before installation
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-check-propellers)
+https://github.com/user-attachments/assets/52467c3a-bc7b-4ee6-ac33-fc963b91ccd3
 
 <a name="assembly-video-3"></a>
 <a name="video-install-propeller-a"></a>
 <a name="组装视频-安装A桨叶"></a>
 #### 03 · Install A propellers
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-install-propeller-a)
+https://github.com/user-attachments/assets/1eb168c7-cdb2-4fbf-8423-f55840df166f
 
 <a name="assembly-video-4"></a>
 <a name="video-install-propeller-b"></a>
 <a name="组装视频-安装B桨叶"></a>
 #### 04 · Install B propellers
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-install-propeller-b)
+https://github.com/user-attachments/assets/a4c7e31d-77c6-4a4e-b9eb-02fb1e349ace
 
 <a name="assembly-video-5"></a>
 <a name="video-adjust-propeller-clearance"></a>
 <a name="组装视频-调整桨叶与电机间距"></a>
 #### 05 · Adjust propeller clearance
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-adjust-propeller-clearance)
+https://github.com/user-attachments/assets/43515179-89aa-4711-bee4-0d6e0f620839
 
 <a name="assembly-video-6"></a>
 <a name="video-install-landing-feet"></a>
 <a name="组装视频-安装脚座"></a>
 #### 06 · Install the landing feet
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-install-landing-feet)
+https://github.com/user-attachments/assets/5d7c412b-3005-4195-829a-b7bf0ad962ce
 
 <a name="assembly-video-7"></a>
 <a name="video-install-camera"></a>
 <a name="组装视频-安装摄像头"></a>
 #### 07 · Install the camera
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-install-camera)
+https://github.com/user-attachments/assets/7501262d-1cfb-4f0f-a73c-475222eac878
 
 <a name="assembly-video-8"></a>
 <a name="video-apply-hook-and-loop"></a>
 <a name="组装视频-贴魔术贴"></a>
 #### 08 · Apply hook-and-loop tape
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-apply-hook-and-loop)
+https://github.com/user-attachments/assets/497bd67b-893b-4bb8-a0cb-5a915efecc61
 
 <a name="assembly-video-9"></a>
 <a name="video-install-battery"></a>
 <a name="组装视频-安装电池"></a>
 #### 09 · Install the battery
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-install-battery)
+https://github.com/user-attachments/assets/06140b7f-51a1-4e74-b459-188933abf024
 
 <a name="assembly-video-10"></a>
 <a name="video-full-assembly"></a>
 <a name="组装视频-完整视频"></a>
 #### 10 · Full assembly video
 
-[Play video](https://www.lekaiwu.cn/tiny-drone/#video-full-assembly) · [Original MP4](assets/tiny-drone/videos/tiny-drone-full-assembly.mp4)
+https://github.com/user-attachments/assets/026d7a1f-e145-47b4-bd9a-b95bf9644508
 
 <a name="电池和充电器选购"></a>
 
