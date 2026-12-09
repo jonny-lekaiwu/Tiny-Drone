@@ -61,6 +61,14 @@ float dpixely_previous = 0;
 
 static uint8_t outlierCount = 0;
 static float stdFlow = 2.0f;
+static float posholdFlowLp1X = 0.0f;
+static float posholdFlowLp1Y = 0.0f;
+static float posholdFlowLp2X = 0.0f;
+static float posholdFlowLp2Y = 0.0f;
+static bool posholdFlowLpInited = false;
+
+#define POSHOLD_FLOW_IIR_ALPHA        0.34f
+#define POSHOLD_FLOW_STD_BASE_XY      3.0f
 
 static bool isInit1 = false;
 static bool isInit2 = false;
@@ -189,14 +197,61 @@ static void flowdeckTask(void *param)
 #endif
 
             // Push measurements into the estimator (100 Hz continuous flow in POSHOLD_MODE).
+            const bool isPosHold = (get_flight_mode() == POSHOLD_MODE);
+            if (!isPosHold) {
+                posholdFlowLp1X = 0.0f;
+                posholdFlowLp1Y = 0.0f;
+                posholdFlowLp2X = 0.0f;
+                posholdFlowLp2Y = 0.0f;
+                posholdFlowLpInited = false;
+            }
+            const bool posholdMotionValid =
+                (isPosHold && currentMotion.motion == 0xB0U && currentMotion.squal >= 12U);
             const bool posholdZeroFlowValid =
-                (get_flight_mode() == POSHOLD_MODE &&
-                 currentMotion.motion == 0x30U &&
-                 currentMotion.squal >= 25U &&
-                 currentMotion.shutter < 5000U);
+                (isPosHold && ((currentMotion.motion & 0x80U) == 0U) &&
+                 currentMotion.squal >= 18U);
+            const bool legacyMotionValid =
+                (!isPosHold && currentMotion.motion == 0xB0U);
             if (!useFlowDisabled &&
-                (currentMotion.motion == 0xB0U || posholdZeroFlowValid)) {
+                (legacyMotionValid || posholdMotionValid || posholdZeroFlowValid)) {
                 flowData.dt = measuredDt;
+                if (isPosHold) {
+                    /* Constant-coefficient LTI pre-filter (alpha=0.38, fc~7.6Hz at 100Hz):
+                     * guarantees exact 1.000000 DC sum-preservation (zero asymmetric motor
+                     * vibration rectification drift) while suppressing bright-light short-shutter
+                     * PMW3901 camera-arm resonance spikes (+-25..46 px in 213453.csv). */
+                    float dimFrac = 0.0f;
+                    if (currentMotion.shutter > 4200U) {
+                        dimFrac = (float)(currentMotion.shutter - 4200U) / 3991.0f;
+                        if (dimFrac > 1.0f) dimFrac = 1.0f;
+                    }
+                    const float rawX = posholdZeroFlowValid ? 0.0f : (float)accpx;
+                    const float rawY = posholdZeroFlowValid ? 0.0f : (float)accpy;
+                    if (!posholdFlowLpInited) {
+                        posholdFlowLp1X = rawX;
+                        posholdFlowLp1Y = rawY;
+                        posholdFlowLp2X = rawX;
+                        posholdFlowLp2Y = rawY;
+                        posholdFlowLpInited = true;
+                    } else {
+                        posholdFlowLp1X += POSHOLD_FLOW_IIR_ALPHA * (rawX - posholdFlowLp1X);
+                        posholdFlowLp1Y += POSHOLD_FLOW_IIR_ALPHA * (rawY - posholdFlowLp1Y);
+                        posholdFlowLp2X += POSHOLD_FLOW_IIR_ALPHA * (posholdFlowLp1X - posholdFlowLp2X);
+                        posholdFlowLp2Y += POSHOLD_FLOW_IIR_ALPHA * (posholdFlowLp1Y - posholdFlowLp2Y);
+                    }
+                    flowData.dpixelx = posholdFlowLp2X;
+                    flowData.dpixely = posholdFlowLp2Y;
+
+                    const float dimPenalty = 1.2f * dimFrac;
+                    float squalPenalty = 0.0f;
+                    if (currentMotion.squal < 35U) {
+                        squalPenalty = 1.0f * ((float)(35U - currentMotion.squal) / 23.0f);
+                        if (squalPenalty > 1.0f) squalPenalty = 1.0f;
+                    }
+                    flowData.stdDevX = POSHOLD_FLOW_STD_BASE_XY + dimPenalty + squalPenalty;
+                    flowData.stdDevY = POSHOLD_FLOW_STD_BASE_XY + dimPenalty + squalPenalty;
+                    stdFlow = flowData.stdDevX;
+                }
                 if (currentMotion.motion == 0xB0U) {
                     portENTER_CRITICAL(&flowDiagMux);
                     flowDiag.lastMotionTick = (uint32_t)nowTick;

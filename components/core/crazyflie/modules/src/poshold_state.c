@@ -8,35 +8,36 @@
 #define POSHOLD_MAX_HEIGHT_M              1.50f
 #define POSHOLD_GROUND_TOF_MIN_M          0.00f
 #define POSHOLD_GROUND_TOF_MAX_M          0.45f
-#define POSHOLD_CLEAR_FLOOR_Z_M           0.025f
-#define POSHOLD_CLEAR_FLOOR_RAW_MM        25
+#define POSHOLD_CLEAR_FLOOR_Z_M           0.038f
+#define POSHOLD_CLEAR_FLOOR_RAW_MM        38
 #define POSHOLD_AIRBORNE_DELTA_Z_M        0.08f
 #define POSHOLD_NEAR_GROUND_Z_M           0.18f
 #define POSHOLD_TOUCHDOWN_Z_M             0.075f
 #define POSHOLD_TOUCHDOWN_VZ_MAX_MS       0.08f
 #define POSHOLD_MAX_GROUND_TILT_DEG       12.0f
 #define POSHOLD_MAX_SPINUP_TILT_DEG       15.0f
+#define POSHOLD_MAX_LANDING_TILT_DEG      22.0f
 
 #define POSHOLD_SPINUP_DURATION_MS        300U
 #define POSHOLD_SPINUP_THRUST_START       6000.0f
 #define POSHOLD_SPINUP_THRUST_END         18000.0f
 
-#define POSHOLD_TAKEOFF_SPEED_MS          0.26f
+#define POSHOLD_TAKEOFF_SPEED_MS          0.22f
 #define POSHOLD_TAKEOFF_CAPTURE_BAND_M    0.045f
-#define POSHOLD_TAKEOFF_TIMEOUT_MS        3500U
-#define POSHOLD_TAKEOFF_SETTLE_MS         2500U
-#define POSHOLD_TAKEOFF_DONE_ERR_M        0.08f
+#define POSHOLD_TAKEOFF_TIMEOUT_MS        3800U
+#define POSHOLD_TAKEOFF_SETTLE_MS         3200U
+#define POSHOLD_TAKEOFF_DONE_ERR_M        0.050f
 
 #define POSHOLD_CLIMB_RATE_MAX_MS         0.35f
 #define POSHOLD_DESCENT_RATE_MAX_MS       0.25f
 #define POSHOLD_LAND_SPEED_MS             0.18f
 #define POSHOLD_LAND_FLARE_START_Z_M      0.25f
 #define POSHOLD_LAND_FLARE_END_Z_M        0.09f
-#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.14f
-#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.16f
-#define POSHOLD_LAND_XY_ABS_MIN_Z_M       0.085f
-#define POSHOLD_LAND_XY_VEL_MIN_Z_M       0.038f
-#define POSHOLD_LAND_XY_VEL_MIN_RAW_MM    38
+#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.15f
+#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.18f
+#define POSHOLD_LAND_XY_ABS_MIN_Z_M       0.075f
+#define POSHOLD_LAND_XY_VEL_MIN_Z_M       0.024f
+#define POSHOLD_LAND_XY_VEL_MIN_RAW_MM    24
 #define POSHOLD_SPOOL_DOWN_Z_M            0.038f
 #define POSHOLD_SPOOL_DOWN_TOF_M          0.035f
 #define POSHOLD_SPOOL_DOWN_RAW_MM         35
@@ -47,11 +48,14 @@
 #define POSHOLD_XY_DEADZONE               0.08f
 #define POSHOLD_LAND_STICK_THRESHOLD      (-0.25f)
 #define POSHOLD_LAND_STICK_CONFIRM_MS     300U
-#define POSHOLD_TOUCHDOWN_CONFIRM_MS      180U
+#define POSHOLD_TOUCHDOWN_CONFIRM_MS      120U
 #define POSHOLD_TOF_STALE_LAND_MS         3000U
 #define POSHOLD_LAND_SAFETY_TIMEOUT_MS    8000U
-#define POSHOLD_XY_BRAKE_MAX_MS           300U
-#define POSHOLD_XY_BRAKE_SPEED_MS         0.15f
+#define POSHOLD_XY_BRAKE_MIN_MS           220U
+#define POSHOLD_XY_BRAKE_SETTLE_MS        100U
+#define POSHOLD_XY_BRAKE_MAX_MS           1400U
+#define POSHOLD_XY_BRAKE_SPEED_MS         0.08f
+#define POSHOLD_XY_BRAKE_TILT_DEG         2.2f
 
 #define POSHOLD_LINK_STABILIZE_MS         500U
 #define POSHOLD_LINK_SHUTDOWN_MS          1000U
@@ -88,6 +92,7 @@ static void enterPhase(poshold_state_t *ctx,
   ctx->touchdownStartMs = 0U;
   ctx->nearGroundDescendStartMs = 0U;
   ctx->xyBrakeStartMs = 0U;
+  ctx->xyBrakeCalmStartMs = 0U;
   ctx->pendingTakeoffUntilMs = 0U;
   ctx->spinupActive = (phase == POSHOLD_PHASE_SPINUP);
   ctx->landingProtection = (phase == POSHOLD_PHASE_LANDING);
@@ -97,6 +102,7 @@ static void enterPhase(poshold_state_t *ctx,
     ctx->xyLocked = false;
     ctx->xyMoving = false;
     ctx->xyBraking = false;
+    ctx->xyLockStartMs = 0U;
   }
 }
 
@@ -110,6 +116,7 @@ static void latchCurrentXYForLanding(poshold_state_t *ctx, const state_t *state)
   ctx->xyMoving = false;
   ctx->xyBraking = false;
   ctx->xyBrakeStartMs = 0U;
+  ctx->xyBrakeCalmStartMs = 0U;
 }
 
 static poshold_reason_t checkPreTakeoffInterlocks(const state_t *state,
@@ -287,6 +294,7 @@ void posholdStateStep(poshold_state_t *ctx,
         ctx->xyLocked = false;
         ctx->xyMoving = false;
         ctx->xyBraking = false;
+        ctx->xyLockStartMs = 0U;
         enterPhase(ctx, POSHOLD_PHASE_SPINUP, POSHOLD_REASON_NONE, nowMs);
         setpoint->mode.z = modeDisable;
         setpoint->mode.x = modeDisable;
@@ -322,9 +330,12 @@ void posholdStateStep(poshold_state_t *ctx,
         ctx->targetZ = ctx->takeoffTargetZ;
         ctx->holdX = 0.0f;
         ctx->holdY = 0.0f;
-        ctx->xyLocked = true;
+        /* Keep xyLocked=false until clearOfFloor so EKF XY is continuously zeroed
+         * while skids are still unweighting on a slightly tilted floor. */
+        ctx->xyLocked = false;
         ctx->xyMoving = false;
         ctx->xyBraking = false;
+        ctx->xyLockStartMs = 0U;
         enterPhase(ctx, POSHOLD_PHASE_TAKEOFF, POSHOLD_REASON_NONE, nowMs);
         setpoint->mode.z = modeVelocity;
         setpoint->velocity.z = 0.16f;
@@ -350,9 +361,15 @@ void posholdStateStep(poshold_state_t *ctx,
 
     case POSHOLD_PHASE_TAKEOFF: {
       uint32_t elapsed = nowMs - ctx->phaseStartMs;
+      /* Require real VL53L1X focal clearance (>=45mm, outside PMW3901 near-field
+       * defocus zone) plus EKF Z rise so motor vibration on the ground (tof=0mm)
+       * cannot prematurely lock XY or inject defocused ground-blur spikes. */
+      const bool tofClearOfFloor =
+          input->tofAlive &&
+          (input->tofRawMm >= POSHOLD_CLEAR_FLOOR_RAW_MM ||
+           input->tofHeightM >= POSHOLD_CLEAR_FLOOR_Z_M);
       const bool clearOfFloor =
-          (state->position.z >= ctx->groundZ + POSHOLD_CLEAR_FLOOR_Z_M) ||
-          (input->tofAlive && input->tofRawMm >= POSHOLD_CLEAR_FLOOR_RAW_MM);
+          tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.030f);
       const bool airborne = (state->position.z >= ctx->groundZ + POSHOLD_AIRBORNE_DELTA_Z_M);
 
       const bool tofOkNow = airborne ? (input->tofAlive && input->tofValidFresh)
@@ -376,15 +393,15 @@ void posholdStateStep(poshold_state_t *ctx,
 
       ctx->targetZ = ctx->takeoffTargetZ;
       if (state->position.z < ctx->takeoffTargetZ - POSHOLD_TAKEOFF_CAPTURE_BAND_M) {
-        const float climbRamp = clampf((float)elapsed / 200.0f, 0.0f, 1.0f);
+        const float climbRamp = clampf((float)elapsed / 280.0f, 0.0f, 1.0f);
         float climbVel = 0.16f + climbRamp * (POSHOLD_TAKEOFF_SPEED_MS - 0.16f);
         const float remZ = ctx->takeoffTargetZ - state->position.z;
-        if (remZ < 0.14f) {
+        if (remZ < 0.10f) {
           const float slowFrac = clampf(
               (remZ - POSHOLD_TAKEOFF_CAPTURE_BAND_M) /
-                  (0.14f - POSHOLD_TAKEOFF_CAPTURE_BAND_M),
+                  (0.10f - POSHOLD_TAKEOFF_CAPTURE_BAND_M),
               0.0f, 1.0f);
-          climbVel = 0.10f + slowFrac * (climbVel - 0.10f);
+          climbVel = 0.11f + slowFrac * (climbVel - 0.11f);
         }
         setpoint->mode.z = modeVelocity;
         setpoint->velocity.z = climbVel;
@@ -403,6 +420,7 @@ void posholdStateStep(poshold_state_t *ctx,
           ctx->holdX = 0.0f;
           ctx->holdY = 0.0f;
           ctx->xyLocked = true;
+          ctx->xyLockStartMs = nowMs;
         }
         ctx->xyMoving = false;
         ctx->xyBraking = false;
@@ -425,6 +443,7 @@ void posholdStateStep(poshold_state_t *ctx,
           ctx->holdX = state->position.x;
           ctx->holdY = state->position.y;
           ctx->xyLocked = true;
+          ctx->xyLockStartMs = nowMs;
         }
         ctx->xyMoving = false;
         ctx->xyBraking = false;
@@ -498,6 +517,8 @@ void posholdStateStep(poshold_state_t *ctx,
           ctx->xyMoving = true;
           ctx->xyBraking = false;
           ctx->xyBrakeStartMs = 0U;
+          ctx->xyBrakeCalmStartMs = 0U;
+          ctx->xyLockStartMs = 0U;
           setpoint->mode.x = modeVelocity;
           setpoint->mode.y = modeVelocity;
           setpoint->velocity_body = true;
@@ -507,15 +528,34 @@ void posholdStateStep(poshold_state_t *ctx,
           if (!ctx->xyBraking) {
             ctx->xyBraking = true;
             ctx->xyBrakeStartMs = nowMs;
+            ctx->xyBrakeCalmStartMs = 0U;
           }
-          float horizSpeed = hypotf(state->velocity.x, state->velocity.y);
-          if (horizSpeed <= POSHOLD_XY_BRAKE_SPEED_MS ||
-              (nowMs - ctx->xyBrakeStartMs) >= POSHOLD_XY_BRAKE_MAX_MS) {
+          const uint32_t brakeElapsedMs = nowMs - ctx->xyBrakeStartMs;
+          const float horizSpeed = hypotf(state->velocity.x, state->velocity.y);
+          const bool levelCalm =
+              isfinite(state->attitude.roll) && isfinite(state->attitude.pitch) &&
+              fabsf(state->attitude.roll) <= POSHOLD_XY_BRAKE_TILT_DEG &&
+              fabsf(state->attitude.pitch) <= POSHOLD_XY_BRAKE_TILT_DEG &&
+              horizSpeed <= POSHOLD_XY_BRAKE_SPEED_MS;
+          if (levelCalm) {
+            if (ctx->xyBrakeCalmStartMs == 0U) {
+              ctx->xyBrakeCalmStartMs = nowMs;
+            }
+          } else {
+            ctx->xyBrakeCalmStartMs = 0U;
+          }
+          const bool settled =
+              (brakeElapsedMs >= POSHOLD_XY_BRAKE_MIN_MS) &&
+              (ctx->xyBrakeCalmStartMs != 0U) &&
+              ((nowMs - ctx->xyBrakeCalmStartMs) >= POSHOLD_XY_BRAKE_SETTLE_MS);
+          if (settled || brakeElapsedMs >= POSHOLD_XY_BRAKE_MAX_MS) {
             ctx->holdX = state->position.x;
             ctx->holdY = state->position.y;
             ctx->xyLocked = true;
+            ctx->xyLockStartMs = nowMs;
             ctx->xyMoving = false;
             ctx->xyBraking = false;
+            ctx->xyBrakeCalmStartMs = 0U;
             setpoint->mode.x = modeAbs;
             setpoint->mode.y = modeAbs;
             setpoint->position.x = ctx->holdX;
@@ -532,6 +572,7 @@ void posholdStateStep(poshold_state_t *ctx,
             ctx->holdX = state->position.x;
             ctx->holdY = state->position.y;
             ctx->xyLocked = true;
+            ctx->xyLockStartMs = nowMs;
           }
           setpoint->mode.x = modeAbs;
           setpoint->mode.y = modeAbs;
@@ -546,6 +587,16 @@ void posholdStateStep(poshold_state_t *ctx,
     }
 
     case POSHOLD_PHASE_LANDING: {
+      /* Immediate tip-over / obstacle-snag motor cutoff during landing descent
+       * (well above the 12 deg POSHOLD attitude limit): prevents a clipped skid
+       * from spinning an opposing motor at 65535 until full 170 deg inversion. */
+      if (!isfinite(state->attitude.roll) || !isfinite(state->attitude.pitch) ||
+          fabsf(state->attitude.roll) > POSHOLD_MAX_LANDING_TILT_DEG ||
+          fabsf(state->attitude.pitch) > POSHOLD_MAX_LANDING_TILT_DEG) {
+        enterPhase(ctx, POSHOLD_PHASE_ESTOP, POSHOLD_REASON_TUMBLED, nowMs);
+        zeroSetpoint(setpoint);
+        return;
+      }
       uint32_t elapsed = nowMs - ctx->phaseStartMs;
       ctx->landingProtection = true;
       const bool tofUsable = (input->tofAlive && input->tofEkfFresh);
@@ -585,17 +636,19 @@ void posholdStateStep(poshold_state_t *ctx,
       const bool flowQualityOk = (input->flowSqual == 0U || input->flowSqual >= 22U);
       if (input->flowAlive && tofUsable && !ctx->touchdownSpoolActive &&
           landingControlZ > POSHOLD_LAND_XY_ABS_MIN_Z_M && ctx->xyLocked) {
-        /* Upper & mid descent (>8.5cm): hold exact horizontal spot below start of landing. */
+        /* Upper & mid descent (>7.5cm): hold exact horizontal spot below start of landing. */
         setpoint->mode.x = modeAbs;
         setpoint->mode.y = modeAbs;
         setpoint->position.x = ctx->holdX;
         setpoint->position.y = ctx->holdY;
-      } else if (input->flowAlive && flowQualityOk && tofUsable &&
-                 !ctx->touchdownSpoolActive &&
-                 landingControlZ > POSHOLD_LAND_XY_VEL_MIN_Z_M &&
-                 input->tofRawMm > POSHOLD_LAND_XY_VEL_MIN_RAW_MM) {
-        /* Ground-effect cushion zone (3.8cm..8.5cm): keep pidVX/pidVY learned trim
-         * and actively brake horizontal cushion skate to zero velocity. */
+      } else if (input->flowAlive && tofUsable &&
+                 (flowQualityOk || ctx->touchdownSpoolActive ||
+                  landingControlZ <= POSHOLD_LAND_XY_VEL_MIN_Z_M ||
+                  input->tofRawMm <= POSHOLD_LAND_XY_VEL_MIN_RAW_MM)) {
+        /* Ground-effect cushion & touchdown spool-down (<=7.5cm): stay in modeVelocity(0,0)
+         * so controller_pid never wipes pidVX/pidVY learned hover trim while airborne.
+         * Above 2.4cm actively brakes lateral cushion drift; <=2.4cm / spool-down holds
+         * pure learned trim angle (zScale=0) with zero defocused near-floor flow kicks. */
         setpoint->mode.x = modeVelocity;
         setpoint->mode.y = modeVelocity;
         setpoint->velocity_body = true;
@@ -651,7 +704,7 @@ void posholdStateStep(poshold_state_t *ctx,
         const uint32_t contactMs = nowMs - ctx->touchdownStartMs;
         const uint32_t spoolDelayMs =
             (requiredConfirmMs >= 800U) ? 650U :
-            ((requiredConfirmMs > POSHOLD_TOUCHDOWN_CONFIRM_MS) ? 60U : 30U);
+            ((requiredConfirmMs > POSHOLD_TOUCHDOWN_CONFIRM_MS) ? 45U : 15U);
         if (tofUsable && contactMs >= spoolDelayMs) {
           ctx->touchdownSpoolActive = true;
         }

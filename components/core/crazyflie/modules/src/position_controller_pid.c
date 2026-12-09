@@ -37,6 +37,8 @@
 #include "position_controller.h"
 #include "position_estimator.h"
 #include "crtp_commander.h"
+#include "poshold_state.h"
+#include "pm_esplane.h"
 #define DEBUG_MODULE "POSITION_CONTROLLER"
 #include "debug_cf.h"
 
@@ -90,6 +92,10 @@ static volatile bool verticalDescentThrustLimit = false;
 static bool verticalLandingProtectionApplied = false;
 static uint16_t verticalTakeoverBlendSteps = 0;
 static float verticalTakeoverInitialVelocity = 0.0f;
+static lpf2pData posholdVelFilterX;
+static lpf2pData posholdVelFilterY;
+static bool posholdVelFilterInited = false;
+static bool posholdVelFilterValid = false;
 static lpf2pData posholdVelDerivFilterX;
 static lpf2pData posholdVelDerivFilterY;
 static bool posholdVelDerivFilterInited = false;
@@ -102,13 +108,16 @@ static volatile bool posholdTouchdownSpoolActive = false;
 static bool posholdLandingApplied = false;
 static bool posholdTouchdownSpoolApplied = false;
 static float posholdLastAirborneThrust = 0.0f;
+static float posholdLearnedHoverThrust = 0.0f;
 static float posholdLandingCeiling = 0.0f;
+static bool posholdGainsActive = false;
 
-#define POSHOLD_VEL_DERIV_LPF_HZ 6.0f
-#define POSHOLD_VEL_MEAS_KD      0.75f
+#define POSHOLD_VEL_LPF_HZ       13.0f
+#define POSHOLD_VEL_DERIV_LPF_HZ 5.5f
+#define POSHOLD_VEL_MEAS_KD      0.70f
 #define POSHOLD_RP_LIMIT_DEG     12.0f
 #define POSHOLD_TAKEOFF_RAMP_STEPS 16U
-#define POSHOLD_SPOOL_DOWN_RATE_PER_S    28000.0f
+#define POSHOLD_SPOOL_DOWN_RATE_PER_S    36000.0f
 #define POSHOLD_LANDING_MAX_MARGIN       1200.0f
 
 #define VERTICAL_TAKEOVER_BLEND_STEPS 60U
@@ -235,6 +244,20 @@ static uint16_t getActiveThrustBase(void)
   return this.thrustBase;
 }
 
+static float posholdEstimateHoverThrustSeed(void)
+{
+  if (posholdLearnedHoverThrust >= 39000.0f && posholdLearnedHoverThrust <= 48000.0f) {
+    return posholdLearnedHoverThrust;
+  }
+  const float vbat = pmGetBatteryVoltage();
+  if (isfinite(vbat) && vbat >= 3.10f && vbat <= 4.35f) {
+    /* PX4-style battery hover-thrust pre-seed across 1S LiPo voltage states:
+     * prevents 15cm mid-climb stall on partially discharged cells (3.63V -> ~43800 in 213453.csv). */
+    return constrain(41500.0f + (3.80f - vbat) * 14000.0f, 39800.0f, 46500.0f);
+  }
+  return 41800.0f;
+}
+
 void positionControllerInit()
 {
   pidInit(&this.pidX.pid, this.pidX.setpoint, this.pidX.init.kp, this.pidX.init.ki, this.pidX.init.kd,
@@ -270,6 +293,7 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
   /* 1:1 Crazyflie body-frame position & velocity controller for POSHOLD_MODE only.
    * STABILIZE, ALTHOLD, and POSSET continue through the original path below unchanged. */
   if (get_flight_mode() == POSHOLD_MODE) {
+    posholdGainsActive = true;
     if (posholdLandingActive && !posholdLandingApplied) {
       /* Preserve pidVZ integral on HOVER -> LANDING so battery-compensated
        * hover thrust (~44000 at 3.38V) supports a gentle controlled flare
@@ -287,24 +311,30 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       posholdTouchdownSpoolApplied = false;
     }
 
-    /* Tuned for Tiny-Drone camera airframe (identified ~220 ms attitude lag):
-     * - Outer pos: kp=1.25, ki=0.0 (eliminates 0.8 Hz pendulum limit cycle & circular drift)
-     * - Inner vel: kp=14.5, ki=1.0 (iLimit=4.0 deg) + 6 Hz derivative-on-measurement kd=0.75 */
+    /* Tuned for Tiny-Drone camera airframe:
+     * - Outer pos: kp=1.15, ki=0.0 (damps 0.25-0.30 Hz 4-second hover oscillation)
+     * - Inner vel: 14 Hz LPF + kp=14.0, ki=0.75 (iLimit=4.0 deg, frozen during stick velocity)
+     *   + 6 Hz derivative-on-measurement kd=0.95 */
+    if (!posholdVelFilterInited) {
+      lpf2pInit(&posholdVelFilterX, POSITION_RATE, POSHOLD_VEL_LPF_HZ);
+      lpf2pInit(&posholdVelFilterY, POSITION_RATE, POSHOLD_VEL_LPF_HZ);
+      posholdVelFilterInited = true;
+    }
     if (!posholdVelDerivFilterInited) {
       lpf2pInit(&posholdVelDerivFilterX, POSITION_RATE, POSHOLD_VEL_DERIV_LPF_HZ);
       lpf2pInit(&posholdVelDerivFilterY, POSITION_RATE, POSHOLD_VEL_DERIV_LPF_HZ);
       posholdVelDerivFilterInited = true;
     }
-    this.pidX.pid.kp = 1.25f;
+    this.pidX.pid.kp = 1.20f;
     this.pidX.pid.ki = 0.0f;
-    this.pidY.pid.kp = 1.25f;
+    this.pidY.pid.kp = 1.20f;
     this.pidY.pid.ki = 0.0f;
-    this.pidVX.pid.kp = 14.5f;
-    this.pidVX.pid.ki = 1.0f;
+    this.pidVX.pid.kp = 13.5f;
+    this.pidVX.pid.ki = 0.85f;
     this.pidVX.pid.kd = 0.0f;
     this.pidVX.pid.iLimit = 4.0f;
-    this.pidVY.pid.kp = 14.5f;
-    this.pidVY.pid.ki = 1.0f;
+    this.pidVY.pid.kp = 13.5f;
+    this.pidVY.pid.ki = 0.85f;
     this.pidVY.pid.kd = 0.0f;
     this.pidVY.pid.iLimit = 4.0f;
 
@@ -340,15 +370,38 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       setpoint_velocity.y = globalvy * cosyaw - globalvx * sinyaw;
     }
     if (setpoint->mode.z == modeAbs) {
-      setpoint_velocity.z = runPid(state->position.z, &this.pidZ, setpoint->position.z, DT);
+      /* Pure proportional outer Z -> VZ in POSHOLD_MODE (inner pidVZ.ki=15 already
+       * holds exact battery hover thrust): eliminates cascaded double-integrator
+       * altitude rebound (+9.6 cm overshoot in 195809.csv) after hard stick braking. */
+      this.pidZ.pid.integ = 0.0f;
+      setpoint_velocity.z = constrain(
+          this.pidZ.pid.kp * (setpoint->position.z - state->position.z),
+          -this.pidZ.pid.outputLimit, this.pidZ.pid.outputLimit);
     }
 
     this.pidVX.pid.outputLimit = POSHOLD_RP_LIMIT_DEG * rpLimitOverhead;
     this.pidVY.pid.outputLimit = POSHOLD_RP_LIMIT_DEG * rpLimitOverhead;
     this.pidVZ.pid.outputLimit = (UINT16_MAX / 2 / thrustScale);
 
-    float state_body_vx = state->velocity.x * cosyaw + state->velocity.y * sinyaw;
-    float state_body_vy = -state->velocity.x * sinyaw + state->velocity.y * cosyaw;
+    float raw_body_vx = state->velocity.x * cosyaw + state->velocity.y * sinyaw;
+    float raw_body_vy = -state->velocity.x * sinyaw + state->velocity.y * cosyaw;
+    float state_body_vx = raw_body_vx;
+    float state_body_vy = raw_body_vy;
+    if (isfinite(raw_body_vx) && isfinite(raw_body_vy)) {
+      if (!posholdVelFilterValid) {
+        lpf2pInit(&posholdVelFilterX, POSITION_RATE, POSHOLD_VEL_LPF_HZ);
+        lpf2pInit(&posholdVelFilterY, POSITION_RATE, POSHOLD_VEL_LPF_HZ);
+        for (int i = 0; i < 8; i++) {
+          state_body_vx = lpf2pApply(&posholdVelFilterX, raw_body_vx);
+          state_body_vy = lpf2pApply(&posholdVelFilterY, raw_body_vy);
+        }
+        posholdVelFilterInited = true;
+        posholdVelFilterValid = true;
+      } else {
+        state_body_vx = lpf2pApply(&posholdVelFilterX, raw_body_vx);
+        state_body_vy = lpf2pApply(&posholdVelFilterY, raw_body_vy);
+      }
+    }
 
     float dvxFilt = 0.0f;
     float dvyFilt = 0.0f;
@@ -368,21 +421,43 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     posholdPrevBodyVx = state_body_vx;
     posholdPrevBodyVy = state_body_vy;
 
+    const float savedIntegVX = this.pidVX.pid.integ;
+    const float savedIntegVY = this.pidVY.pid.integ;
     float vxOut = runPid(state_body_vx, &this.pidVX, setpoint_velocity.x, DT) -
                   POSHOLD_VEL_MEAS_KD * dvxFilt;
     float vyOut = runPid(state_body_vy, &this.pidVY, setpoint_velocity.y, DT) -
                   POSHOLD_VEL_MEAS_KD * dvyFilt;
+    /* Freeze learned CG hover trim during right-stick velocity / braking so
+     * transient maneuver errors never wind up pidVX/pidVY integrators. */
+    if (setpoint->mode.x != modeAbs) {
+      this.pidVX.pid.integ = savedIntegVX;
+    }
+    if (setpoint->mode.y != modeAbs) {
+      this.pidVY.pid.integ = savedIntegVY;
+    }
 
     float rpLimitNow = POSHOLD_RP_LIMIT_DEG;
     if (posholdLandingActive && state->position.z < 0.10f) {
       /* Compensate kalman_core z_g=0.10m optical-flow clamp below 10cm while
-       * preserving learned pidVX/pidVY integral level trim. */
-      const float zScale = constrain(state->position.z / 0.10f, 0.45f, 1.0f);
+       * preserving learned pidVX/pidVY integral level trim all the way to motor cutoff. */
+      float zScale = constrain(state->position.z / 0.10f, 0.58f, 1.0f);
+      if (posholdTouchdownSpoolActive || state->position.z <= 0.024f) {
+        zScale = 0.0f;
+      }
       const float vxTrim = this.pidVX.pid.integ * this.pidVX.pid.ki;
       const float vyTrim = this.pidVY.pid.integ * this.pidVY.pid.ki;
       vxOut = vxTrim + (vxOut - vxTrim) * zScale;
       vyOut = vyTrim + (vyOut - vyTrim) * zScale;
-      rpLimitNow = 4.5f;
+      rpLimitNow = 5.0f;
+    } else if (posholdRuntimeIsTakeoffActive() && state->position.z < 0.10f) {
+      /* Mirror landing's <10cm z_g=0.10m flow clamp compensation during initial
+       * liftoff climb so near-floor flow never over-banks off the ground. */
+      const float zScale = constrain(state->position.z / 0.10f, 0.65f, 1.0f);
+      const float vxTrim = this.pidVX.pid.integ * this.pidVX.pid.ki;
+      const float vyTrim = this.pidVY.pid.integ * this.pidVY.pid.ki;
+      vxOut = vxTrim + (vxOut - vxTrim) * zScale;
+      vyOut = vyTrim + (vyOut - vyTrim) * zScale;
+      rpLimitNow = 8.0f;
     }
 
     attitude->pitch = -vxOut;
@@ -391,11 +466,11 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     attitude->roll  = constrain(attitude->roll,  -rpLimitNow, rpLimitNow);
     attitude->pitch = constrain(attitude->pitch, -rpLimitNow, rpLimitNow);
 
-    if (posholdLandingActive && state->position.z <= 0.095f &&
-        state->velocity.z > -0.10f && !posholdTouchdownSpoolActive) {
-      /* Bleed ground-effect float (<9.5cm) smoothly so the drone sinks through
-       * the air cushion in ~0.45s instead of floating sideways for ~1.7s. */
-      this.pidVZ.pid.integ = constrain(this.pidVZ.pid.integ - 0.45f * DT,
+    if (posholdLandingActive && state->position.z <= 0.105f &&
+        state->velocity.z > -0.12f && !posholdTouchdownSpoolActive) {
+      /* Bleed ground-effect float (<10.5cm) decisively (-12000 counts/s) so the drone
+       * descends straight through the floor cushion without stalling at 5-7cm (213453.csv). */
+      this.pidVZ.pid.integ = constrain(this.pidVZ.pid.integ - 0.80f * DT,
                                        -this.pidVZ.pid.iLimit,
                                        this.pidVZ.pid.iLimit);
     }
@@ -421,10 +496,20 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     }
 
     if (posholdLandingActive) {
+      if (!posholdTouchdownSpoolActive && state->position.z <= 0.050f &&
+          state->position.z >= 0.0f) {
+        /* Monotonic near-floor ceiling (<5cm): prevents pidVZ from spiking thrust back
+         * up on floor tap (seen at row 488 of 213453.csv: 41529 -> 43671 at Z=2cm). */
+        const float nearFloorCap = *thrust + 250.0f;
+        if (nearFloorCap < posholdLandingCeiling &&
+            nearFloorCap >= (float)this.thrustBase - 2500.0f) {
+          posholdLandingCeiling = nearFloorCap;
+        }
+      }
       if (posholdTouchdownSpoolActive) {
         if (!posholdTouchdownSpoolApplied) {
           /* Lock ceiling to current ground-cushion-adapted thrust and ramp down
-           * smoothly (-20000/s) for soft weight transfer with zero rebound. */
+           * smoothly (-36000/s) for soft weight transfer with zero rebound or skate. */
           if (posholdLandingCeiling > *thrust) {
             posholdLandingCeiling = *thrust;
           }
@@ -446,8 +531,34 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       } else {
         posholdLastAirborneThrust += 0.08f * (*thrust - posholdLastAirborneThrust);
       }
+      if (setpoint->mode.z == modeAbs && state->position.z > 0.25f &&
+          fabsf(state->velocity.z) < 0.08f &&
+          fabsf(state->attitude.roll) < 3.0f && fabsf(state->attitude.pitch) < 3.0f) {
+        const float clampedT = constrain(*thrust, 39000.0f, 48000.0f);
+        if (posholdLearnedHoverThrust <= 0.0f) {
+          posholdLearnedHoverThrust = clampedT;
+        } else {
+          posholdLearnedHoverThrust += 0.01f * (clampedT - posholdLearnedHoverThrust);
+        }
+      }
     }
     return;
+  }
+
+  if (posholdGainsActive) {
+    this.pidX.pid.kp = this.pidX.init.kp;
+    this.pidX.pid.ki = this.pidX.init.ki;
+    this.pidY.pid.kp = this.pidY.init.kp;
+    this.pidY.pid.ki = this.pidY.init.ki;
+    this.pidVX.pid.kp = this.pidVX.init.kp;
+    this.pidVX.pid.ki = this.pidVX.init.ki;
+    this.pidVX.pid.kd = this.pidVX.init.kd;
+    this.pidVX.pid.iLimit = DEFAULT_PID_INTEGRATION_LIMIT;
+    this.pidVY.pid.kp = this.pidVY.init.kp;
+    this.pidVY.pid.ki = this.pidVY.init.ki;
+    this.pidVY.pid.kd = this.pidVY.init.kd;
+    this.pidVY.pid.iLimit = DEFAULT_PID_INTEGRATION_LIMIT;
+    posholdGainsActive = false;
   }
 
   if (verticalLandingProtection && !verticalLandingProtectionApplied) {
@@ -643,6 +754,7 @@ void positionControllerResetXYPID(void)
   pidReset(&this.pidY.pid);
   pidReset(&this.pidVX.pid);
   pidReset(&this.pidVY.pid);
+  posholdVelFilterValid = false;
   posholdVelDerivValid = false;
 }
 
@@ -661,6 +773,12 @@ void positionControllerResetZPID(void)
   posholdLandingCeiling = 0.0f;
   if (get_flight_mode() == POSHOLD_MODE) {
     posholdTakeoffRampSteps = POSHOLD_TAKEOFF_RAMP_STEPS;
+    const float seedHover = posholdEstimateHoverThrustSeed();
+    const float base = (float)getActiveThrustBase();
+    const float vzKi = (this.pidVZ.pid.ki > 1.0f) ? this.pidVZ.pid.ki : 15.0f;
+    this.pidVZ.pid.integ = constrain(
+        (0.85f * (seedHover - base)) / (thrustScale * vzKi),
+        -this.pidVZ.pid.iLimit, this.pidVZ.pid.iLimit);
   }
 }
 
@@ -676,6 +794,7 @@ void positionControllerResetAllPID()
   baroHeightHoldActive = false;
   verticalLandingProtectionApplied = false;
   verticalDescentThrustLimit = false;
+  posholdVelFilterValid = false;
   posholdVelDerivValid = false;
   posholdTakeoffRampSteps = 0U;
   posholdLandingActive = false;

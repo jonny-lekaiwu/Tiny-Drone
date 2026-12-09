@@ -78,6 +78,9 @@
 #include "statsCnt.h"
 #include "rateSupervisor.h"
 #include "config.h"
+#include "crtp_commander.h"
+#include "poshold_state.h"
+#include "num.h"
 
 #define DEBUG_MODULE "ESTKALMAN"
 #include "debug_cf.h"
@@ -242,6 +245,21 @@ static volatile bool resetXYRequested = false;
 static state_t taskEstimatorState; // The estimator state produced by the task, copied to the stabilzer when needed.
 static Axis3f gyroSnapshot; // A snpashot of the latest gyro data, used by the task
 static Axis3f accSnapshot; // A snpashot of the latest acc data, used by the task
+static Axis3f posholdGyroBiasDegS;
+static Axis3f posholdFlowGyroLp1DegS;
+static Axis3f posholdFlowGyroDegS;
+static bool posholdFlowGyroValid = false;
+static bool posholdFlowUpdatedThisStep = false;
+static bool posholdFlatOnGround = true;
+
+#define POSHOLD_GYRO_BIAS_MAX_DPS     3.5f
+#define POSHOLD_GYRO_GND_QUIET_DPS    3.5f
+#define POSHOLD_GYRO_GND_TAU_S        0.50f
+#define POSHOLD_GYRO_BIAS_KB          0.15f
+#define POSHOLD_FLOW_GYRO_IIR_ALPHA   0.34f
+/* Wide sanity guard only (never clips asymmetric vibration waveforms <= 0.01 rad,
+ * preserving 100% linear zero-sum cancellation against AC vibration rectification). */
+#define POSHOLD_GYRO_ATT_ERR_CLAMP    0.05f
 
 // Statistics
 #define ONE_SECOND 1000
@@ -347,13 +365,19 @@ static void kalmanTask(void* parameters) {
     }
 
     /**
-     * Add process noise every loop, rather than every prediction
+     * Add process noise (at 100 Hz PREDICT_RATE in POSHOLD_MODE so kalman_core's
+     * dt^2 variance terms are not starved 10x by 1000 Hz 1ms wakeups).
      */
     {
-      float dt = T2S(osTick - lastPNUpdate);
-      if (dt > 0.0f) {
-        kalmanCoreAddProcessNoise(&coreData, dt);
-        lastPNUpdate = osTick;
+      const bool pnReady =
+          (get_flight_mode() != POSHOLD_MODE) ||
+          ((int32_t)(osTick - lastPNUpdate) >= (int32_t)PREDICTION_INTERVAL_TICKS);
+      if (pnReady) {
+        float dt = T2S(osTick - lastPNUpdate);
+        if (dt > 0.0f) {
+          kalmanCoreAddProcessNoise(&coreData, dt);
+          lastPNUpdate = osTick;
+        }
       }
     }
 
@@ -382,10 +406,15 @@ static void kalmanTask(void* parameters) {
 
     {
       Axis3f gyro;
-      xSemaphoreTake(dataMutex, portMAX_DELAY);
-      memcpy(&gyro, &gyroSnapshot, sizeof(gyro));
-      xSemaphoreGive(dataMutex);
+      if (get_flight_mode() == POSHOLD_MODE && posholdFlowGyroValid) {
+        gyro = posholdFlowGyroDegS;
+      } else {
+        xSemaphoreTake(dataMutex, portMAX_DELAY);
+        memcpy(&gyro, &gyroSnapshot, sizeof(gyro));
+        xSemaphoreGive(dataMutex);
+      }
 
+      posholdFlowUpdatedThisStep = false;
       if(updateQueuedMeasurments(&gyro, osTick)) {
         doneUpdate = true;
       }
@@ -400,6 +429,25 @@ static void kalmanTask(void* parameters) {
 
     if (doneUpdate)
     {
+      if (get_flight_mode() == POSHOLD_MODE && quadIsFlying &&
+          posholdFlowUpdatedThisStep && posholdRuntimeIsXYLockedHover() &&
+          coreData.S[KC_STATE_Z] > 0.20f && coreData.R[2][2] > 0.85f) {
+        /* Indirect EKF gyro-bias observer: cancels residual thermal gyro drift in
+         * flight using optical-flow attitude innovations (D0, D1) before finalize
+         * folds them into q and resets them to zero. */
+        const float v0 = constrain(coreData.S[KC_STATE_D0],
+                                   -POSHOLD_GYRO_ATT_ERR_CLAMP,
+                                   POSHOLD_GYRO_ATT_ERR_CLAMP);
+        const float v1 = constrain(coreData.S[KC_STATE_D1],
+                                   -POSHOLD_GYRO_ATT_ERR_CLAMP,
+                                   POSHOLD_GYRO_ATT_ERR_CLAMP);
+        posholdGyroBiasDegS.x = constrain(
+            posholdGyroBiasDegS.x - (POSHOLD_GYRO_BIAS_KB * v0 * RAD_TO_DEG),
+            -POSHOLD_GYRO_BIAS_MAX_DPS, POSHOLD_GYRO_BIAS_MAX_DPS);
+        posholdGyroBiasDegS.y = constrain(
+            posholdGyroBiasDegS.y - (POSHOLD_GYRO_BIAS_KB * v1 * RAD_TO_DEG),
+            -POSHOLD_GYRO_BIAS_MAX_DPS, POSHOLD_GYRO_BIAS_MAX_DPS);
+      }
       kalmanCoreFinalize(&coreData, osTick);
       STATS_CNT_RATE_EVENT(&finalizeCounter);
       if (! kalmanSupervisorIsStateWithinBounds(&coreData)) {
@@ -470,6 +518,34 @@ void estimatorKalman(state_t *state, sensorData_t *sensors, control_t *control, 
   xSemaphoreGive(runTaskSemaphore);
 }
 
+static void posholdResetHorizontalStateAndCov(kalmanCoreData_t *core, bool resetVerticalGround)
+{
+  const kalmanCoreStateIdx_t horizStates[6] = {
+    KC_STATE_X, KC_STATE_Y, KC_STATE_PX, KC_STATE_PY, KC_STATE_D0, KC_STATE_D1
+  };
+  for (int idx = 0; idx < 6; idx++) {
+    const int s = (int)horizStates[idx];
+    core->S[s] = 0.0f;
+    for (int k = 0; k < KC_STATE_DIM; k++) {
+      core->P[s][k] = 0.0f;
+      core->P[k][s] = 0.0f;
+    }
+    core->P[s][s] = 1e-4f;
+  }
+  if (resetVerticalGround) {
+    core->S[KC_STATE_Z] = 0.0f;
+    core->S[KC_STATE_PZ] = 0.0f;
+    for (int k = 0; k < KC_STATE_DIM; k++) {
+      core->P[KC_STATE_Z][k] = 0.0f;
+      core->P[k][KC_STATE_Z] = 0.0f;
+      core->P[KC_STATE_PZ][k] = 0.0f;
+      core->P[k][KC_STATE_PZ] = 0.0f;
+    }
+    core->P[KC_STATE_Z][KC_STATE_Z] = 1e-4f;
+    core->P[KC_STATE_PZ][KC_STATE_PZ] = 1e-4f;
+  }
+}
+
 static bool predictStateForward(uint32_t osTick, float dt) {
   if (gyroAccumulatorCount == 0
       || accAccumulatorCount == 0
@@ -514,15 +590,112 @@ static bool predictStateForward(uint32_t osTick, float dt) {
   }
   quadIsFlying = (osTick-lastFlightCmd) < IN_FLIGHT_TIME_THRESHOLD;
 
+  if (get_flight_mode() == POSHOLD_MODE) {
+    const poshold_phase_t phPhase = posholdRuntimeGetPhase();
+    const float rawDegX = gyroAverage.x * RAD_TO_DEG;
+    const float rawDegY = gyroAverage.y * RAD_TO_DEG;
+    const float rawDegZ = gyroAverage.z * RAD_TO_DEG;
+    if (!quadIsFlying && phPhase == POSHOLD_PHASE_GROUND) {
+      /* True when resting on a normal flat floor (<~8 deg raw gravity tilt),
+       * false when tipped on an obstacle (>12 deg pre-takeoff interlock still trips). */
+      posholdFlatOnGround =
+          (fabsf(accAverage.x) < 1.35f && fabsf(accAverage.y) < 1.35f &&
+           accAverage.z > 8.5f);
+      if (fabsf(rawDegX) < POSHOLD_GYRO_GND_QUIET_DPS &&
+          fabsf(rawDegY) < POSHOLD_GYRO_GND_QUIET_DPS &&
+          fabsf(rawDegZ) < POSHOLD_GYRO_GND_QUIET_DPS) {
+        /* Continuously zero thermal gyro bias drift accumulated on the warm PCB
+         * between cold boot and takeoff while stationary on the ground. */
+        const float alpha = constrain(dt / POSHOLD_GYRO_GND_TAU_S, 0.0f, 0.25f);
+        posholdGyroBiasDegS.x = constrain(
+            posholdGyroBiasDegS.x + alpha * (rawDegX - posholdGyroBiasDegS.x),
+            -POSHOLD_GYRO_BIAS_MAX_DPS, POSHOLD_GYRO_BIAS_MAX_DPS);
+        posholdGyroBiasDegS.y = constrain(
+            posholdGyroBiasDegS.y + alpha * (rawDegY - posholdGyroBiasDegS.y),
+            -POSHOLD_GYRO_BIAS_MAX_DPS, POSHOLD_GYRO_BIAS_MAX_DPS);
+        posholdGyroBiasDegS.z = constrain(
+            posholdGyroBiasDegS.z + alpha * (rawDegZ - posholdGyroBiasDegS.z),
+            -POSHOLD_GYRO_BIAS_MAX_DPS, POSHOLD_GYRO_BIAS_MAX_DPS);
+      }
+    }
+    gyroAverage.x -= posholdGyroBiasDegS.x * DEG_TO_RAD;
+    gyroAverage.y -= posholdGyroBiasDegS.y * DEG_TO_RAD;
+    gyroAverage.z -= posholdGyroBiasDegS.z * DEG_TO_RAD;
+    const float corrDegX = gyroAverage.x * RAD_TO_DEG;
+    const float corrDegY = gyroAverage.y * RAD_TO_DEG;
+    const float corrDegZ = gyroAverage.z * RAD_TO_DEG;
+    if (!posholdFlowGyroValid) {
+      posholdFlowGyroLp1DegS.x = corrDegX;
+      posholdFlowGyroLp1DegS.y = corrDegY;
+      posholdFlowGyroLp1DegS.z = corrDegZ;
+      posholdFlowGyroDegS = posholdFlowGyroLp1DegS;
+      posholdFlowGyroValid = true;
+    } else {
+      /* Phase-match gyro rate compensation to flowdeck_v1v2's 2-pole LTI IIR (alpha=0.34)
+       * so pitch/roll rotational flow cancels with zero phase-lag velocity transients. */
+      posholdFlowGyroLp1DegS.x += POSHOLD_FLOW_GYRO_IIR_ALPHA * (corrDegX - posholdFlowGyroLp1DegS.x);
+      posholdFlowGyroLp1DegS.y += POSHOLD_FLOW_GYRO_IIR_ALPHA * (corrDegY - posholdFlowGyroLp1DegS.y);
+      posholdFlowGyroLp1DegS.z = corrDegZ;
+      posholdFlowGyroDegS.x += POSHOLD_FLOW_GYRO_IIR_ALPHA * (posholdFlowGyroLp1DegS.x - posholdFlowGyroDegS.x);
+      posholdFlowGyroDegS.y += POSHOLD_FLOW_GYRO_IIR_ALPHA * (posholdFlowGyroLp1DegS.y - posholdFlowGyroDegS.y);
+      posholdFlowGyroDegS.z = corrDegZ;
+    }
+  } else {
+    posholdFlowGyroValid = false;
+    posholdFlatOnGround = true;
+  }
+
   if (resetXYRequested) {
     resetXYRequested = false;
-    coreData.S[KC_STATE_X] = 0.0f;
-    coreData.S[KC_STATE_Y] = 0.0f;
-    coreData.S[KC_STATE_PX] = 0.0f;
-    coreData.S[KC_STATE_PY] = 0.0f;
+    if (get_flight_mode() == POSHOLD_MODE) {
+      /* Reset both state S and cross-covariances P[X/Y,PX/PY/D0/D1] so the
+       * first airborne optical-flow packet at >=38mm never triggers a giant
+       * K_X = P[X,PX]/P[PX,PX] position teleport (seen in 191258/191358.csv). */
+      posholdResetHorizontalStateAndCov(&coreData, false);
+    } else {
+      coreData.S[KC_STATE_X] = 0.0f;
+      coreData.S[KC_STATE_Y] = 0.0f;
+      coreData.S[KC_STATE_PX] = 0.0f;
+      coreData.S[KC_STATE_PY] = 0.0f;
+    }
   }
 
   kalmanCorePredict(&coreData, thrustAverage, &accAverage, &gyroAverage, dt, quadIsFlying);
+
+  if (get_flight_mode() == POSHOLD_MODE) {
+    const poshold_phase_t phPhase = posholdRuntimeGetPhase();
+    if ((phPhase == POSHOLD_PHASE_GROUND || phPhase == POSHOLD_PHASE_SPINUP) &&
+        posholdFlatOnGround) {
+      /* Keep EKF roll/pitch aligned to true gravity vertical (0,0), zero Z/PZ
+       * ground bias (eliminating -0.14 m/s false sink that caused liftoff thrust
+       * catapult), and keep XY/velocity covariance conditioned on the floor. */
+      posholdResetHorizontalStateAndCov(&coreData, true);
+      const float q0 = coreData.q[0];
+      const float q1 = coreData.q[1];
+      const float q2 = coreData.q[2];
+      const float q3 = coreData.q[3];
+      const float yawRad =
+          atan2f(2.0f * (q0 * q3 + q1 * q2), 1.0f - 2.0f * (q2 * q2 + q3 * q3));
+      float cq = cosf(0.5f * yawRad);
+      float sq = sinf(0.5f * yawRad);
+      if ((q0 * cq + q3 * sq) < 0.0f) {
+        cq = -cq;
+        sq = -sq;
+      }
+      const float a = 0.08f;
+      const float nq0 = (1.0f - a) * q0 + a * cq;
+      const float nq1 = (1.0f - a) * q1;
+      const float nq2 = (1.0f - a) * q2;
+      const float nq3 = (1.0f - a) * q3 + a * sq;
+      const float qNorm = sqrtf(nq0 * nq0 + nq1 * nq1 + nq2 * nq2 + nq3 * nq3);
+      if (qNorm > 1e-6f) {
+        coreData.q[0] = nq0 / qNorm;
+        coreData.q[1] = nq1 / qNorm;
+        coreData.q[2] = nq2 / qNorm;
+        coreData.q[3] = nq3 / qNorm;
+      }
+    }
+  }
 
   return true;
 }
@@ -588,9 +761,23 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
   flowMeasurement_t flow;
   while (stateEstimatorHasFlowPacket(&flow))
   {
-    kalmanCoreUpdateWithFlow(&coreData, &flow, gyro);
+    bool skipNearGroundFlow = false;
+    if (get_flight_mode() == POSHOLD_MODE) {
+      const poshold_phase_t phPhase = posholdRuntimeGetPhase();
+      /* Skip out-of-focus near-field (<45mm) PMW3901 ground-blur bursts and flat-ground
+       * accel-bias coupling while keeping lastFlowUpdateTick alive for health checks. */
+      if ((phPhase == POSHOLD_PHASE_GROUND && posholdFlatOnGround) ||
+          phPhase == POSHOLD_PHASE_SPINUP ||
+          (phPhase == POSHOLD_PHASE_TAKEOFF && !posholdRuntimeIsTakeoffFlowReady())) {
+        skipNearGroundFlow = true;
+      }
+    }
     lastFlowUpdateTick = xTaskGetTickCount();
-    doneUpdate = true;
+    if (!skipNearGroundFlow) {
+      kalmanCoreUpdateWithFlow(&coreData, &flow, gyro);
+      posholdFlowUpdatedThisStep = true;
+      doneUpdate = true;
+    }
   }
 
   // sweepAngleMeasurement_t angles;
@@ -625,6 +812,11 @@ void estimatorKalmanInit(void) {
   xSemaphoreGive(dataMutex);
 
   kalmanCoreInit(&coreData);
+  posholdGyroBiasDegS = (Axis3f){.axis={0}};
+  posholdFlowGyroDegS = (Axis3f){.axis={0}};
+  posholdFlowGyroValid = false;
+  posholdFlowUpdatedThisStep = false;
+  posholdFlatOnGround = true;
   lastTofUpdateTick = 0;
   lastFlowUpdateTick = 0;
 }

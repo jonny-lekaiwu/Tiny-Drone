@@ -71,6 +71,7 @@
 #include "math3d.h"
 #include "xtensa_math.h"
 #include "static_mem.h"
+#include "crtp_commander.h"
 
 //#include "lighthouse_calibration.h"
 
@@ -258,8 +259,22 @@ static void scalarUpdate(kalmanCoreData_t* this, xtensa_matrix_instance_f32 *Hm,
 
   // ====== MEASUREMENT UPDATE ======
   // Calculate the Kalman gain and perform the state update
+  /* In POSHOLD_MODE (ToF + optical-flow dead-reckoning without absolute XY sensors,
+   * Hm[X]==0 && Hm[Y]==0), cross-covariances P[X,*] and P[Y,*] carry zero observability
+   * and only inject non-kinematic ghost position jumps (-80.7 cm in 195809.csv, including
+   * -36 cm backward est_x jump during landing while est_vx > 0). Zeroing K[X], K[Y] keeps
+   * (est_x, est_y) strictly equal to kinematic world-velocity integration while leaving
+   * the 7x7 {Z, PX, PY, PZ, D0, D1, D2} EKF update 100% identical. */
+  const bool lockPosholdXYGain =
+      (get_flight_mode() == POSHOLD_MODE) &&
+      (Hm->pData[KC_STATE_X] == 0.0f) &&
+      (Hm->pData[KC_STATE_Y] == 0.0f);
   for (int i=0; i<KC_STATE_DIM; i++) {
-    K[i] = PHTd[i]/HPHR; // kalman gain = (PH' (HPH' + R )^-1)
+    if (lockPosholdXYGain && (i == KC_STATE_X || i == KC_STATE_Y)) {
+      K[i] = 0.0f;
+    } else {
+      K[i] = PHTd[i]/HPHR; // kalman gain = (PH' (HPH' + R )^-1)
+    }
     this->S[i] = this->S[i] + K[i] * error; // state update
   }
   assertStateNotNaN(this);
@@ -279,6 +294,8 @@ static void scalarUpdate(kalmanCoreData_t* this, xtensa_matrix_instance_f32 *Hm,
       float p = 0.5f*this->P[i][j] + 0.5f*this->P[j][i] + v; // add measurement noise
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
+      } else if (i != j && get_flight_mode() == POSHOLD_MODE && p < -MAX_COVARIANCE) {
+        this->P[i][j] = this->P[j][i] = -MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
         this->P[i][j] = this->P[j][i] = MIN_COVARIANCE;
       } else {
@@ -740,12 +757,14 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
   A[KC_STATE_Z][KC_STATE_D2] = (this->S[KC_STATE_PX]*this->R[2][1] - this->S[KC_STATE_PY]*this->R[2][0])*dt;
 
   // body-frame velocity from body-frame velocity
-  A[KC_STATE_PX][KC_STATE_PX] = 1; //drag negligible
+  const float posholdXyDrag =
+      (quadIsFlying && get_flight_mode() == POSHOLD_MODE) ? 1.25f : 0.0f;
+  A[KC_STATE_PX][KC_STATE_PX] = 1.0f - posholdXyDrag * dt;
   A[KC_STATE_PY][KC_STATE_PX] =-gyro->z*dt;
   A[KC_STATE_PZ][KC_STATE_PX] = gyro->y*dt;
 
   A[KC_STATE_PX][KC_STATE_PY] = gyro->z*dt;
-  A[KC_STATE_PY][KC_STATE_PY] = 1; //drag negligible
+  A[KC_STATE_PY][KC_STATE_PY] = 1.0f - posholdXyDrag * dt;
   A[KC_STATE_PZ][KC_STATE_PY] =-gyro->x*dt;
 
   A[KC_STATE_PX][KC_STATE_PZ] =-gyro->y*dt;
@@ -836,8 +855,8 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
     tmpSPZ = this->S[KC_STATE_PZ];
 
     // body-velocity update: accelerometers - gyros cross velocity - gravity in body frame
-    this->S[KC_STATE_PX] += dt * (gyro->z * tmpSPY - gyro->y * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][0]);
-    this->S[KC_STATE_PY] += dt * (-gyro->z * tmpSPX + gyro->x * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][1]);
+    this->S[KC_STATE_PX] += dt * (gyro->z * tmpSPY - gyro->y * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][0] - posholdXyDrag * tmpSPX);
+    this->S[KC_STATE_PY] += dt * (-gyro->z * tmpSPX + gyro->x * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][1] - posholdXyDrag * tmpSPY);
     this->S[KC_STATE_PZ] += dt * (zacc + gyro->y * tmpSPX - gyro->x * tmpSPY - GRAVITY_MAGNITUDE * this->R[2][2]);
   }
   else // Acceleration can be in any direction, as measured by the accelerometer. This occurs, eg. in freefall or while being carried.
@@ -925,16 +944,22 @@ void kalmanCoreAddProcessNoise(kalmanCoreData_t* this, float dt)
 {
   if (dt>0)
   {
+    /* Frequency-separated POSHOLD process noise:
+     * keep 100Hz vertical Z/PZ tracking (1-2mm ToF lock) while reflecting real brushed-motor
+     * horizontal accel uncertainty (2.5x) so EKF locks onto 2-pole LTI-filtered 0-3Hz optical
+     * flow and cancels thermal gyro bias fast instead of drifting on vibrating IMU dead-reckoning. */
+    const float horizAccScale = (get_flight_mode() == POSHOLD_MODE) ? 2.50f : 1.0f;
+    const float horizGyroScale = (get_flight_mode() == POSHOLD_MODE) ? 1.35f : 1.0f;
     this->P[KC_STATE_X][KC_STATE_X] += powf(procNoiseAcc_xy*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
     this->P[KC_STATE_Y][KC_STATE_Y] += powf(procNoiseAcc_xy*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
     this->P[KC_STATE_Z][KC_STATE_Z] += powf(procNoiseAcc_z*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
 
-    this->P[KC_STATE_PX][KC_STATE_PX] += powf(procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
-    this->P[KC_STATE_PY][KC_STATE_PY] += powf(procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
+    this->P[KC_STATE_PX][KC_STATE_PX] += powf(horizAccScale * procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
+    this->P[KC_STATE_PY][KC_STATE_PY] += powf(horizAccScale * procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
     this->P[KC_STATE_PZ][KC_STATE_PZ] += powf(procNoiseAcc_z*dt + procNoiseVel, 2); // add process noise on velocity
 
-    this->P[KC_STATE_D0][KC_STATE_D0] += powf(measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
-    this->P[KC_STATE_D1][KC_STATE_D1] += powf(measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
+    this->P[KC_STATE_D0][KC_STATE_D0] += powf(horizGyroScale * measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
+    this->P[KC_STATE_D1][KC_STATE_D1] += powf(horizGyroScale * measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
     this->P[KC_STATE_D2][KC_STATE_D2] += powf(measNoiseGyro_yaw * dt + procNoiseAtt, 2);
   }
 
@@ -943,6 +968,8 @@ void kalmanCoreAddProcessNoise(kalmanCoreData_t* this, float dt)
       float p = 0.5f*this->P[i][j] + 0.5f*this->P[j][i];
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
+      } else if (i != j && get_flight_mode() == POSHOLD_MODE && p < -MAX_COVARIANCE) {
+        this->P[i][j] = this->P[j][i] = -MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
         this->P[i][j] = this->P[j][i] = MIN_COVARIANCE;
       } else {
@@ -1059,12 +1086,25 @@ void kalmanCoreFinalize(kalmanCoreData_t* this, uint32_t tick)
       float p = 0.5f*this->P[i][j] + 0.5f*this->P[j][i];
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
+      } else if (i != j && get_flight_mode() == POSHOLD_MODE && p < -MAX_COVARIANCE) {
+        this->P[i][j] = this->P[j][i] = -MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
         this->P[i][j] = this->P[j][i] = MIN_COVARIANCE;
       } else {
         this->P[i][j] = this->P[j][i] = p;
       }
     }
+  }
+
+  if (get_flight_mode() == POSHOLD_MODE) {
+    for (int k = 0; k < KC_STATE_DIM; k++) {
+      this->P[KC_STATE_X][k] = 0.0f;
+      this->P[k][KC_STATE_X] = 0.0f;
+      this->P[KC_STATE_Y][k] = 0.0f;
+      this->P[k][KC_STATE_Y] = 0.0f;
+    }
+    this->P[KC_STATE_X][KC_STATE_X] = 1e-4f;
+    this->P[KC_STATE_Y][KC_STATE_Y] = 1e-4f;
   }
 
   assertStateNotNaN(this);

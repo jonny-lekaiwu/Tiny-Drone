@@ -73,6 +73,8 @@ typedef struct {
   uint32_t         touchdownStartMs;
   uint32_t         nearGroundDescendStartMs;
   uint32_t         xyBrakeStartMs;
+  uint32_t         xyBrakeCalmStartMs;
+  uint32_t         xyLockStartMs;
   uint32_t         pendingTakeoffUntilMs;
 
   float            groundZ;
@@ -148,8 +150,11 @@ const char *posholdReasonName(poshold_reason_t reason);
 void posholdRuntimeReset(void);
 bool posholdRuntimeRequestCommand(poshold_cmd_t cmd);
 bool posholdRuntimeIsSpinupActive(void);
+bool posholdRuntimeIsTakeoffActive(void);
+bool posholdRuntimeIsTakeoffFlowReady(void);
 bool posholdRuntimeIsLandingProtectionActive(void);
 bool posholdRuntimeIsTouchdownSpoolActive(void);
+bool posholdRuntimeIsXYLockedHover(void);
 poshold_phase_t posholdRuntimeGetPhase(void);
 poshold_reason_t posholdRuntimeGetReason(void);
 float posholdRuntimeGetTargetZ(void);

@@ -234,6 +234,19 @@ bool posholdRuntimeIsSpinupActive(void)
   return flight_mode == POSHOLD_MODE && posholdCtx.spinupActive;
 }
 
+bool posholdRuntimeIsTakeoffActive(void)
+{
+  return flight_mode == POSHOLD_MODE &&
+         posholdCtx.phase == POSHOLD_PHASE_TAKEOFF;
+}
+
+bool posholdRuntimeIsTakeoffFlowReady(void)
+{
+  return flight_mode == POSHOLD_MODE &&
+         posholdCtx.phase == POSHOLD_PHASE_TAKEOFF &&
+         posholdCtx.xyLocked;
+}
+
 bool posholdRuntimeIsLandingProtectionActive(void)
 {
   return flight_mode == POSHOLD_MODE && posholdCtx.landingProtection;
@@ -243,6 +256,18 @@ bool posholdRuntimeIsTouchdownSpoolActive(void)
 {
   return flight_mode == POSHOLD_MODE && posholdCtx.landingProtection &&
          posholdCtx.touchdownSpoolActive;
+}
+
+bool posholdRuntimeIsXYLockedHover(void)
+{
+  if (flight_mode != POSHOLD_MODE ||
+      posholdCtx.phase != POSHOLD_PHASE_HOVER ||
+      !posholdCtx.xyLocked || posholdCtx.xyMoving) {
+    return false;
+  }
+  const uint32_t nowMs = T2M(xTaskGetTickCount());
+  return (nowMs >= posholdCtx.xyLockStartMs) &&
+         ((nowMs - posholdCtx.xyLockStartMs) >= 1200U);
 }
 
 poshold_phase_t posholdRuntimeGetPhase(void)
@@ -535,8 +560,9 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
     const poshold_phase_t prevPhase = posholdCtx.phase;
     posholdStateStep(&posholdCtx, setpoint, state, &in, cmd, nowMs);
     if ((prevPhase == POSHOLD_PHASE_GROUND && posholdCtx.phase == POSHOLD_PHASE_SPINUP) ||
-        (prevPhase == POSHOLD_PHASE_SPINUP && posholdCtx.phase == POSHOLD_PHASE_TAKEOFF)) {
-      /* Wipe any ground accelerometer XY velocity/position drift right at takeoff. */
+        (prevPhase == POSHOLD_PHASE_SPINUP && posholdCtx.phase == POSHOLD_PHASE_TAKEOFF) ||
+        (posholdCtx.phase == POSHOLD_PHASE_TAKEOFF && !posholdCtx.xyLocked)) {
+      /* Wipe any ground/skid accelerometer XY velocity/position drift until liftoff. */
       estimatorKalmanRequestXYReset();
       posholdCtx.holdX = 0.0f;
       posholdCtx.holdY = 0.0f;

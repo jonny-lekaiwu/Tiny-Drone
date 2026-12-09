@@ -14,6 +14,7 @@
 #include "debug_cf.h"
 #include "param.h"
 #include "math3d.h"
+#include "num.h"
 
 #define ATTITUDE_UPDATE_DT    (float)(1.0f/ATTITUDE_RATE)
 
@@ -53,9 +54,9 @@ static float posholdHoverYawRateInteg = 0.0f;
 static void posholdEnsureHoverTrimInit(void)
 {
   if (!posholdHoverTrimInited) {
-    posholdHoverRollRateInteg = 2200.0f / (float)PID_ROLL_RATE_KI;
-    posholdHoverPitchRateInteg = -9200.0f / (float)PID_PITCH_RATE_KI;
-    posholdHoverYawRateInteg = -2400.0f / (float)PID_YAW_RATE_KI;
+    posholdHoverRollRateInteg = 4200.0f / (float)PID_ROLL_RATE_KI;
+    posholdHoverPitchRateInteg = -5000.0f / (float)PID_PITCH_RATE_KI;
+    posholdHoverYawRateInteg = -1200.0f / (float)PID_YAW_RATE_KI;
     posholdHoverTrimInited = true;
   }
 }
@@ -142,7 +143,14 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       posholdPrevModeY = setpoint->mode.y;
       posholdPrevModeZ = setpoint->mode.z;
     }
+    /* Expand yaw rate integral headroom (±8350 counts vs stock ±2784) in POSHOLD
+     * so brushed-motor yaw torque asymmetry (~6400 counts in 103526/103658) holds
+     * heading with zero steady-state yaw wander, while keeping gentle liftoff seed. */
+    pidYawRate.iLimit = 500.0f;
   } else {
+    if (posholdPrevModeValid) {
+      pidYawRate.iLimit = PID_YAW_RATE_INTEGRATION_LIMIT;
+    }
     posholdPrevModeValid = false;
   }
 
@@ -195,6 +203,13 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       if (rateDesired.yaw > 90.0f) rateDesired.yaw = 90.0f;
       if (rateDesired.yaw < -90.0f) rateDesired.yaw = -90.0f;
 
+      /* Stiffer outer attitude leveling during TAKEOFF climb (5.3 + 1.9 = 7.2)
+       * so +-3500-count battery placement CG shifts stay within <0.8 deg at liftoff. */
+      if (posholdRuntimeIsTakeoffActive() && actuatorThrust >= 36000.0f) {
+        rateDesired.roll += 1.9f * (attitudeDesired.roll - state->attitude.roll);
+        rateDesired.pitch += 1.9f * (attitudeDesired.pitch - state->attitude.pitch);
+      }
+
       /* Prevent ground-tilt integrator windup while skids are still bearing weight. */
       if (setpoint->mode.z != modeDisable && actuatorThrust < 36000.0f &&
           state->position.z < 0.025f) {
@@ -223,17 +238,66 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     attitudeControllerCorrectRatePID(sensors->gyro.x, -sensors->gyro.y, sensors->gyro.z,
                              rateDesired.roll, rateDesired.pitch, rateDesired.yaw);
 
+    if (get_flight_mode() == POSHOLD_MODE &&
+        posholdRuntimeIsTakeoffActive() && actuatorThrust >= 36000.0f) {
+      /* Fast bumpless CG-trim integral convergence during TAKEOFF climb
+       * (effective Ki = 440 * 1.64 = 721.6 without mutating pid->ki scale). */
+      const float extraDt = 0.64f * ATTITUDE_UPDATE_DT;
+      pidRollRate.integ = constrain(
+          pidRollRate.integ + pidRollRate.error * extraDt,
+          -pidRollRate.iLimit, pidRollRate.iLimit);
+      pidPitchRate.integ = constrain(
+          pidPitchRate.integ + pidPitchRate.error * extraDt,
+          -pidPitchRate.iLimit, pidPitchRate.iLimit);
+    }
+
+    if (get_flight_mode() == POSHOLD_MODE &&
+        setpoint->mode.z != modeDisable && actuatorThrust >= 36000.0f &&
+        !(posholdRuntimeIsLandingProtectionActive() &&
+          (posholdRuntimeIsTouchdownSpoolActive() || state->position.z <= 0.038f))) {
+      /* Faster bumpless yaw-rate integral convergence in airborne POSHOLD
+       * (effective Ki_yaw = 16.7 * 2.5 = 41.75 without mutating pidYawRate.ki)
+       * so heading holds tightly whether motor yaw asymmetry is +200 or +6400. */
+      const float extraYawDt = 1.5f * ATTITUDE_UPDATE_DT;
+      pidYawRate.integ = constrain(
+          pidYawRate.integ + pidYawRate.error * extraYawDt,
+          -pidYawRate.iLimit, pidYawRate.iLimit);
+    }
+
     attitudeControllerGetActuatorOutput(&control->roll,
                                         &control->pitch,
                                         &control->yaw);
 
     control->yaw = -control->yaw;
 
+    float posholdEffectiveThrust = actuatorThrust;
+    if (get_flight_mode() == POSHOLD_MODE && !tiltCompensationEnabled &&
+        setpoint->mode.z != modeDisable &&
+        !posholdRuntimeIsLandingProtectionActive() &&
+        !posholdRuntimeIsSpinupActive()) {
+      const float cosTilt =
+          cosf(radians(state->attitude.roll)) * cosf(radians(state->attitude.pitch));
+      const float invCos = 1.0f / ((cosTilt > 0.90f) ? cosTilt : 0.90f);
+      posholdEffectiveThrust = actuatorThrust * invCos;
+      if (posholdEffectiveThrust > 60000.0f && actuatorThrust <= 60000.0f) {
+        posholdEffectiveThrust = 60000.0f;
+      }
+    }
+
     if (get_flight_mode() == POSHOLD_MODE) {
-      /* Cap yaw authority in POSHOLD so yaw transients can never clip diagonal
-       * motors at 65535 and starve roll/pitch leveling during climb. */
-      if (control->yaw > 10000) control->yaw = 10000;
-      if (control->yaw < -10000) control->yaw = -10000;
+      /* Roll/pitch-priority mixer headroom guard on yaw: allows up to +-11000
+       * in hover (+-9500 in climb) for steady brushed-motor yaw trim (~6400),
+       * while automatically trimming yaw whenever high collective + roll/pitch
+       * on a sagging battery would otherwise saturate m3 at 65535. */
+      const float baseYawCap = posholdRuntimeIsTakeoffActive() ? 9500.0f : 11000.0f;
+      const float peakRP = posholdEffectiveThrust +
+                           0.5f * fabsf((float)control->roll) +
+                           0.5f * fabsf((float)control->pitch);
+      float yawHeadroom = 64800.0f - peakRP;
+      if (yawHeadroom < 3000.0f) yawHeadroom = 3000.0f;
+      const float yawCap = (yawHeadroom < baseYawCap) ? yawHeadroom : baseYawCap;
+      if ((float)control->yaw > yawCap) control->yaw = (int16_t)yawCap;
+      if ((float)control->yaw < -yawCap) control->yaw = (int16_t)(-yawCap);
 
       /* Prevent uneven skid floor contact during landing (<3.8cm or spool-down)
        * from slamming cmd_roll/cmd_pitch to +-32767 (seen in 201740 & 201912
@@ -269,14 +333,15 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         control->yaw = (int16_t)((float)control->yaw * scale);
       }
 
-      /* Continuously refine learned CG torque trim in calm hands-off hover. */
+      /* Continuously refine learned CG torque trim in calm vertical climb or hands-off hover. */
       if (setpoint->mode.x == modeAbs && setpoint->mode.y == modeAbs &&
-          setpoint->mode.z == modeAbs && state->position.z > 0.25f &&
+          setpoint->mode.z != modeDisable && !posholdRuntimeIsLandingProtectionActive() &&
+          state->position.z > 0.20f &&
           fabsf(state->velocity.x) < 0.08f && fabsf(state->velocity.y) < 0.08f &&
-          fabsf(state->velocity.z) < 0.08f &&
+          fabsf(state->velocity.z) < 0.24f &&
           fabsf(state->attitude.roll) < 2.5f && fabsf(state->attitude.pitch) < 2.5f) {
         posholdEnsureHoverTrimInit();
-        const float alpha = 0.002f;
+        const float alpha = 0.004f;
         posholdHoverRollRateInteg += alpha * (pidRollRate.integ - posholdHoverRollRateInteg);
         posholdHoverPitchRateInteg += alpha * (pidPitchRate.integ - posholdHoverPitchRateInteg);
         posholdHoverYawRateInteg += alpha * (pidYawRate.integ - posholdHoverYawRateInteg);
@@ -296,6 +361,20 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
   if (tiltCompensationEnabled)
   {
     control->thrust = actuatorThrust / sensfusion6GetInvThrustCompensationForTilt();
+  }
+  else if (get_flight_mode() == POSHOLD_MODE &&
+           setpoint->mode.z != modeDisable &&
+           !posholdRuntimeIsLandingProtectionActive() &&
+           !posholdRuntimeIsSpinupActive())
+  {
+    const float cosTilt =
+        cosf(radians(state->attitude.roll)) * cosf(radians(state->attitude.pitch));
+    const float invCos = 1.0f / ((cosTilt > 0.90f) ? cosTilt : 0.90f);
+    float compensated = actuatorThrust * invCos;
+    if (compensated > 60000.0f && actuatorThrust <= 60000.0f) {
+      compensated = 60000.0f;
+    }
+    control->thrust = compensated;
   }
   else
   {
