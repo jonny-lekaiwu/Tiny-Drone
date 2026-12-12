@@ -490,36 +490,23 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   // Inclusion of flow measurements in the EKF done by two scalar updates
 
   // ~~~ Camera constants ~~~
-  // 1:1 Crazyflie mm_flow.c constants in POSHOLD_MODE (35 px, 42 deg FOV, 0.10 sub-pixel scale, 1.0x gyro)
+  // Calibrated PMW3901MB optical-flow constants in POSHOLD_MODE (35 px, ~440.3 counts/rad, 0.10 sub-pixel scale, 1.0x gyro)
   const bool cf2Flow = (get_flight_mode() == POSHOLD_MODE);
   float flowRes = cf2Flow ? 0.10f : 1.0f;
   float Npix = cf2Flow ? 35.0f : 30.0f;
-  float thetapix = cf2Flow ? 0.71674f : (DEG_TO_RAD * 4.2f);
+  float thetapix = cf2Flow ? 0.7950f : (DEG_TO_RAD * 4.2f);
   //~~~ Body rates ~~~
   // TODO check if this is feasible or if some filtering has to be done
   float omegax_b = gyro->x * DEG_TO_RAD;
   float omegay_b = gyro->y * DEG_TO_RAD;
 
-  // ~~~ Moves the body velocity into the global coordinate system ~~~
-  // [bar{x},bar{y},bar{z}]_G = R*[bar{x},bar{y},bar{z}]_B
-  //
-  // \dot{x}_G = (R^T*[dot{x}_B,dot{y}_B,dot{z}_B])\dot \hat{x}_G
-  // \dot{x}_G = (R^T*[dot{x}_B,dot{y}_B,dot{z}_B])\dot \hat{x}_G
-  //
-  // where \hat{} denotes a basis vector, \dot{} denotes a derivative and
-  // _G and _B refer to the global/body coordinate systems.
-
-  // Modification 1
-  //dx_g = R[0][0] * S[KC_STATE_PX] + R[0][1] * S[KC_STATE_PY] + R[0][2] * S[KC_STATE_PZ];
-  //dy_g = R[1][0] * S[KC_STATE_PX] + R[1][1] * S[KC_STATE_PY] + R[1][2] * S[KC_STATE_PZ];
-
-
   float dx_g = this->S[KC_STATE_PX];
   float dy_g = this->S[KC_STATE_PY];
   float z_g = 0.0;
   // Saturate elevation in prediction and correction to avoid singularities
-  if ( this->S[KC_STATE_Z] < 0.1f ) {
-      z_g = 0.1;
+  const float minFlowZ = cf2Flow ? 0.042f : 0.1f;
+  if ( this->S[KC_STATE_Z] < minFlowZ ) {
+      z_g = minFlowZ;
   } else {
       z_g = this->S[KC_STATE_Z];
   }
@@ -535,20 +522,29 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   hx[KC_STATE_Z] = (Npix * flow->dt / thetapix) * ((this->R[2][2] * dx_g) / (-z_g * z_g));
   hx[KC_STATE_PX] = (Npix * flow->dt / thetapix) * (this->R[2][2] / z_g);
 
-  #if 0
-  char float_str[32];
-  static uint32_t tick_print = 0;
-  if ((now - tick_print) >= pdMS_TO_TICKS(1000))
-  {
-    tick_print = now;
-
-    snprintf(float_str, sizeof(float_str), "[ns]pre:%.1f,now:%.1f", predictedNX, measuredNX);
-    DEBUG_PRINTI("%s", float_str);
-  } 
-   #endif
+  float stdX = flow->stdDevX * flowRes;
+  if (cf2Flow) {
+    /* Physical angular-rate uncertainty on optical-flow body-rate subtraction:
+     * decouples high-rate pitch oscillations from injecting fake 5 Hz VX residuals. */
+    const float rotStdX = 0.20f * fabsf((flow->dt * Npix / thetapix) * omegay_b);
+    stdX = sqrtf(stdX * stdX + rotStdX * rotStdX);
+    const float errX = measuredNX - predictedNX;
+    const float hphrX =
+        hx[KC_STATE_Z] * (this->P[KC_STATE_Z][KC_STATE_Z] * hx[KC_STATE_Z] +
+                          this->P[KC_STATE_Z][KC_STATE_PX] * hx[KC_STATE_PX]) +
+        hx[KC_STATE_PX] * (this->P[KC_STATE_PX][KC_STATE_Z] * hx[KC_STATE_Z] +
+                           this->P[KC_STATE_PX][KC_STATE_PX] * hx[KC_STATE_PX]) +
+        stdX * stdX;
+    const float gateX = 4.0f * sqrtf(fmaxf(hphrX, 1e-6f));
+    if (fabsf(errX) > gateX) {
+      /* Redescending Cauchy M-estimator gate against dim-light correlation hops & specular glints. */
+      const float exX = (fabsf(errX) - gateX) / gateX;
+      stdX *= (1.0f + 2.0f * exX * exX);
+    }
+  }
 
   //First update
-  scalarUpdate(this, &Hx, measuredNX-predictedNX, flow->stdDevX * flowRes);
+  scalarUpdate(this, &Hx, measuredNX-predictedNX, stdX);
 
   // ~~~ Y velocity prediction and update ~~~
   float hy[KC_STATE_DIM] = {0};
@@ -560,8 +556,26 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   hy[KC_STATE_Z] = (Npix * flow->dt / thetapix) * ((this->R[2][2] * dy_g) / (-z_g * z_g));
   hy[KC_STATE_PY] = (Npix * flow->dt / thetapix) * (this->R[2][2] / z_g);
 
+  float stdY = flow->stdDevY * flowRes;
+  if (cf2Flow) {
+    const float rotStdY = 0.20f * fabsf((flow->dt * Npix / thetapix) * omegax_b);
+    stdY = sqrtf(stdY * stdY + rotStdY * rotStdY);
+    const float errY = measuredNY - predictedNY;
+    const float hphrY =
+        hy[KC_STATE_Z] * (this->P[KC_STATE_Z][KC_STATE_Z] * hy[KC_STATE_Z] +
+                          this->P[KC_STATE_Z][KC_STATE_PY] * hy[KC_STATE_PY]) +
+        hy[KC_STATE_PY] * (this->P[KC_STATE_PY][KC_STATE_Z] * hy[KC_STATE_Z] +
+                           this->P[KC_STATE_PY][KC_STATE_PY] * hy[KC_STATE_PY]) +
+        stdY * stdY;
+    const float gateY = 4.0f * sqrtf(fmaxf(hphrY, 1e-6f));
+    if (fabsf(errY) > gateY) {
+      const float exY = (fabsf(errY) - gateY) / gateY;
+      stdY *= (1.0f + 2.0f * exY * exY);
+    }
+  }
+
   // Second update
-  scalarUpdate(this, &Hy, measuredNY-predictedNY, flow->stdDevY * flowRes);
+  scalarUpdate(this, &Hy, measuredNY-predictedNY, stdY);
 }
 
 
@@ -758,7 +772,7 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
 
   // body-frame velocity from body-frame velocity
   const float posholdXyDrag =
-      (quadIsFlying && get_flight_mode() == POSHOLD_MODE) ? 1.25f : 0.0f;
+      (quadIsFlying && get_flight_mode() == POSHOLD_MODE) ? 0.12f : 0.0f;
   A[KC_STATE_PX][KC_STATE_PX] = 1.0f - posholdXyDrag * dt;
   A[KC_STATE_PY][KC_STATE_PX] =-gyro->z*dt;
   A[KC_STATE_PZ][KC_STATE_PX] = gyro->y*dt;
@@ -924,7 +938,7 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
   tmpq2 = dq[2]*this->q[0] - dq[3]*this->q[1] + dq[0]*this->q[2] + dq[1]*this->q[3];
   tmpq3 = dq[3]*this->q[0] + dq[2]*this->q[1] - dq[1]*this->q[2] + dq[0]*this->q[3];
 
-  if (! quadIsFlying) {
+  if (!quadIsFlying && get_flight_mode() != POSHOLD_MODE) {
     float keep = 1.0f - ROLLPITCH_ZERO_REVERSION;
 
     tmpq0 = keep * tmpq0 + ROLLPITCH_ZERO_REVERSION * initialQuaternion[0];

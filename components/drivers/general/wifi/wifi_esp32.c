@@ -364,7 +364,7 @@ static esp_err_t web_camera_status_handler(httpd_req_t *req)
 
 static esp_err_t web_features_handler(httpd_req_t *req)
 {
-    char response[128];
+    char response[192];
 #if CONFIG_USING_CAMERA
     const char *camera = "true";
 #else
@@ -376,9 +376,12 @@ static esp_err_t web_features_handler(httpd_req_t *req)
     const char *ws_video = "false";
 #endif
     snprintf(response, sizeof(response),
-             "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\",\"flightMode\":%u}",
+             "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\",\"flightMode\":%u,"
+             "\"pdcaLearning\":%s,\"pdcaHasNvs\":%s}",
              camera, ws_video, CONFIG_FIRMWARE_VERSION,
-             (unsigned int)get_flight_mode());
+             (unsigned int)get_flight_mode(),
+             posholdPdcaIsLearningEnabled() ? "true" : "false",
+             posholdPdcaHasStoredNvsCalib() ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
@@ -625,8 +628,14 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
         if (cmdBuf[0] == 'P' && cmdBuf[1] == 'H' && cmdBuf[2] == 1U)
         {
             uint8_t cmdAck = 0U;
-            if (cmdBuf[3] >= POSHOLD_CMD_TAKEOFF &&
-                cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP)
+            if (cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_OFF ||
+                cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON)
+            {
+                posholdPdcaSetLearningEnabled(cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON);
+                cmdAck = 1U;
+            }
+            else if (cmdBuf[3] >= POSHOLD_CMD_TAKEOFF &&
+                     cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP)
             {
                 if (cmdBuf[3] == POSHOLD_CMD_TAKEOFF &&
                     get_flight_mode() == POSHOLD_MODE)
@@ -854,10 +863,22 @@ static esp_err_t web_control_handler(httpd_req_t *req)
             got += (size_t)len;
         }
         if (cmdBuf[0] != 'P' || cmdBuf[1] != 'H' || cmdBuf[2] != 1U ||
-            cmdBuf[3] < POSHOLD_CMD_TAKEOFF || cmdBuf[3] > POSHOLD_CMD_CLEAR_ESTOP)
+            cmdBuf[3] < POSHOLD_CMD_TAKEOFF || cmdBuf[3] > POSHOLD_CMD_PDCA_LEARN_ON)
         {
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid poshold cmd");
             return ESP_FAIL;
+        }
+        if (cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_OFF ||
+            cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON)
+        {
+            posholdPdcaSetLearningEnabled(cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req,
+                            posholdPdcaIsLearningEnabled()
+                                ? "{\"ok\":true,\"pdcaLearning\":true}"
+                                : "{\"ok\":true,\"pdcaLearning\":false}",
+                            HTTPD_RESP_USE_STRLEN);
+            return ESP_OK;
         }
         if (cmdBuf[3] == POSHOLD_CMD_TAKEOFF &&
             get_flight_mode() == POSHOLD_MODE)

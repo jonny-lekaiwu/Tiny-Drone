@@ -37,6 +37,7 @@
 #include "config.h"
 #include "stabilizer_types.h"
 #include "crtp_commander.h"
+#include "poshold_state.h"
 #include "estimator.h"
 #include "cf_math.h"
 #define DEBUG_MODULE "FLOW"
@@ -61,14 +62,11 @@ float dpixely_previous = 0;
 
 static uint8_t outlierCount = 0;
 static float stdFlow = 2.0f;
-static float posholdFlowLp1X = 0.0f;
-static float posholdFlowLp1Y = 0.0f;
-static float posholdFlowLp2X = 0.0f;
-static float posholdFlowLp2Y = 0.0f;
-static bool posholdFlowLpInited = false;
+static uint64_t posholdLastEnqueuedFlowUs = 0ULL;
+static uint8_t posholdZeroFlowStreak = 0U;
 
-#define POSHOLD_FLOW_IIR_ALPHA        0.34f
-#define POSHOLD_FLOW_STD_BASE_XY      3.0f
+#define POSHOLD_FLOW_STD_BASE_XY      1.65f
+#define POSHOLD_FLOW_ZERO_STD_ADD     0.95f
 
 static bool isInit1 = false;
 static bool isInit2 = false;
@@ -199,58 +197,80 @@ static void flowdeckTask(void *param)
             // Push measurements into the estimator (100 Hz continuous flow in POSHOLD_MODE).
             const bool isPosHold = (get_flight_mode() == POSHOLD_MODE);
             if (!isPosHold) {
-                posholdFlowLp1X = 0.0f;
-                posholdFlowLp1Y = 0.0f;
-                posholdFlowLp2X = 0.0f;
-                posholdFlowLp2Y = 0.0f;
-                posholdFlowLpInited = false;
+                posholdLastEnqueuedFlowUs = 0ULL;
+                posholdZeroFlowStreak = 0U;
+            } else if (posholdRuntimeGetPhase() == POSHOLD_PHASE_GROUND) {
+                posholdCalibServiceBackground();
             }
             const bool posholdMotionValid =
                 (isPosHold && currentMotion.motion == 0xB0U && currentMotion.squal >= 12U);
-            const bool posholdZeroFlowValid =
-                (isPosHold && ((currentMotion.motion & 0x80U) == 0U) &&
-                 currentMotion.squal >= 18U);
+            const bool dimActiveStickBlur =
+                (isPosHold && posholdRuntimeIsXYStickActive() &&
+                 currentMotion.shutter >= 7200U && currentMotion.squal < 30U);
+            bool posholdZeroFlowValid = false;
+            if (isPosHold && ((currentMotion.motion & 0x80U) == 0U)) {
+                if (posholdZeroFlowStreak < 250U) {
+                    posholdZeroFlowStreak++;
+                }
+                const bool stationaryNow = posholdEstimatorIsStationaryForZeroFlow();
+                const bool extendedSubpixelNow =
+                    (posholdZeroFlowStreak >= 3U) &&
+                    (currentMotion.squal >= 20U) &&
+                    posholdEstimatorAllowSubpixelZeroFlow(posholdZeroFlowStreak);
+                if (!dimActiveStickBlur &&
+                    ((stationaryNow && currentMotion.squal >= 16U) || extendedSubpixelNow)) {
+                    /* Sub-pixel non-rotating hover (including shutter=8191 dim floors):
+                     * maintain continuous zero-flow anchoring without 200-350ms EKF blackouts.
+                     * Never synthesize zero-flow during fast rotation (!subpixelAllowed), as a
+                     * correlation miss during pitch/roll would inject fake v = z * omega slams. */
+                    posholdZeroFlowValid = true;
+                }
+            } else if (isPosHold) {
+                posholdZeroFlowStreak = 0U;
+            }
             const bool legacyMotionValid =
                 (!isPosHold && currentMotion.motion == 0xB0U);
             if (!useFlowDisabled &&
                 (legacyMotionValid || posholdMotionValid || posholdZeroFlowValid)) {
-                flowData.dt = measuredDt;
                 if (isPosHold) {
-                    /* Constant-coefficient LTI pre-filter (alpha=0.38, fc~7.6Hz at 100Hz):
-                     * guarantees exact 1.000000 DC sum-preservation (zero asymmetric motor
-                     * vibration rectification drift) while suppressing bright-light short-shutter
-                     * PMW3901 camera-arm resonance spikes (+-25..46 px in 213453.csv). */
+                    /* pmw3901ReadMotion(0x16) latches and clears the hardware deltaX/deltaY
+                     * registers on every SPI poll whether enqueued or skipped, so currentMotion
+                     * always integrates strictly over measuredDt (never across skipped polls). */
+                    float accumDt = measuredDt;
+                    if (accumDt < 0.005f) accumDt = 0.005f;
+                    if (accumDt > 0.030f) accumDt = 0.030f;
+                    posholdLastEnqueuedFlowUs = nowUs;
+                    flowData.dt = accumDt;
+
                     float dimFrac = 0.0f;
                     if (currentMotion.shutter > 4200U) {
                         dimFrac = (float)(currentMotion.shutter - 4200U) / 3991.0f;
                         if (dimFrac > 1.0f) dimFrac = 1.0f;
                     }
-                    const float rawX = posholdZeroFlowValid ? 0.0f : (float)accpx;
-                    const float rawY = posholdZeroFlowValid ? 0.0f : (float)accpy;
-                    if (!posholdFlowLpInited) {
-                        posholdFlowLp1X = rawX;
-                        posholdFlowLp1Y = rawY;
-                        posholdFlowLp2X = rawX;
-                        posholdFlowLp2Y = rawY;
-                        posholdFlowLpInited = true;
-                    } else {
-                        posholdFlowLp1X += POSHOLD_FLOW_IIR_ALPHA * (rawX - posholdFlowLp1X);
-                        posholdFlowLp1Y += POSHOLD_FLOW_IIR_ALPHA * (rawY - posholdFlowLp1Y);
-                        posholdFlowLp2X += POSHOLD_FLOW_IIR_ALPHA * (posholdFlowLp1X - posholdFlowLp2X);
-                        posholdFlowLp2Y += POSHOLD_FLOW_IIR_ALPHA * (posholdFlowLp1Y - posholdFlowLp2Y);
-                    }
-                    flowData.dpixelx = posholdFlowLp2X;
-                    flowData.dpixely = posholdFlowLp2Y;
+                    flowData.dpixelx = posholdZeroFlowValid ? 0.0f : (float)accpx;
+                    flowData.dpixely = posholdZeroFlowValid ? 0.0f : (float)accpy;
 
-                    const float dimPenalty = 1.2f * dimFrac;
+                    const float dimPenalty = 1.15f * dimFrac;
                     float squalPenalty = 0.0f;
                     if (currentMotion.squal < 35U) {
-                        squalPenalty = 1.0f * ((float)(35U - currentMotion.squal) / 23.0f);
-                        if (squalPenalty > 1.0f) squalPenalty = 1.0f;
+                        squalPenalty = 0.85f * ((float)(35U - currentMotion.squal) / 23.0f);
+                        if (squalPenalty > 0.85f) squalPenalty = 0.85f;
                     }
-                    flowData.stdDevX = POSHOLD_FLOW_STD_BASE_XY + dimPenalty + squalPenalty;
-                    flowData.stdDevY = POSHOLD_FLOW_STD_BASE_XY + dimPenalty + squalPenalty;
+                    const float zeroPenalty = posholdZeroFlowValid
+                                                  ? ((posholdZeroFlowStreak >= 3U)
+                                                         ? (1.35f * POSHOLD_FLOW_ZERO_STD_ADD)
+                                                         : POSHOLD_FLOW_ZERO_STD_ADD)
+                                                  : 0.0f;
+                    /* Scale pixel stdDev with accumDt / 10ms so a multi-frame accumulated packet
+                     * (where H_px grows proportional to dt) keeps bounded velocity Kalman gain. */
+                    float dtScale = accumDt / 0.010f;
+                    if (dtScale < 1.0f) dtScale = 1.0f;
+                    if (dtScale > 4.5f) dtScale = 4.5f;
+                    flowData.stdDevX = (POSHOLD_FLOW_STD_BASE_XY + dimPenalty + squalPenalty + zeroPenalty) * dtScale;
+                    flowData.stdDevY = flowData.stdDevX;
                     stdFlow = flowData.stdDevX;
+                } else {
+                    flowData.dt = measuredDt;
                 }
                 if (currentMotion.motion == 0xB0U) {
                     portENTER_CRITICAL(&flowDiagMux);

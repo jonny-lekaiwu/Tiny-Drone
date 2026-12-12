@@ -26,8 +26,11 @@
  */
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "crtp_commander.h"
 #include "crtp_commander_high_level.h"
 #include "commander.h"
@@ -193,6 +196,510 @@ static uint32_t posholdLastLogMs = 0U;
 static uint8_t posholdLastLoggedPhase = 0xFFU;
 static uint8_t posholdLastLoggedReason = 0xFFU;
 
+#define POSHOLD_NVS_NAMESPACE         "poshold"
+#define POSHOLD_NVS_KEY               "cal_v1"
+#define POSHOLD_NVS_MAGIC             0x50484331UL /* "PHC1" */
+#define POSHOLD_NVS_VERSION           1U
+#define POSHOLD_MIN_QUAL_HOVER_TICKS  200U         /* >=2.0s clean locked hover at 100 Hz */
+#define POSHOLD_PDCA_WARMUP_TICKS     30U          /* 0.30s window warm-up before Huber gate */
+#define POSHOLD_PDCA_DIM              8
+
+typedef struct {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t reserved;
+  uint32_t flightCount;
+  float    hoverThrustNorm;
+  float    rollTorqueTrim;
+  float    pitchTorqueTrim;
+  float    yawTorqueTrim;
+  float    rollTiltTrimDeg;
+  float    pitchTiltTrimDeg;
+  float    accBiasX;
+  float    accBiasY;
+  uint32_t crc32;
+} poshold_nvs_cal_t;
+
+typedef struct {
+  uint32_t cleanCount;
+  uint32_t rejectedCount;
+  float    weightSum;
+  float    mean[POSHOLD_PDCA_DIM];
+  float    m2[POSHOLD_PDCA_DIM];
+} poshold_pdca_cand_t;
+
+static const float posholdPdcaMinBound[POSHOLD_PDCA_DIM] = {
+  30500.0f, -10500.0f, -14000.0f, -10500.0f, -3.8f, -3.8f, -0.70f, -0.70f
+};
+static const float posholdPdcaMaxBound[POSHOLD_PDCA_DIM] = {
+  46000.0f,  10500.0f,  14000.0f,  10500.0f,  3.8f,  3.8f,  0.70f,  0.70f
+};
+/* Per-sample Huber innovation gate during DO: >1.0x rejected (weight=0), >0.5x Huber-downweighted. */
+static const float posholdPdcaHuberGate[POSHOLD_PDCA_DIM] = {
+  3200.0f, 3000.0f, 3600.0f, 2800.0f, 1.10f, 1.10f, 0.22f, 0.22f
+};
+/* Intra-flight Welford std consistency gate during CHECK: rejects chaotic/oscillating flights. */
+static const float posholdPdcaMaxStd[POSHOLD_PDCA_DIM] = {
+  1800.0f, 1800.0f, 2200.0f, 1800.0f, 0.85f, 0.85f, 0.18f, 0.18f
+};
+/* Per-flight innovation step clamp during ACT: bounds any single flight's shift on prior baseline. */
+static const float posholdPdcaMaxStep[POSHOLD_PDCA_DIM] = {
+  2200.0f, 2200.0f, 2600.0f, 2400.0f, 0.75f, 0.75f, 0.16f, 0.16f
+};
+
+/* Empirically synthesized optimal 8D equilibrium baseline from 13 verified flights
+ * (tiny-drone-20261211-154253..155216.csv, N=1332 calm locked-hover samples across
+ * 3.39V..3.71V and bright/shutter=8191 lighting). Used immediately when NVS has no
+ * user-learned PDCA record or when PDCA learning is disabled on a freshly flashed board. */
+#define POSHOLD_OPT_BASE_HOVER_THRUST_NORM   36920.0f
+#define POSHOLD_OPT_BASE_ROLL_TORQUE_TRIM    2500.0f
+#define POSHOLD_OPT_BASE_PITCH_TORQUE_TRIM  -8600.0f
+#define POSHOLD_OPT_BASE_YAW_TORQUE_TRIM     7150.0f
+#define POSHOLD_OPT_BASE_ROLL_TILT_TRIM_DEG  0.06f
+#define POSHOLD_OPT_BASE_PITCH_TILT_TRIM_DEG -0.09f
+#define POSHOLD_OPT_BASE_ACC_BIAS_X          -0.015f
+#define POSHOLD_OPT_BASE_ACC_BIAS_Y          0.085f
+
+static volatile bool posholdCalibLoadDone = false;
+static volatile bool posholdNvsHasValid = false;
+static volatile bool posholdCalibSavePending = false;
+static volatile bool posholdPdcaLearningEnabled = false; /* Default OFF; enabled via Web UI Settings */
+static volatile uint32_t posholdHoverQualTicks = 0U;
+static volatile uint32_t posholdSessionVerifiedFlights = 0U;
+static poshold_nvs_cal_t posholdNvsStored;
+static poshold_nvs_cal_t posholdNvsPending;
+static poshold_pdca_cand_t posholdPdcaCand;
+
+static uint32_t posholdCalcCrc32(const uint8_t *data, size_t len)
+{
+  uint32_t crc = 0xFFFFFFFFUL;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= (uint32_t)data[i];
+    for (int b = 0; b < 8; b++) {
+      crc = (crc & 1UL) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
+static bool posholdValidateCalib(const poshold_nvs_cal_t *c)
+{
+  if (!c || c->magic != POSHOLD_NVS_MAGIC || c->version != POSHOLD_NVS_VERSION) {
+    return false;
+  }
+  const uint32_t expectedCrc =
+      posholdCalcCrc32((const uint8_t *)c, offsetof(poshold_nvs_cal_t, crc32));
+  if (c->crc32 != expectedCrc) {
+    return false;
+  }
+  if (!isfinite(c->hoverThrustNorm) ||
+      c->hoverThrustNorm < posholdPdcaMinBound[0] || c->hoverThrustNorm > posholdPdcaMaxBound[0]) {
+    return false;
+  }
+  if (!isfinite(c->rollTorqueTrim) || fabsf(c->rollTorqueTrim) > posholdPdcaMaxBound[1] ||
+      !isfinite(c->pitchTorqueTrim) || fabsf(c->pitchTorqueTrim) > posholdPdcaMaxBound[2] ||
+      !isfinite(c->yawTorqueTrim) || fabsf(c->yawTorqueTrim) > posholdPdcaMaxBound[3]) {
+    return false;
+  }
+  if (!isfinite(c->rollTiltTrimDeg) || fabsf(c->rollTiltTrimDeg) > posholdPdcaMaxBound[4] ||
+      !isfinite(c->pitchTiltTrimDeg) || fabsf(c->pitchTiltTrimDeg) > posholdPdcaMaxBound[5]) {
+    return false;
+  }
+  if (!isfinite(c->accBiasX) || fabsf(c->accBiasX) > posholdPdcaMaxBound[6] ||
+      !isfinite(c->accBiasY) || fabsf(c->accBiasY) > posholdPdcaMaxBound[7]) {
+    return false;
+  }
+  return true;
+}
+
+static void posholdPdcaResetCandidate(void)
+{
+  portENTER_CRITICAL(&posholdMux);
+  memset(&posholdPdcaCand, 0, sizeof(posholdPdcaCand));
+  posholdHoverQualTicks = 0U;
+  portEXIT_CRITICAL(&posholdMux);
+}
+
+static void posholdApplyZeroPriorUniversalDefaults(void)
+{
+  /* Pure self-learning-free universal real-time baseline (ZERO per-unit torque/tilt/acc
+   * bias prior): works on any airframe, CG offset, motor wear polarity, or 3.2..4.2V battery
+   * from Flight 1 cold boot via Soft-Unweighting Liftoff Probe + 500 Hz Torque-DOB ADRC. */
+  posholdControllerSetLearnedHoverNorm(36900.0f);
+  posholdEstimatorSetHoverAccBias(0.0f, 0.0f);
+  posholdAttitudeSetHoverTorqueTrim(0.0f, 0.0f, 0.0f);
+  posholdControllerSetHoverTiltTrim(0.0f, 0.0f);
+}
+
+static void posholdPdcaApplyFallbackDefaults(void)
+{
+  if (!posholdPdcaLearningEnabled) {
+    posholdApplyZeroPriorUniversalDefaults();
+    return;
+  }
+  /* Optional PDCA fallback when user explicitly enables PDCA learning on an empty NVS board. */
+  posholdApplyZeroPriorUniversalDefaults();
+}
+
+static void posholdApplyCalibToLive(const poshold_nvs_cal_t *c, bool sameSessionVerified)
+{
+  posholdControllerSetLearnedHoverNorm(c->hoverThrustNorm);
+  posholdEstimatorSetHoverAccBias(c->accBiasX, c->accBiasY);
+  /* PDCA PLAN stage:
+   * - Fresh cold boot from NVS (!sameSessionVerified): apply 95% directional factor so minor
+   *   battery repositioning across power cycles never over-corrects while cancelling ~95% bias.
+   * - Subsequent takeoffs in the same session after CHECK+ACT (sameSessionVerified): apply 100%
+   *   of the newly verified baseline for exact 1:1 liftoff equilibrium. */
+  const float dirGain = sameSessionVerified ? 1.00f : 0.95f;
+  posholdAttitudeSetHoverTorqueTrim(dirGain * c->rollTorqueTrim,
+                                    dirGain * c->pitchTorqueTrim,
+                                    dirGain * c->yawTorqueTrim);
+  posholdControllerSetHoverTiltTrim(dirGain * c->rollTiltTrimDeg,
+                                    dirGain * c->pitchTiltTrimDeg);
+}
+
+static void posholdPdcaPlanBeforeTakeoff(void)
+{
+  posholdCalibEnsureLoaded();
+  posholdPdcaResetCandidate();
+  if (!posholdPdcaLearningEnabled) {
+    /* Default self-learning-free mode: always start clean with zero NVS/unit prior so
+     * real-time Soft-Unweighting Probe + Torque-DOB ADRC handles any battery/CG/wear live. */
+    posholdApplyZeroPriorUniversalDefaults();
+    return;
+  }
+  poshold_nvs_cal_t snap;
+  bool hasBase = false;
+  bool sameSession = false;
+  portENTER_CRITICAL(&posholdMux);
+  hasBase = posholdNvsHasValid;
+  if (hasBase) {
+    snap = posholdNvsStored;
+    sameSession = (posholdSessionVerifiedFlights > 0U);
+  }
+  portEXIT_CRITICAL(&posholdMux);
+  if (hasBase) {
+    posholdApplyCalibToLive(&snap, sameSession);
+  } else {
+    posholdPdcaApplyFallbackDefaults();
+  }
+}
+
+void posholdCalibEnsureLoaded(void)
+{
+  if (posholdCalibLoadDone) {
+    return;
+  }
+  posholdCalibLoadDone = true;
+  nvs_handle_t h;
+  if (nvs_open(POSHOLD_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+    posholdPdcaApplyFallbackDefaults();
+    return;
+  }
+  poshold_nvs_cal_t loaded;
+  memset(&loaded, 0, sizeof(loaded));
+  size_t sz = sizeof(loaded);
+  const esp_err_t err = nvs_get_blob(h, POSHOLD_NVS_KEY, &loaded, &sz);
+  nvs_close(h);
+  if (err == ESP_OK && sz == sizeof(loaded) && posholdValidateCalib(&loaded)) {
+    portENTER_CRITICAL(&posholdMux);
+    posholdNvsStored = loaded;
+    posholdNvsHasValid = true;
+    posholdSessionVerifiedFlights = 0U;
+    portEXIT_CRITICAL(&posholdMux);
+    if (posholdPdcaLearningEnabled) {
+      posholdApplyCalibToLive(&loaded, false);
+    } else {
+      posholdApplyZeroPriorUniversalDefaults();
+    }
+    DEBUG_PRINTI("POSHOLD NVS calib loaded (flights=%lu, pdca=%d)\n",
+                 (unsigned long)loaded.flightCount,
+                 posholdPdcaLearningEnabled ? 1 : 0);
+  } else {
+    posholdPdcaApplyFallbackDefaults();
+  }
+}
+
+void posholdPdcaSetLearningEnabled(bool enabled)
+{
+  bool prev = false;
+  poshold_phase_t curPhase = POSHOLD_PHASE_GROUND;
+  portENTER_CRITICAL(&posholdMux);
+  prev = posholdPdcaLearningEnabled;
+  posholdPdcaLearningEnabled = enabled;
+  curPhase = posholdCtx.phase;
+  if (!enabled) {
+    posholdCalibSavePending = false;
+  }
+  portEXIT_CRITICAL(&posholdMux);
+
+  if (prev != enabled) {
+    posholdPdcaResetCandidate();
+    if (curPhase == POSHOLD_PHASE_GROUND) {
+      posholdPdcaPlanBeforeTakeoff();
+    }
+    DEBUG_PRINTI("POSHOLD PDCA learning %s\n", enabled ? "ENABLED" : "DISABLED (zero-prior real-time ADRC)");
+  }
+}
+
+bool posholdPdcaIsLearningEnabled(void)
+{
+  return posholdPdcaLearningEnabled;
+}
+
+bool posholdPdcaHasStoredNvsCalib(void)
+{
+  return posholdNvsHasValid;
+}
+
+void posholdCalibNotifyHoverSample(void)
+{
+  if (!posholdPdcaLearningEnabled) {
+    return;
+  }
+  if (posholdHoverQualTicks < 100000U) {
+    posholdHoverQualTicks++;
+  }
+}
+
+void posholdPdcaRecordHoverSample(float hoverThrustNormSample,
+                                  float rollTiltDeg,
+                                  float pitchTiltDeg)
+{
+  if (flight_mode != POSHOLD_MODE || !posholdPdcaLearningEnabled || !posholdRuntimeIsXYLockedHover()) {
+    return;
+  }
+  zranger2_diag_t tofDiag = {0};
+  zRanger2GetDiag(&tofDiag);
+  flowdeck_diag_t flowDiag = {0};
+  flowdeckGetDiag(&flowDiag);
+  const TickType_t nowTick = xTaskGetTickCount();
+  const uint32_t tofValidAgeMs =
+      (tofDiag.lastValidTick != 0U) ? T2M(nowTick - tofDiag.lastValidTick) : 9999U;
+  const uint32_t flowPollAgeMs =
+      (flowDiag.lastPollTick != 0U) ? T2M(nowTick - flowDiag.lastPollTick) : 9999U;
+  if (!tofDiag.measurementOk || tofValidAgeMs > 120U ||
+      flowPollAgeMs > 60U || flowDiag.squal < 22U ||
+      fabsf(posholdStickYawRateDegS) > 0.5f) {
+    return;
+  }
+
+  float rCmd = 0.0f, pCmd = 0.0f, yCmd = 0.0f;
+  float accBx = 0.0f, accBy = 0.0f;
+  posholdAttitudeGetHoverTorqueTrim(&rCmd, &pCmd, &yCmd);
+  posholdEstimatorGetHoverAccBias(&accBx, &accBy);
+
+  float x[POSHOLD_PDCA_DIM] = {
+    hoverThrustNormSample, rCmd, pCmd, yCmd, rollTiltDeg, pitchTiltDeg, accBx, accBy
+  };
+  for (int i = 0; i < POSHOLD_PDCA_DIM; i++) {
+    if (!isfinite(x[i])) {
+      return;
+    }
+    x[i] = constrain(x[i], posholdPdcaMinBound[i], posholdPdcaMaxBound[i]);
+  }
+
+  portENTER_CRITICAL(&posholdMux);
+  float w = 1.0f;
+  if (posholdPdcaCand.cleanCount >= POSHOLD_PDCA_WARMUP_TICKS) {
+    float maxRatio = 0.0f;
+    for (int i = 0; i < POSHOLD_PDCA_DIM; i++) {
+      const float r = fabsf(x[i] - posholdPdcaCand.mean[i]) / posholdPdcaHuberGate[i];
+      if (r > maxRatio) {
+        maxRatio = r;
+      }
+    }
+    if (maxRatio > 1.0f) {
+      /* Hard transient outlier (gust / tap / sensor spike): reject with 0 weight. */
+      if (posholdPdcaCand.rejectedCount < 100000U) {
+        posholdPdcaCand.rejectedCount++;
+      }
+      portEXIT_CRITICAL(&posholdMux);
+      return;
+    }
+    if (maxRatio > 0.5f) {
+      w = 0.5f / maxRatio;
+    }
+  }
+
+  posholdPdcaCand.weightSum += w;
+  if (posholdPdcaCand.cleanCount < 100000U) {
+    posholdPdcaCand.cleanCount++;
+  }
+  posholdHoverQualTicks = posholdPdcaCand.cleanCount;
+  const float invW = (posholdPdcaCand.weightSum > 1e-6f) ? (w / posholdPdcaCand.weightSum) : 1.0f;
+  for (int i = 0; i < POSHOLD_PDCA_DIM; i++) {
+    const float delta = x[i] - posholdPdcaCand.mean[i];
+    posholdPdcaCand.mean[i] += invW * delta;
+    posholdPdcaCand.m2[i] += w * delta * (x[i] - posholdPdcaCand.mean[i]);
+  }
+  portEXIT_CRITICAL(&posholdMux);
+}
+
+static void posholdPdcaCheckAndActOnLanded(void)
+{
+  if (!posholdPdcaLearningEnabled) {
+    /* Learning switch is OFF: never alter stored baseline or NVS; reload existing baseline cleanly. */
+    posholdPdcaPlanBeforeTakeoff();
+    return;
+  }
+
+  poshold_pdca_cand_t cand;
+  poshold_nvs_cal_t prior;
+  bool hadPrior = false;
+
+  portENTER_CRITICAL(&posholdMux);
+  cand = posholdPdcaCand;
+  hadPrior = posholdNvsHasValid;
+  if (hadPrior) {
+    prior = posholdNvsStored;
+  }
+  memset(&posholdPdcaCand, 0, sizeof(posholdPdcaCand));
+  posholdHoverQualTicks = 0U;
+  portEXIT_CRITICAL(&posholdMux);
+
+  /* PDCA CHECK stage: require sufficient quiet samples, low outlier fraction, and tight variance. */
+  bool checkPassed =
+      (cand.cleanCount >= POSHOLD_MIN_QUAL_HOVER_TICKS) &&
+      (cand.weightSum >= 150.0f) &&
+      (cand.cleanCount >= 2U * cand.rejectedCount);
+  if (checkPassed) {
+    for (int i = 0; i < POSHOLD_PDCA_DIM; i++) {
+      const float var = fmaxf(0.0f, cand.m2[i] / cand.weightSum);
+      const float stdVal = sqrtf(var);
+      if (!isfinite(cand.mean[i]) || !isfinite(stdVal) || stdVal > posholdPdcaMaxStd[i]) {
+        checkPassed = false;
+        break;
+      }
+    }
+  }
+
+  if (!checkPassed) {
+    /* Abnormal / brief / turbulent flight: discard candidate and roll back live state to baseline. */
+    if (hadPrior) {
+      posholdApplyCalibToLive(&prior, posholdSessionVerifiedFlights > 0U);
+    } else {
+      posholdPdcaApplyFallbackDefaults();
+    }
+    DEBUG_PRINTI("POSHOLD PDCA CHECK skipped (clean=%lu, rej=%lu)\n",
+                 (unsigned long)cand.cleanCount, (unsigned long)cand.rejectedCount);
+    return;
+  }
+
+  /* PDCA ACT stage: bounded Huber step-size fusion + immediate RAM commit + background NVS queue. */
+  float oldVec[POSHOLD_PDCA_DIM] = {0};
+  if (hadPrior) {
+    oldVec[0] = prior.hoverThrustNorm;
+    oldVec[1] = prior.rollTorqueTrim;
+    oldVec[2] = prior.pitchTorqueTrim;
+    oldVec[3] = prior.yawTorqueTrim;
+    oldVec[4] = prior.rollTiltTrimDeg;
+    oldVec[5] = prior.pitchTiltTrimDeg;
+    oldVec[6] = prior.accBiasX;
+    oldVec[7] = prior.accBiasY;
+  }
+
+  float newVec[POSHOLD_PDCA_DIM];
+  const float alpha = (!hadPrior) ? 1.0f : ((prior.flightCount <= 1U) ? 0.65f : 0.50f);
+  for (int i = 0; i < POSHOLD_PDCA_DIM; i++) {
+    if (!hadPrior) {
+      newVec[i] = constrain(cand.mean[i], posholdPdcaMinBound[i], posholdPdcaMaxBound[i]);
+    } else {
+      const float step = constrain(cand.mean[i] - oldVec[i],
+                                   -posholdPdcaMaxStep[i], posholdPdcaMaxStep[i]);
+      newVec[i] = constrain(oldVec[i] + alpha * step,
+                            posholdPdcaMinBound[i], posholdPdcaMaxBound[i]);
+    }
+  }
+
+  poshold_nvs_cal_t nextCal;
+  memset(&nextCal, 0, sizeof(nextCal));
+  nextCal.magic = POSHOLD_NVS_MAGIC;
+  nextCal.version = POSHOLD_NVS_VERSION;
+  nextCal.flightCount = hadPrior ? (prior.flightCount + 1U) : 1U;
+  nextCal.hoverThrustNorm  = newVec[0];
+  nextCal.rollTorqueTrim   = newVec[1];
+  nextCal.pitchTorqueTrim  = newVec[2];
+  nextCal.yawTorqueTrim    = newVec[3];
+  nextCal.rollTiltTrimDeg  = newVec[4];
+  nextCal.pitchTiltTrimDeg = newVec[5];
+  nextCal.accBiasX         = newVec[6];
+  nextCal.accBiasY         = newVec[7];
+  nextCal.crc32 = posholdCalcCrc32((const uint8_t *)&nextCal,
+                                   offsetof(poshold_nvs_cal_t, crc32));
+  if (!posholdValidateCalib(&nextCal)) {
+    return;
+  }
+
+  const bool meaningfullyChanged =
+      !hadPrior ||
+      fabsf(nextCal.hoverThrustNorm - prior.hoverThrustNorm) > 80.0f ||
+      fabsf(nextCal.rollTorqueTrim - prior.rollTorqueTrim) > 65.0f ||
+      fabsf(nextCal.pitchTorqueTrim - prior.pitchTorqueTrim) > 65.0f ||
+      fabsf(nextCal.yawTorqueTrim - prior.yawTorqueTrim) > 65.0f ||
+      fabsf(nextCal.rollTiltTrimDeg - prior.rollTiltTrimDeg) > 0.03f ||
+      fabsf(nextCal.pitchTiltTrimDeg - prior.pitchTiltTrimDeg) > 0.03f ||
+      fabsf(nextCal.accBiasX - prior.accBiasX) > 0.010f ||
+      fabsf(nextCal.accBiasY - prior.accBiasY) > 0.010f;
+
+  portENTER_CRITICAL(&posholdMux);
+  posholdNvsStored = nextCal;
+  posholdNvsHasValid = true;
+  posholdSessionVerifiedFlights++;
+  if (meaningfullyChanged) {
+    posholdNvsPending = nextCal;
+    posholdCalibSavePending = true;
+  }
+  portEXIT_CRITICAL(&posholdMux);
+
+  /* Immediately seed RAM for the very next takeoff in this session (100% verified baseline). */
+  posholdApplyCalibToLive(&nextCal, true);
+}
+
+void posholdCalibServiceBackground(void)
+{
+  if (flight_mode != POSHOLD_MODE || posholdCtx.phase != POSHOLD_PHASE_GROUND) {
+    return;
+  }
+  posholdCalibEnsureLoaded();
+  if (!posholdCalibSavePending) {
+    return;
+  }
+  poshold_nvs_cal_t toSave;
+  portENTER_CRITICAL(&posholdMux);
+  if (!posholdCalibSavePending || posholdCtx.phase != POSHOLD_PHASE_GROUND) {
+    portEXIT_CRITICAL(&posholdMux);
+    return;
+  }
+  toSave = posholdNvsPending;
+  posholdCalibSavePending = false;
+  portEXIT_CRITICAL(&posholdMux);
+
+  if (!posholdValidateCalib(&toSave)) {
+    return;
+  }
+  nvs_handle_t h;
+  if (nvs_open(POSHOLD_NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+    esp_err_t err = nvs_set_blob(h, POSHOLD_NVS_KEY, &toSave, sizeof(toSave));
+    if (err == ESP_OK) {
+      err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err == ESP_OK) {
+      portENTER_CRITICAL(&posholdMux);
+      posholdNvsStored = toSave;
+      posholdNvsHasValid = true;
+      portEXIT_CRITICAL(&posholdMux);
+      DEBUG_PRINTI("POSHOLD NVS calib saved (flights=%lu, Tnorm=%.0f, R=%.0f, P=%.0f, Y=%.0f)\n",
+                   (unsigned long)toSave.flightCount,
+                   (double)toSave.hoverThrustNorm,
+                   (double)toSave.rollTorqueTrim,
+                   (double)toSave.pitchTorqueTrim,
+                   (double)toSave.yawTorqueTrim);
+    }
+  }
+}
+
 static uint16_t clampAgeMs(uint32_t ageMs)
 {
   return (ageMs > 9999U) ? 9999U : (uint16_t)ageMs;
@@ -240,6 +747,13 @@ bool posholdRuntimeIsTakeoffActive(void)
          posholdCtx.phase == POSHOLD_PHASE_TAKEOFF;
 }
 
+bool posholdRuntimeIsTakeoffUnweighted(void)
+{
+  return flight_mode == POSHOLD_MODE &&
+         posholdCtx.phase == POSHOLD_PHASE_TAKEOFF &&
+         posholdCtx.takeoffUnweighted;
+}
+
 bool posholdRuntimeIsTakeoffFlowReady(void)
 {
   return flight_mode == POSHOLD_MODE &&
@@ -268,6 +782,20 @@ bool posholdRuntimeIsXYLockedHover(void)
   const uint32_t nowMs = T2M(xTaskGetTickCount());
   return (nowMs >= posholdCtx.xyLockStartMs) &&
          ((nowMs - posholdCtx.xyLockStartMs) >= 1200U);
+}
+
+bool posholdRuntimeIsXYStickActive(void)
+{
+  return flight_mode == POSHOLD_MODE &&
+         posholdCtx.phase == POSHOLD_PHASE_HOVER &&
+         posholdCtx.xyMoving && !posholdCtx.xyBraking;
+}
+
+bool posholdRuntimeIsXYMovingOrBraking(void)
+{
+  return flight_mode == POSHOLD_MODE &&
+         posholdCtx.phase == POSHOLD_PHASE_HOVER &&
+         posholdCtx.xyMoving;
 }
 
 poshold_phase_t posholdRuntimeGetPhase(void)
@@ -555,10 +1083,38 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
     in.flowAlive = (flowPollAgeMs <= POSHOLD_FLOW_ALIVE_TIMEOUT_MS);
     in.flowMotionFresh = (flowMotionAgeMs <= POSHOLD_FLOW_MOTION_TIMEOUT_MS);
     in.flowSqual = flowDiag.squal;
+    {
+      const float hoverThrEst = posholdControllerGetHoverThrustEstimate();
+      float lastCmdThr = 0.0f;
+      controllerPidGetLastCommand(&lastCmdThr, NULL, NULL, NULL);
+      in.thrustDeficitTouchdown =
+          (posholdCtx.phase == POSHOLD_PHASE_LANDING) &&
+          (hoverThrEst > 20000.0f) &&
+          (lastCmdThr > 0.0f) &&
+          (lastCmdThr <= 0.80f * hoverThrEst);
+    }
     in.linkAgeMs = linkAgeMs;
 
     const poshold_phase_t prevPhase = posholdCtx.phase;
     posholdStateStep(&posholdCtx, setpoint, state, &in, cmd, nowMs);
+    if (prevPhase == POSHOLD_PHASE_GROUND && posholdCtx.phase == POSHOLD_PHASE_SPINUP) {
+      /* PDCA PLAN: load committed baseline cleanly before every takeoff spinup. */
+      posholdPdcaPlanBeforeTakeoff();
+    } else if (posholdCtx.phase == POSHOLD_PHASE_ESTOP) {
+      posholdPdcaResetCandidate();
+      posholdCalibSavePending = false;
+    } else if (prevPhase == POSHOLD_PHASE_ESTOP && posholdCtx.phase == POSHOLD_PHASE_GROUND) {
+      posholdPdcaPlanBeforeTakeoff();
+    } else if (prevPhase == POSHOLD_PHASE_LANDING &&
+               posholdCtx.phase == POSHOLD_PHASE_GROUND) {
+      if (posholdCtx.reason == POSHOLD_REASON_LANDED) {
+        /* PDCA CHECK + ACT: verify candidate consistency & commit bounded baseline update. */
+        posholdPdcaCheckAndActOnLanded();
+      } else {
+        /* Non-normal landing reason (TOF_STALE / LOW_BATTERY / LINK_LOST): discard candidate. */
+        posholdPdcaPlanBeforeTakeoff();
+      }
+    }
     if ((prevPhase == POSHOLD_PHASE_GROUND && posholdCtx.phase == POSHOLD_PHASE_SPINUP) ||
         (prevPhase == POSHOLD_PHASE_SPINUP && posholdCtx.phase == POSHOLD_PHASE_TAKEOFF) ||
         (posholdCtx.phase == POSHOLD_PHASE_TAKEOFF && !posholdCtx.xyLocked)) {

@@ -37,11 +37,13 @@ typedef enum {
 } poshold_reason_t;
 
 typedef enum {
-  POSHOLD_CMD_NONE        = 0,
-  POSHOLD_CMD_TAKEOFF     = 1,
-  POSHOLD_CMD_LAND        = 2,
-  POSHOLD_CMD_ESTOP       = 3,
-  POSHOLD_CMD_CLEAR_ESTOP = 4,
+  POSHOLD_CMD_NONE           = 0,
+  POSHOLD_CMD_TAKEOFF        = 1,
+  POSHOLD_CMD_LAND           = 2,
+  POSHOLD_CMD_ESTOP          = 3,
+  POSHOLD_CMD_CLEAR_ESTOP    = 4,
+  POSHOLD_CMD_PDCA_LEARN_OFF = 5,
+  POSHOLD_CMD_PDCA_LEARN_ON  = 6,
 } poshold_cmd_t;
 
 typedef struct {
@@ -62,6 +64,7 @@ typedef struct {
   bool     flowAlive;       /* PMW3901 SPI polling alive within 400 ms */
   bool     flowMotionFresh; /* PMW3901 motion==0xB0 within 500 ms (diagnostic) */
   uint8_t  flowSqual;       /* PMW3901 surface quality (0 = unknown/legacy caller) */
+  bool     thrustDeficitTouchdown; /* collective dropped <=80% hover thrust near floor */
   uint32_t linkAgeMs;       /* elapsed ms since last valid control packet */
 } poshold_input_t;
 
@@ -82,12 +85,17 @@ typedef struct {
   float            targetZ;
   float            holdX;
   float            holdY;
+  float            cmdVxBody;
+  float            cmdVyBody;
+  float            hoverEntryStickRamp;
 
   bool             xyLocked;
   bool             xyMoving;
   bool             xyBraking;
+  bool             takeoffUnweighted;
   bool             landingProtection;
   bool             touchdownSpoolActive;
+  bool             landingVelModeLatch;
   bool             spinupActive;
 } poshold_state_t;
 
@@ -151,16 +159,45 @@ void posholdRuntimeReset(void);
 bool posholdRuntimeRequestCommand(poshold_cmd_t cmd);
 bool posholdRuntimeIsSpinupActive(void);
 bool posholdRuntimeIsTakeoffActive(void);
+bool posholdRuntimeIsTakeoffUnweighted(void);
 bool posholdRuntimeIsTakeoffFlowReady(void);
 bool posholdRuntimeIsLandingProtectionActive(void);
 bool posholdRuntimeIsTouchdownSpoolActive(void);
 bool posholdRuntimeIsXYLockedHover(void);
+bool posholdRuntimeIsXYStickActive(void);
+bool posholdRuntimeIsXYMovingOrBraking(void);
 poshold_phase_t posholdRuntimeGetPhase(void);
 poshold_reason_t posholdRuntimeGetReason(void);
 float posholdRuntimeGetTargetZ(void);
 void posholdRuntimeGetLatestSample(poshold_log_sample_t *out);
 uint32_t posholdRuntimeGetRingLogCount(void);
 bool posholdRuntimeGetRingLogEntry(uint32_t indexFromOldest, poshold_log_sample_t *out);
+
+/* Cross-module POSHOLD estimator & adaptive trim hooks (active in POSHOLD_MODE only). */
+bool posholdEstimatorIsStationaryForZeroFlow(void);
+bool posholdEstimatorAllowSubpixelZeroFlow(uint8_t zeroStreak);
+float posholdControllerGetHoverThrustEstimate(void);
+float posholdControllerGetVbatScale(void);
+void posholdControllerGetHoverTiltTrim(float *rollTrimDeg, float *pitchTrimDeg);
+void posholdControllerSetHoverTiltTrim(float rollTrimDeg, float pitchTrimDeg);
+float posholdControllerGetLearnedHoverNorm(void);
+void posholdControllerSetLearnedHoverNorm(float hoverNorm);
+void posholdAttitudeGetHoverTorqueTrim(float *rollCmd, float *pitchCmd, float *yawCmd);
+void posholdAttitudeSetHoverTorqueTrim(float rollCmd, float pitchCmd, float yawCmd);
+void posholdAttitudeRescaleHoverRef(float oldHoverRef, float newHoverRef);
+void posholdEstimatorGetHoverAccBias(float *bx, float *by);
+void posholdEstimatorSetHoverAccBias(float bx, float by);
+
+/* Persistent NVS PDCA (Plan -> Do -> Check -> Act) self-learning lifecycle. */
+void posholdCalibEnsureLoaded(void);
+void posholdCalibNotifyHoverSample(void);
+void posholdPdcaSetLearningEnabled(bool enabled);
+bool posholdPdcaIsLearningEnabled(void);
+bool posholdPdcaHasStoredNvsCalib(void);
+void posholdPdcaRecordHoverSample(float hoverThrustNormSample,
+                                  float rollTiltDeg,
+                                  float pitchTiltDeg);
+void posholdCalibServiceBackground(void);
 
 #ifdef __cplusplus
 }
