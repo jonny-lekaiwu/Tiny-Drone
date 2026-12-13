@@ -324,6 +324,7 @@
       touch-action: pan-y;
     }
     .setting-row .switch-text { font-size: 13px; font-weight: 600; color: #dce5ec; }
+    .setting-row-full { grid-column: 1 / -1; }
     .camera-options {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -586,6 +587,11 @@
           <span class="switch-text">显示详细数据</span>
           <span class="track"></span>
         </label>
+        <label class="switch setting-row setting-row-full">
+          <input id="pdcaLearningSetting" type="checkbox">
+          <span class="switch-text">PDCA自学习</span>
+          <span class="track"></span>
+        </label>
       </div>
       <div id="cameraFlipOptions" class="camera-options hidden">
         <label class="flip-option">
@@ -684,6 +690,7 @@
     const rotationLockSetting = document.getElementById('rotationLockSetting');
     const autoSaveLogSetting = document.getElementById('autoSaveLogSetting');
     const showDetailDiagSetting = document.getElementById('showDetailDiagSetting');
+    const pdcaLearningSetting = document.getElementById('pdcaLearningSetting');
     const orientationToggle = document.getElementById('orientationToggle');
     const firmwareVersion = document.getElementById('firmwareVersion');
     const relativeHeight = document.getElementById('relativeHeight');
@@ -711,7 +718,8 @@
       cameraFlipVertical: true,
       rotationLocked: true,
       autoSaveLog: true,
-      showDetailDiag: true
+      showDetailDiag: true,
+      pdcaLearning: false
     });
     const WS_VIDEO_MAGIC = 0x44575654;
     const WS_VIDEO_HEADER_SIZE = 34;
@@ -758,6 +766,9 @@
     let phTakeoffRetryTimer = null;
     let phLogRows = [];
     let phLastTelemetry = null;
+    let phPrevLoggedTgtX = null;
+    let phPrevLoggedTgtY = null;
+    let phLastManualMoveAt = 0;
     const PH_LOG_STORAGE_KEY = 'tinyDronePosHoldLastCsv';
     const PH_CSV_HEADER =
       'pc_iso,uptime_ms,event,mode,phase,reason,tgt_x,tgt_y,tgt_z,' +
@@ -765,7 +776,8 @@
       'cmd_thrust,cmd_roll,cmd_pitch,cmd_yaw,m1,m2,m3,m4,' +
       'tof_mm,tof_raw_mm,tof_status,tof_ok,tof_poll_ms,tof_valid_ms,tof_ekf_ms,' +
       'flow_mot,flow_squal,flow_shutter,flow_dx,flow_dy,flow_poll_ms,flow_mot_ms,' +
-      'battery_v,link_age_ms,stick_thr,stick_roll,stick_pitch,stick_yaw';
+      'battery_v,link_age_ms,stick_thr,stick_roll,stick_pitch,stick_yaw,' +
+      'xy_intent,err_x,err_y,err_xy';
 
     const POSHOLD_PHASE_LABELS = ['待命', '怠速', '起飞中', '定点悬停', '降落中', '急停锁定'];
     const POSHOLD_REASON_LABELS = {
@@ -864,6 +876,49 @@
         state.pitch.toFixed(2),
         state.yaw.toFixed(2)
       ];
+      const phNum = Number(data.posholdPhase);
+      const txNum = Number(data.posholdTargetX);
+      const tyNum = Number(data.posholdTargetY);
+      const exNum = Number(data.estX);
+      const eyNum = Number(data.estY);
+      const nowWall = Date.now();
+      let xyIntent = 'GROUND';
+      if (phNum === 2) {
+        xyIntent = 'AUTO_TAKEOFF';
+        phPrevLoggedTgtX = txNum;
+        phPrevLoggedTgtY = tyNum;
+      } else if (phNum === 4) {
+        xyIntent = 'AUTO_LAND';
+        phPrevLoggedTgtX = txNum;
+        phPrevLoggedTgtY = tyNum;
+      } else if (phNum === 3) {
+        const stickActive = (Math.abs(state.roll) > 1.20 || Math.abs(state.pitch) > 1.20);
+        const tgtMoved = Number.isFinite(txNum) && Number.isFinite(tyNum) &&
+          phPrevLoggedTgtX !== null && phPrevLoggedTgtY !== null &&
+          Math.hypot(txNum - phPrevLoggedTgtX, tyNum - phPrevLoggedTgtY) > 0.0005;
+        phPrevLoggedTgtX = txNum;
+        phPrevLoggedTgtY = tyNum;
+        if (stickActive) {
+          phLastManualMoveAt = nowWall;
+          xyIntent = 'MANUAL_MOVE';
+        } else if (tgtMoved) {
+          phLastManualMoveAt = nowWall;
+          xyIntent = 'MANUAL_BRAKE';
+        } else if (nowWall - phLastManualMoveAt < 1000) {
+          xyIntent = 'MANUAL_BRAKE';
+        } else {
+          xyIntent = 'HOLD_LOCKED';
+        }
+      } else {
+        phPrevLoggedTgtX = null;
+        phPrevLoggedTgtY = null;
+      }
+      const hasXY = Number.isFinite(txNum) && Number.isFinite(tyNum) &&
+                    Number.isFinite(exNum) && Number.isFinite(eyNum);
+      const errX = hasXY ? (exNum - txNum) : NaN;
+      const errY = hasXY ? (eyNum - tyNum) : NaN;
+      const errXY = hasXY ? Math.hypot(errX, errY) : NaN;
+      vals.push(xyIntent, fmtNum(errX, 3), fmtNum(errY, 3), fmtNum(errXY, 3));
       phLogRows.push(vals.join(','));
       if (phLogRows.length > 12000) {
         phLogRows.splice(1, 1);
@@ -886,6 +941,9 @@
       phAutoLogging = true;
       phSavedCurrentSession = false;
       phSawActiveFlight = false;
+      phPrevLoggedTgtX = null;
+      phPrevLoggedTgtY = null;
+      phLastManualMoveAt = 0;
       if (phLastTelemetry) {
         appendPhLogRow(phLastTelemetry, 'cmd_takeoff');
       }
@@ -945,6 +1003,25 @@
 
     async function sendPosHoldCmd(cmdByte) {
       if (!desiredConnected || currentFlightMode !== 0x02) return false;
+      if (controlConnected && controlWorker) {
+        controlWorker.postMessage({ type: 'phcmd', cmd: cmdByte });
+        return true;
+      }
+      try {
+        const body = new Uint8Array([0x50, 0x48, 0x01, cmdByte]);
+        const resp = await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body
+        });
+        return resp.ok;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function syncPdcaLearningToDrone() {
+      const cmdByte = pdcaLearningSetting.checked ? 6 : 5;
       if (controlConnected && controlWorker) {
         controlWorker.postMessage({ type: 'phcmd', cmd: cmdByte });
         return true;
@@ -1035,6 +1112,7 @@
         state.throttle = ALT_HOLD_CENTER;
         state.yaw = 0;
         document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+        syncPdcaLearningToDrone();
         status.textContent = desiredConnected
           ? `定点待命：请人工检查桨叶与电机后点击一键起飞${autoSaveLogSetting.checked ? '（自动保存日志）' : ''}`
           : '定点模式已识别：请先点击右上角连接';
@@ -1080,7 +1158,8 @@
           `ToF:raw=${data.tofRawMm ?? '--'}mm st=${data.tofRawStatus ?? '-'} ok=${data.tofOk ?? '-'} ` +
           `age=${data.tofPollAgeMs ?? '--'}/${data.tofValidAgeMs ?? '--'}ms | ` +
           `Flow:${motHex} sq=${data.flowSqual ?? '--'} | ` +
-          `M:${data.m1 ?? 0}/${data.m2 ?? 0}/${data.m3 ?? 0}/${data.m4 ?? 0}` +
+          `M:${data.m1 ?? 0}/${data.m2 ?? 0}/${data.m3 ?? 0}/${data.m4 ?? 0} | ` +
+          `PDCA:${pdcaLearningSetting.checked ? '学习' : '固定'}` +
           (phAutoLogging ? ` [REC:${phLogRows.length - 1}]` : '');
         syncPosHoldButtons();
         const reasonText = POSHOLD_REASON_LABELS[posholdReason] || '';
@@ -1151,6 +1230,7 @@
             state.throttle = ALT_HOLD_CENTER;
             document.getElementById('leftKnob').style.transform = 'translate(0,0)';
             syncPosHoldButtons();
+            syncPdcaLearningToDrone();
             status.textContent = '定点模式已就绪：点击右上角连接后可一键起飞';
             return;
           }
@@ -1281,6 +1361,7 @@
       rotationLockSetting.checked = settings.rotationLocked !== false;
       autoSaveLogSetting.checked = settings.autoSaveLog !== false;
       showDetailDiagSetting.checked = settings.showDetailDiag !== false;
+      pdcaLearningSetting.checked = settings.pdcaLearning === true;
       updateTrimLabels();
       applyCameraFlip();
       applyRotationLock(false);
@@ -1297,7 +1378,8 @@
         cameraFlipVertical: cameraFlipVertical.checked,
         rotationLocked: rotationLockSetting.checked,
         autoSaveLog: autoSaveLogSetting.checked,
-        showDetailDiag: showDetailDiagSetting.checked
+        showDetailDiag: showDetailDiagSetting.checked,
+        pdcaLearning: pdcaLearningSetting.checked
       };
       try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings)); }
       catch (_) { /* Private browsing or disabled storage: keep session values. */ }
@@ -1762,6 +1844,7 @@
           controlConnected = true;
           if (enabled && message.outage > 1000) enabled = false;
           syncPosHoldButtons();
+          syncPdcaLearningToDrone();
           if (currentFlightMode === 0x02) {
             status.textContent = enabled
               ? '定点控制中'
@@ -2345,6 +2428,13 @@
       saveSettings();
       syncPosHoldButtons();
     });
+    pdcaLearningSetting.addEventListener('change', () => {
+      saveSettings();
+      syncPdcaLearningToDrone();
+      status.textContent = pdcaLearningSetting.checked
+        ? '已开启 PDCA 自学习：悬停并正常落地后将校验更新补偿数据'
+        : '已关闭 PDCA 自学习：使用已有最优自学习补偿数据';
+    });
     cameraFlip.addEventListener('change', () => {
       applyCameraFlip();
       saveSettings();
@@ -2378,6 +2468,7 @@
       applySettings(DEFAULT_SETTINGS);
       syncPosHoldButtons();
       saveSettings();
+      syncPdcaLearningToDrone();
       state.yaw = 0;
       status.textContent = '设置已恢复默认值';
     });
