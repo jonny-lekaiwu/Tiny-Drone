@@ -151,6 +151,13 @@
       -webkit-backdrop-filter: blur(8px);
     }
     .poshold-dock button:disabled { opacity: .38; cursor: not-allowed; }
+    #phIdleBtn { border-color: rgba(255,196,61,.92); color: #ffd97d; }
+    #phIdleBtn.active {
+      background: rgba(217,130,15,.92);
+      border-color: #ffe08a;
+      color: #fff;
+      box-shadow: 0 0 14px rgba(255,184,48,.45);
+    }
     #phTakeoffBtn { border-color: rgba(54,200,107,.92); color: #8af0ae; }
     #phLandBtn { border-color: rgba(88,176,255,.95); color: #a7d8ff; }
     #phEstopBtn { border-color: rgba(255,107,107,.95); color: #ffb3b3; }
@@ -650,6 +657,7 @@
     <section class="controls">
       <div class="stick-wrap">
         <div id="posholdLeftDock" class="poshold-dock" hidden>
+          <button id="phIdleBtn" type="button" disabled>解锁怠速</button>
           <button id="phTakeoffBtn" type="button" disabled>一键起飞</button>
           <button id="phLandBtn" type="button" disabled>一键降落</button>
         </div>
@@ -699,6 +707,7 @@
     const posholdDiag = document.getElementById('posholdDiag');
     const posholdLeftDock = document.getElementById('posholdLeftDock');
     const posholdRightDock = document.getElementById('posholdRightDock');
+    const phIdleBtn = document.getElementById('phIdleBtn');
     const phTakeoffBtn = document.getElementById('phTakeoffBtn');
     const phLandBtn = document.getElementById('phLandBtn');
     const phEstopBtn = document.getElementById('phEstopBtn');
@@ -756,6 +765,7 @@
     let lastRidOperationState = 0;
     let posholdPhase = 0;
     let posholdReason = 0;
+    let posholdArmedIdleMs = 0;
     let posholdEstopConfirmTimer = null;
     let posholdEstopArmed = false;
     let phAutoLogging = false;
@@ -795,7 +805,8 @@
       11: '控制链路超时，自动降落',
       12: '已确认落地并停桨',
       13: 'ToF传感器I2C无响应',
-      14: '离地高度过高(>0.45m)，请放平地面起飞'
+      14: '离地高度过高(>0.45m)，请放平地面起飞',
+      15: '检测到桨叶/电机异常，已2ms断电保护（请检查正反桨与电机安装）'
     };
 
     function formatTimestampForFile() {
@@ -975,8 +986,9 @@
       posholdLeftDock.hidden = !isPosHold;
       posholdRightDock.hidden = !isPosHold;
       posholdDiag.hidden = !(isPosHold && desiredConnected && showDetailDiagSetting.checked);
-      settingsButton.disabled = desiredConnected && !(isPosHold && posholdPhase === 0);
-      if (desiredConnected && isPosHold && posholdPhase !== 0 &&
+      const idleActive = isPosHold && posholdPhase === 0 && posholdArmedIdleMs > 0;
+      settingsButton.disabled = desiredConnected && !(isPosHold && posholdPhase === 0 && !idleActive);
+      if (desiredConnected && isPosHold && (posholdPhase !== 0 || idleActive) &&
           settingsPanel.classList.contains('open')) {
         settingsPanel.classList.remove('open');
       }
@@ -993,6 +1005,14 @@
       }
       if (!isPosHold) return;
       const ready = desiredConnected && controlConnected;
+      phIdleBtn.disabled = !ready || (posholdPhase !== 0);
+      phIdleBtn.classList.toggle('active', idleActive);
+      if (idleActive) {
+        const remainSec = Math.max(1, Math.min(5, Math.ceil(posholdArmedIdleMs / 1000)));
+        phIdleBtn.textContent = `停桨(${remainSec}s)`;
+      } else {
+        phIdleBtn.textContent = '解锁怠速';
+      }
       phTakeoffBtn.disabled = !ready || (posholdPhase !== 0);
       phLandBtn.disabled = !ready || (posholdPhase === 5);
       phEstopBtn.disabled = !ready;
@@ -1132,13 +1152,19 @@
       if (isPosHold) {
         phLastTelemetry = data;
         const prevPhase = posholdPhase;
+        const prevIdleMs = posholdArmedIdleMs;
         posholdPhase = Number(data.posholdPhase) || 0;
         posholdReason = Number(data.posholdReason) || 0;
+        posholdArmedIdleMs = (posholdPhase === 0) ? Math.max(0, Number(data.armedIdleMs) || 0) : 0;
         const targetZ = Number(data.posholdTargetZ);
-        const phaseLabel = POSHOLD_PHASE_LABELS[posholdPhase] || '未知';
-        const targetText = Number.isFinite(targetZ) && posholdPhase >= 2 && posholdPhase <= 4
-          ? ` T:${targetZ.toFixed(2)}m` : '';
-        altitudeHoldStatus.textContent = `定点-${phaseLabel}${targetText}`;
+        if (posholdPhase === 0 && posholdArmedIdleMs > 0) {
+          altitudeHoldStatus.textContent = `定点-怠速 ${(posholdArmedIdleMs / 1000).toFixed(1)}s`;
+        } else {
+          const phaseLabel = POSHOLD_PHASE_LABELS[posholdPhase] || '未知';
+          const targetText = Number.isFinite(targetZ) && posholdPhase >= 2 && posholdPhase <= 4
+            ? ` T:${targetZ.toFixed(2)}m` : '';
+          altitudeHoldStatus.textContent = `定点-${phaseLabel}${targetText}`;
+        }
         if (phAutoLogging) {
           appendPhLogRow(data, '');
           if (posholdPhase >= 1 && posholdPhase <= 4) {
@@ -1163,6 +1189,9 @@
           (phAutoLogging ? ` [REC:${phLogRows.length - 1}]` : '');
         syncPosHoldButtons();
         const reasonText = POSHOLD_REASON_LABELS[posholdReason] || '';
+        if (prevIdleMs > 0 && posholdArmedIdleMs === 0 && posholdPhase === 0 && !reasonText) {
+          status.textContent = '解锁怠速已停桨，当前处于定点待命';
+        }
         if (!phSavedCurrentSession || prevPhase !== posholdPhase) {
           if (posholdPhase === 0 && reasonText) {
             if (posholdReason !== 12 || prevPhase !== 0) {
@@ -1410,9 +1439,28 @@
         const normalizedX = x / 0.78;
         const normalizedY = y / 0.78;
         if (isLeft) {
-          const yawX = yawLocked.checked ? 0 : x;
+          const isPosHoldStick = currentFlightMode === 0x02;
+          const forceYawZero = yawLocked.checked || (isPosHoldStick && posholdPhase !== 3);
+          let yawX = 0;
+          if (!forceYawZero) {
+            if (isPosHoldStick) {
+              let effNormX = normalizedX;
+              if (Math.abs(-normalizedY) > 0.18) {
+                const absX = Math.abs(normalizedX);
+                effNormX = absX <= 0.30
+                  ? 0
+                  : Math.sign(normalizedX) * Math.min(1, (absX - 0.30) / (1 - 0.30));
+              }
+              yawX = effNormX * 0.78;
+              state.yaw = effNormX * 90;
+            } else {
+              yawX = x;
+              state.yaw = normalizedX * (carefree.checked ? MAX_YAW_ANGLE : 90);
+            }
+          } else {
+            state.yaw = 0;
+          }
           knob.style.transform = `translate(${yawX * 113}%,${y * 113}%)`;
-          state.yaw = yawLocked.checked ? 0 : normalizedX * (carefree.checked ? MAX_YAW_ANGLE : 90);
           const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
           if (altitudeMode) {
             const input = -normalizedY;
@@ -1645,6 +1693,7 @@
               posholdReason: view.getUint8(10),
               ridState: view.getUint8(11),
               altitudeHolding: view.getUint8(12) === 1,
+              armedIdleMs: view.getUint8(12) >= 101 ? (view.getUint8(12) - 100) * 100 : 0,
               tofRawStatus: view.getUint8(13),
               tofOk: view.getUint8(14),
               flowMotion: view.getUint8(15),
@@ -2132,7 +2181,8 @@
       const commandedPitch = blockAutoXY ? 0 : Math.max(-15, Math.min(15, state.pitch + trimP));
       data.setFloat32(controlOffset + 0, commandedRoll, true);
       data.setFloat32(controlOffset + 4, commandedPitch, true);
-      data.setFloat32(controlOffset + 8, state.yaw, true);
+      const commandedYaw = (isPosHold && posholdPhase !== 3) ? 0 : state.yaw;
+      data.setFloat32(controlOffset + 8, commandedYaw, true);
       const altitudeMode = currentFlightMode === 0x01 || isPosHold;
       const throttleUnlocked = isPosHold ? true : (!altitudeMode || altitudeHoldUnlocked);
       const throttle = enabled && throttleUnlocked &&
@@ -2265,6 +2315,7 @@
       ridOperationStatus.textContent = '运行状态-未报告';
       altitudeHoldStatus.hidden = true;
       posholdPhase = 0;
+      posholdArmedIdleMs = 0;
       syncPosHoldButtons();
       clearPosHoldEstopConfirm();
       battery.classList.remove('low', 'critical');
@@ -2285,6 +2336,33 @@
         }
         startConnections();
       }
+    });
+
+    phIdleBtn.addEventListener('click', async () => {
+      if (!desiredConnected || !controlConnected || currentFlightMode !== 0x02) return;
+      if (posholdPhase !== 0) return;
+      clearPosHoldEstopConfirm();
+      if (rotationLockSetting.checked && !landscapeLockRequested) {
+        lockCurrentScreenOrientation(false).then(ok => {
+          landscapeLockRequested = ok;
+        });
+      }
+      const wasIdle = posholdArmedIdleMs > 0;
+      state.throttle = ALT_HOLD_CENTER;
+      state.roll = 0;
+      state.pitch = 0;
+      state.yaw = 0;
+      enabled = true;
+      document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+      document.getElementById('rightKnob').style.transform = 'translate(0,0)';
+      sendControl(true);
+      if (phAutoLogging && phLastTelemetry) {
+        appendPhLogRow(phLastTelemetry, wasIdle ? 'cmd_idle_stop' : 'cmd_arm_idle');
+      }
+      const ok = await sendPosHoldCmd(7);
+      status.textContent = ok
+        ? (wasIdle ? '已发送停桨指令' : '已开启5秒限时怠速测桨：可随时点一键起飞或再次点击停桨')
+        : '解锁怠速指令发送失败';
     });
 
     phTakeoffBtn.addEventListener('click', async () => {
@@ -2323,7 +2401,7 @@
         phTakeoffRetryTimer = null;
         if (!desiredConnected || !controlConnected || currentFlightMode !== 0x02) return;
         if (phSawActiveFlight || posholdPhase !== 0) return;
-        const hardFaults = [2, 3, 4, 5, 6, 13, 14];
+        const hardFaults = [2, 3, 4, 5, 6, 13, 14, 15];
         if (hardFaults.includes(posholdReason)) return;
         if (phAutoLogging && phLastTelemetry) {
           appendPhLogRow(phLastTelemetry, 'auto_retry_takeoff');
@@ -2364,6 +2442,21 @@
         clearPosHoldEstopConfirm();
         await sendPosHoldCmd(4);
         status.textContent = '已解除急停，当前处于地面待命';
+        return;
+      }
+      const estZNow = phLastTelemetry ? Number(phLastTelemetry.estZ) : NaN;
+      const tofMNow = (phLastTelemetry && Number(phLastTelemetry.tofOk) === 1 &&
+                       Number.isFinite(Number(phLastTelemetry.tofMm)))
+        ? (Number(phLastTelemetry.tofMm) * 0.001) : NaN;
+      const relHNow = phLastTelemetry ? Number(phLastTelemetry.relativeHeight) : NaN;
+      const curHeightM = Number.isFinite(estZNow) ? Math.max(0, estZNow)
+        : (Number.isFinite(tofMNow) ? Math.max(0, tofMNow)
+            : (Number.isFinite(relHNow) ? Math.max(0, relHNow) : 0));
+      if (posholdPhase === 0 || posholdPhase === 1 || curHeightM < 0.25) {
+        clearPosHoldEstopConfirm();
+        if (phAutoLogging && phLastTelemetry) appendPhLogRow(phLastTelemetry, 'cmd_estop');
+        await sendPosHoldCmd(3);
+        emergencyStop('急停已触发：已立即停桨');
         return;
       }
       if (!posholdEstopArmed) {

@@ -8,8 +8,8 @@
 #define POSHOLD_MAX_HEIGHT_M              1.50f
 #define POSHOLD_GROUND_TOF_MIN_M          0.00f
 #define POSHOLD_GROUND_TOF_MAX_M          0.45f
-#define POSHOLD_CLEAR_FLOOR_Z_M           0.026f
-#define POSHOLD_CLEAR_FLOOR_RAW_MM        26
+#define POSHOLD_CLEAR_FLOOR_Z_M           0.020f
+#define POSHOLD_CLEAR_FLOOR_RAW_MM        20
 #define POSHOLD_AIRBORNE_DELTA_Z_M        0.08f
 #define POSHOLD_NEAR_GROUND_Z_M           0.18f
 #define POSHOLD_TOUCHDOWN_Z_M             0.075f
@@ -22,6 +22,17 @@
 #define POSHOLD_SPINUP_THRUST_START       6000.0f
 #define POSHOLD_SPINUP_THRUST_END         18000.0f
 
+#define POSHOLD_ARM_IDLE_DURATION_MS      5000U
+#define POSHOLD_ARM_IDLE_PULSE_MS         45U
+#define POSHOLD_ARM_IDLE_PULSE_THRUST     14500.0f
+#define POSHOLD_ARM_IDLE_THRUST           7800.0f
+#define POSHOLD_ARM_IDLE_WARM_TAKEOFF_MS  120U
+#define POSHOLD_ARM_IDLE_ABORT_STICK      (-0.25f)
+#define POSHOLD_SPINUP_ABORT_STICK        (-0.35f)
+#define POSHOLD_TAKEOFF_ABORT_STICK       (-0.55f)
+#define POSHOLD_TAKEOFF_ABORT_CUTOFF_Z_M  0.25f
+#define POSHOLD_NO_LIFT_FAULT_CONFIRM_MS  550U
+
 #define POSHOLD_TAKEOFF_SPEED_MS          0.22f
 #define POSHOLD_TAKEOFF_CAPTURE_BAND_M    0.045f
 #define POSHOLD_TAKEOFF_TIMEOUT_MS        4800U
@@ -33,10 +44,10 @@
 #define POSHOLD_CLIMB_RATE_MAX_MS         0.35f
 #define POSHOLD_DESCENT_RATE_MAX_MS       0.16f
 #define POSHOLD_LAND_SPEED_MS             0.14f
-#define POSHOLD_LAND_FLARE_START_Z_M      0.18f
+#define POSHOLD_LAND_FLARE_START_Z_M      0.22f
 #define POSHOLD_LAND_FLARE_END_Z_M        0.08f
-#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.11f
-#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.13f
+#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.095f
+#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.105f
 #define POSHOLD_LAND_XY_ABS_MIN_Z_M       0.036f
 #define POSHOLD_LAND_XY_VEL_MIN_Z_M       0.024f
 #define POSHOLD_LAND_XY_VEL_MIN_RAW_MM    24
@@ -59,7 +70,7 @@
 #define POSHOLD_LAND_STICK_CONFIRM_MS     300U
 #define POSHOLD_TOUCHDOWN_CONFIRM_MS      120U
 #define POSHOLD_TOF_STALE_LAND_MS         3000U
-#define POSHOLD_LAND_SAFETY_TIMEOUT_MS    8000U
+#define POSHOLD_LAND_SAFETY_TIMEOUT_MS    15000U
 #define POSHOLD_XY_BRAKE_MIN_MS           220U
 #define POSHOLD_XY_BRAKE_SETTLE_MS        100U
 #define POSHOLD_XY_BRAKE_MAX_MS           1400U
@@ -90,6 +101,16 @@ static void zeroSetpoint(setpoint_t *setpoint)
   setpoint->thrust = 0.0f;
 }
 
+static void clearGroundIdle(poshold_state_t *ctx)
+{
+  ctx->pendingArmIdleUntilMs = 0U;
+  ctx->armedIdleStartMs = 0U;
+  ctx->armedIdleRemainMs = 0U;
+  ctx->propTestSpinMs = 0U;
+  ctx->armedIdleActive = false;
+  ctx->propTestActive = false;
+}
+
 static void enterPhase(poshold_state_t *ctx,
                        poshold_phase_t phase,
                        poshold_reason_t reason,
@@ -103,6 +124,12 @@ static void enterPhase(poshold_state_t *ctx,
   ctx->xyBrakeStartMs = 0U;
   ctx->xyBrakeCalmStartMs = 0U;
   ctx->pendingTakeoffUntilMs = 0U;
+  ctx->highThrustNoLiftStartMs = 0U;
+  if (phase != POSHOLD_PHASE_GROUND) {
+    clearGroundIdle(ctx);
+  } else {
+    clearGroundIdle(ctx);
+  }
   ctx->spinupActive = (phase == POSHOLD_PHASE_SPINUP);
   ctx->landingProtection = (phase == POSHOLD_PHASE_LANDING);
   ctx->touchdownSpoolActive = false;
@@ -202,6 +229,11 @@ void posholdStateStep(poshold_state_t *ctx,
   if (cmd == POSHOLD_CMD_ESTOP || input->tumbled || input->motorsLocked) {
     poshold_reason_t r = (cmd == POSHOLD_CMD_ESTOP) ? POSHOLD_REASON_ESTOP :
                          (input->tumbled ? POSHOLD_REASON_TUMBLED : POSHOLD_REASON_MOTORS_LOCKED);
+    if (ctx->phase == POSHOLD_PHASE_ESTOP &&
+        ctx->reason == POSHOLD_REASON_PROP_MOTOR_FAULT &&
+        cmd != POSHOLD_CMD_ESTOP) {
+      r = POSHOLD_REASON_PROP_MOTOR_FAULT;
+    }
     enterPhase(ctx, POSHOLD_PHASE_ESTOP, r, nowMs);
     return;
   }
@@ -248,6 +280,11 @@ void posholdStateStep(poshold_state_t *ctx,
 
   if (cmd == POSHOLD_CMD_LAND) {
     ctx->pendingTakeoffUntilMs = 0U;
+    ctx->pendingArmIdleUntilMs = 0U;
+    if (ctx->phase == POSHOLD_PHASE_GROUND && ctx->armedIdleActive) {
+      clearGroundIdle(ctx);
+      return;
+    }
     if (ctx->phase == POSHOLD_PHASE_SPINUP) {
       enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_MANUAL_LAND, nowMs);
       return;
@@ -263,7 +300,7 @@ void posholdStateStep(poshold_state_t *ctx,
   float bodyVxNorm = linkStabilize ? 0.0f : clampf(input->bodyVxNorm, -1.0f, 1.0f);
   float bodyVyNorm = linkStabilize ? 0.0f : clampf(input->bodyVyNorm, -1.0f, 1.0f);
   float yawRateDegS = 0.0f;
-  if (!linkStabilize && isfinite(input->yawRateDegS)) {
+  if (ctx->phase == POSHOLD_PHASE_HOVER && !linkStabilize && isfinite(input->yawRateDegS)) {
     const float rawYaw = clampf(input->yawRateDegS, -POSHOLD_YAW_RATE_MAX_DPS, POSHOLD_YAW_RATE_MAX_DPS);
     const float yawDz = (fabsf(climbNorm) > 0.12f) ? POSHOLD_YAW_CROSS_AXIS_DZ_DPS : POSHOLD_YAW_DEADZONE_DPS;
     if (fabsf(rawYaw) > yawDz) {
@@ -275,9 +312,92 @@ void posholdStateStep(poshold_state_t *ctx,
   switch (ctx->phase) {
     case POSHOLD_PHASE_GROUND: {
       ctx->spinupActive = false;
+      ctx->propTestActive = false;
       ctx->landingProtection = false;
       ctx->touchdownSpoolActive = false;
+
+      if (cmd == POSHOLD_CMD_ARM_IDLE) {
+        if (ctx->armedIdleActive || ctx->pendingArmIdleUntilMs != 0U) {
+          clearGroundIdle(ctx);
+          return;
+        }
+        ctx->pendingArmIdleUntilMs = nowMs + POSHOLD_TAKEOFF_RETRY_WINDOW_MS;
+        if (ctx->pendingArmIdleUntilMs == 0U) {
+          ctx->pendingArmIdleUntilMs = 1U;
+        }
+      }
+
+      if (!ctx->armedIdleActive && ctx->pendingArmIdleUntilMs != 0U &&
+          cmd != POSHOLD_CMD_TAKEOFF && ctx->pendingTakeoffUntilMs == 0U) {
+        const bool tiltBad =
+            !isfinite(state->attitude.roll) || !isfinite(state->attitude.pitch) ||
+            fabsf(state->attitude.roll) > POSHOLD_MAX_GROUND_TILT_DEG ||
+            fabsf(state->attitude.pitch) > POSHOLD_MAX_GROUND_TILT_DEG;
+        if (input->batteryCritical) {
+          ctx->reason = POSHOLD_REASON_LOW_BATTERY;
+          clearGroundIdle(ctx);
+          return;
+        }
+        if (tiltBad) {
+          ctx->reason = POSHOLD_REASON_TILT_EXCESSIVE;
+          clearGroundIdle(ctx);
+          return;
+        }
+        if (input->linkAgeMs <= POSHOLD_LINK_STABILIZE_MS) {
+          ctx->pendingArmIdleUntilMs = 0U;
+          ctx->armedIdleActive = true;
+          ctx->armedIdleStartMs = nowMs;
+          ctx->armedIdleRemainMs = POSHOLD_ARM_IDLE_DURATION_MS;
+          ctx->propTestSpinMs = 0U;
+          ctx->reason = POSHOLD_REASON_NONE;
+        } else if (nowMs >= ctx->pendingArmIdleUntilMs) {
+          ctx->reason = POSHOLD_REASON_LINK_LOST;
+          clearGroundIdle(ctx);
+          return;
+        }
+      }
+
+      if (ctx->armedIdleActive) {
+        const bool tiltBad =
+            !isfinite(state->attitude.roll) || !isfinite(state->attitude.pitch) ||
+            fabsf(state->attitude.roll) > POSHOLD_MAX_GROUND_TILT_DEG ||
+            fabsf(state->attitude.pitch) > POSHOLD_MAX_GROUND_TILT_DEG;
+        if (input->batteryCritical) {
+          clearGroundIdle(ctx);
+          ctx->reason = POSHOLD_REASON_LOW_BATTERY;
+          return;
+        }
+        if (tiltBad) {
+          clearGroundIdle(ctx);
+          ctx->reason = POSHOLD_REASON_TILT_EXCESSIVE;
+          return;
+        }
+        if (input->linkAgeMs > POSHOLD_LINK_STABILIZE_MS) {
+          clearGroundIdle(ctx);
+          ctx->reason = POSHOLD_REASON_LINK_LOST;
+          return;
+        }
+        if (climbNorm <= POSHOLD_ARM_IDLE_ABORT_STICK) {
+          clearGroundIdle(ctx);
+          ctx->pendingTakeoffUntilMs = 0U;
+          return;
+        }
+        const uint32_t idleElapsed =
+            (nowMs >= ctx->armedIdleStartMs) ? (nowMs - ctx->armedIdleStartMs) : 0U;
+        ctx->propTestSpinMs = idleElapsed;
+        if (idleElapsed >= POSHOLD_ARM_IDLE_DURATION_MS &&
+            cmd != POSHOLD_CMD_TAKEOFF && ctx->pendingTakeoffUntilMs == 0U) {
+          clearGroundIdle(ctx);
+          return;
+        }
+        ctx->armedIdleRemainMs =
+            (idleElapsed < POSHOLD_ARM_IDLE_DURATION_MS)
+                ? (POSHOLD_ARM_IDLE_DURATION_MS - idleElapsed)
+                : 0U;
+      }
+
       if (cmd == POSHOLD_CMD_TAKEOFF) {
+        ctx->pendingArmIdleUntilMs = 0U;
         ctx->pendingTakeoffUntilMs = nowMs + POSHOLD_TAKEOFF_RETRY_WINDOW_MS;
         if (ctx->pendingTakeoffUntilMs == 0U) {
           ctx->pendingTakeoffUntilMs = 1U;
@@ -294,6 +414,7 @@ void posholdStateStep(poshold_state_t *ctx,
              block == POSHOLD_REASON_TOF_DEAD ||
              block == POSHOLD_REASON_TOF_TOO_HIGH);
         if (hardBlock) {
+          clearGroundIdle(ctx);
           ctx->reason = block;
           ctx->pendingTakeoffUntilMs = 0U;
           return;
@@ -301,37 +422,79 @@ void posholdStateStep(poshold_state_t *ctx,
         const bool linkReady = (input->linkAgeMs <= POSHOLD_LINK_STABILIZE_MS);
         if (block != POSHOLD_REASON_NONE || !linkReady) {
           if (nowMs >= ctx->pendingTakeoffUntilMs) {
+            clearGroundIdle(ctx);
             ctx->reason = (block != POSHOLD_REASON_NONE)
                               ? block
                               : POSHOLD_REASON_LINK_LOST;
             ctx->pendingTakeoffUntilMs = 0U;
+            return;
           }
+        } else {
+          const bool warmIdleTakeoff =
+              ctx->armedIdleActive &&
+              (ctx->propTestSpinMs >= POSHOLD_ARM_IDLE_WARM_TAKEOFF_MS);
+          ctx->pendingTakeoffUntilMs = 0U;
+          ctx->groundZ = isfinite(state->position.z) ? fmaxf(0.0f, state->position.z) : 0.0f;
+          ctx->takeoffTargetZ = clampf(ctx->groundZ + POSHOLD_TAKEOFF_HEIGHT_M,
+                                       0.40f, POSHOLD_MAX_HEIGHT_M);
+          ctx->targetZ = ctx->groundZ;
+          ctx->xyLocked = false;
+          ctx->xyMoving = false;
+          ctx->xyBraking = false;
+          ctx->takeoffUnweighted = false;
+          ctx->xyLockStartMs = 0U;
+          if (warmIdleTakeoff) {
+            ctx->holdX = 0.0f;
+            ctx->holdY = 0.0f;
+            enterPhase(ctx, POSHOLD_PHASE_TAKEOFF, POSHOLD_REASON_NONE, nowMs);
+            setpoint->mode.z = modeAbs;
+            setpoint->position.z = ctx->targetZ;
+            setpoint->velocity.z = 0.08f;
+            setpoint->mode.x = modeDisable;
+            setpoint->mode.y = modeDisable;
+            setpoint->mode.roll = modeAbs;
+            setpoint->mode.pitch = modeAbs;
+            setpoint->mode.yaw = modeVelocity;
+            setpoint->attitudeRate.yaw = 0.0f;
+            return;
+          }
+          ctx->holdX = state->position.x;
+          ctx->holdY = state->position.y;
+          enterPhase(ctx, POSHOLD_PHASE_SPINUP, POSHOLD_REASON_NONE, nowMs);
+          setpoint->mode.z = modeDisable;
+          setpoint->mode.x = modeDisable;
+          setpoint->mode.y = modeDisable;
+          setpoint->mode.roll = modeAbs;
+          setpoint->mode.pitch = modeAbs;
+          setpoint->mode.yaw = modeVelocity;
+          setpoint->attitudeRate.yaw = 0.0f;
+          setpoint->thrust = POSHOLD_SPINUP_THRUST_START;
           return;
         }
-        ctx->pendingTakeoffUntilMs = 0U;
-        ctx->groundZ = isfinite(state->position.z) ? fmaxf(0.0f, state->position.z) : 0.0f;
-        ctx->takeoffTargetZ = clampf(ctx->groundZ + POSHOLD_TAKEOFF_HEIGHT_M,
-                                     0.40f, POSHOLD_MAX_HEIGHT_M);
-        ctx->targetZ = ctx->groundZ;
-        ctx->holdX = state->position.x;
-        ctx->holdY = state->position.y;
-        ctx->xyLocked = false;
-        ctx->xyMoving = false;
-        ctx->xyBraking = false;
-        ctx->xyLockStartMs = 0U;
-        enterPhase(ctx, POSHOLD_PHASE_SPINUP, POSHOLD_REASON_NONE, nowMs);
+      }
+
+      if (ctx->armedIdleActive) {
+        const uint32_t idleElapsed =
+            (nowMs >= ctx->armedIdleStartMs) ? (nowMs - ctx->armedIdleStartMs) : 0U;
         setpoint->mode.z = modeDisable;
         setpoint->mode.x = modeDisable;
         setpoint->mode.y = modeDisable;
         setpoint->mode.roll = modeAbs;
         setpoint->mode.pitch = modeAbs;
         setpoint->mode.yaw = modeVelocity;
-        setpoint->thrust = POSHOLD_SPINUP_THRUST_START;
+        setpoint->attitudeRate.yaw = 0.0f;
+        setpoint->thrust = (idleElapsed < POSHOLD_ARM_IDLE_PULSE_MS)
+                               ? POSHOLD_ARM_IDLE_PULSE_THRUST
+                               : POSHOLD_ARM_IDLE_THRUST;
       }
       return;
     }
 
     case POSHOLD_PHASE_SPINUP: {
+      if (climbNorm <= POSHOLD_SPINUP_ABORT_STICK) {
+        enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_MANUAL_LAND, nowMs);
+        return;
+      }
       if (!input->tofAlive) {
         enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_TOF_DEAD, nowMs);
         return;
@@ -389,6 +552,35 @@ void posholdStateStep(poshold_state_t *ctx,
 
     case POSHOLD_PHASE_TAKEOFF: {
       uint32_t elapsed = nowMs - ctx->phaseStartMs;
+      const float curZ = isfinite(state->position.z) ? state->position.z : ctx->groundZ;
+      const float curVz = isfinite(state->velocity.z) ? state->velocity.z : 0.0f;
+      const float relZ = fmaxf(0.0f, curZ - ctx->groundZ);
+
+      if (climbNorm <= POSHOLD_TAKEOFF_ABORT_STICK) {
+        if (relZ < POSHOLD_TAKEOFF_ABORT_CUTOFF_Z_M) {
+          enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_MANUAL_LAND, nowMs);
+          zeroSetpoint(setpoint);
+          return;
+        }
+        ctx->targetZ = curZ;
+        latchCurrentXYForLanding(ctx, state);
+        enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_MANUAL_LAND, nowMs);
+        setpoint->mode.z = modeVelocity;
+        setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
+        if (ctx->xyLocked && input->flowAlive) {
+          setpoint->mode.x = modeAbs;
+          setpoint->mode.y = modeAbs;
+          setpoint->position.x = ctx->holdX;
+          setpoint->position.y = ctx->holdY;
+        } else {
+          setpoint->mode.roll = modeAbs;
+          setpoint->mode.pitch = modeAbs;
+        }
+        setpoint->mode.yaw = modeVelocity;
+        setpoint->attitudeRate.yaw = 0.0f;
+        return;
+      }
+
       /* Require real VL53L1X focal clearance (>=45mm, outside PMW3901 near-field
        * defocus zone) plus EKF Z rise so motor vibration on the ground (tof=0mm)
        * cannot prematurely lock XY or inject defocused ground-blur spikes. */
@@ -397,7 +589,7 @@ void posholdStateStep(poshold_state_t *ctx,
           (input->tofRawMm >= POSHOLD_CLEAR_FLOOR_RAW_MM ||
            input->tofHeightM >= POSHOLD_CLEAR_FLOOR_Z_M);
       const bool clearOfFloor =
-          tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.022f);
+          tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.018f);
       const bool airborne = (state->position.z >= ctx->groundZ + POSHOLD_AIRBORNE_DELTA_Z_M);
 
       const bool tofOkNow = airborne ? (input->tofAlive && input->tofValidFresh)
@@ -419,19 +611,24 @@ void posholdStateStep(poshold_state_t *ctx,
         return;
       }
 
-      /* Two-stage universal vertical takeoff (zero NVS prior required):
-       * Stage 1 (!takeoffUnweighted): smooth collective unweighting probe lets real-time
-       *   Torque-DOB lock CG/yaw balance before skids lift and directly measures physical
-       *   hover thrust at breakaway across any 3.2..4.2V battery or payload weight.
-       * Stage 2 (takeoffUnweighted): continuous leashed climb with constant-deceleration
-       *   sqrt(2*a*remGoal) S-curve flare into takeoffTargetZ (zero top-of-climb thrust cliff). */
-      const float curZ = isfinite(state->position.z) ? state->position.z : ctx->groundZ;
-      const float curVz = isfinite(state->velocity.z) ? state->velocity.z : 0.0f;
-      const float relZ = fmaxf(0.0f, curZ - ctx->groundZ);
+      if (elapsed >= ((POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS * 9U) / 10U) &&
+          input->highThrustNoLift && relZ < 0.014f && input->tofRawMm < 20) {
+        if (ctx->highThrustNoLiftStartMs == 0U) {
+          ctx->highThrustNoLiftStartMs = (nowMs != 0U) ? nowMs : 1U;
+        } else if ((nowMs - ctx->highThrustNoLiftStartMs) >=
+                   POSHOLD_NO_LIFT_FAULT_CONFIRM_MS) {
+          enterPhase(ctx, POSHOLD_PHASE_ESTOP, POSHOLD_REASON_PROP_MOTOR_FAULT, nowMs);
+          zeroSetpoint(setpoint);
+          return;
+        }
+      } else {
+        ctx->highThrustNoLiftStartMs = 0U;
+      }
+
       if (!ctx->takeoffUnweighted) {
         const bool tofBreakaway =
-            input->tofAlive && (input->tofRawMm >= 24) && (curVz >= 0.045f);
-        if (relZ >= 0.016f || (curVz >= 0.060f && relZ >= 0.008f) ||
+            input->tofAlive && (input->tofRawMm >= 18) && (curVz >= 0.035f);
+        if (relZ >= 0.012f || (curVz >= 0.045f && relZ >= 0.005f) ||
             tofBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
           ctx->takeoffUnweighted = true;
           ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
@@ -457,10 +654,6 @@ void posholdStateStep(poshold_state_t *ctx,
               0.035f + 0.035f * clampf((relZ - 0.016f) / 0.050f, 0.0f, 1.0f);
           if (ctx->targetZ > curZ + zLeash) {
             ctx->targetZ = clampf(curZ + zLeash, ctx->groundZ, ctx->takeoffTargetZ);
-          } else if (curZ > ctx->targetZ + 0.018f && curZ < ctx->takeoffTargetZ - 0.035f) {
-            /* Bidirectional climb leash: prevents curZ from outrunning targetZ mid-climb
-             * (which caused a -4800 count mid-climb thrust dip at z=0.31..0.48m in 094530.csv). */
-            ctx->targetZ = clampf(curZ - 0.010f, ctx->groundZ, ctx->takeoffTargetZ);
           }
         }
       }
@@ -897,8 +1090,9 @@ const char *posholdReasonName(poshold_reason_t reason)
     case POSHOLD_REASON_MANUAL_LAND:     return "MANUAL_LAND";
     case POSHOLD_REASON_LINK_LOST:       return "LINK_LOST";
     case POSHOLD_REASON_LANDED:          return "LANDED";
-    case POSHOLD_REASON_TOF_DEAD:        return "TOF_DEAD";
-    case POSHOLD_REASON_TOF_TOO_HIGH:    return "TOF_TOO_HIGH";
-    default:                             return "UNKNOWN";
+    case POSHOLD_REASON_TOF_DEAD:         return "TOF_DEAD";
+    case POSHOLD_REASON_TOF_TOO_HIGH:     return "TOF_TOO_HIGH";
+    case POSHOLD_REASON_PROP_MOTOR_FAULT: return "PROP_MOTOR_FAULT";
+    default:                              return "UNKNOWN";
   }
 }

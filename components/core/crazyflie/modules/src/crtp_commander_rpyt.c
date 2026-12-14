@@ -251,12 +251,12 @@ static const float posholdPdcaMaxStep[POSHOLD_PDCA_DIM] = {
  * (tiny-drone-20261211-154253..155216.csv, N=1332 calm locked-hover samples across
  * 3.39V..3.71V and bright/shutter=8191 lighting). Used immediately when NVS has no
  * user-learned PDCA record or when PDCA learning is disabled on a freshly flashed board. */
-#define POSHOLD_OPT_BASE_HOVER_THRUST_NORM   36920.0f
-#define POSHOLD_OPT_BASE_ROLL_TORQUE_TRIM    2500.0f
-#define POSHOLD_OPT_BASE_PITCH_TORQUE_TRIM  -8600.0f
-#define POSHOLD_OPT_BASE_YAW_TORQUE_TRIM     7150.0f
-#define POSHOLD_OPT_BASE_ROLL_TILT_TRIM_DEG  0.06f
-#define POSHOLD_OPT_BASE_PITCH_TILT_TRIM_DEG -0.09f
+#define POSHOLD_OPT_BASE_HOVER_THRUST_NORM   35600.0f
+#define POSHOLD_OPT_BASE_ROLL_TORQUE_TRIM    3600.0f
+#define POSHOLD_OPT_BASE_PITCH_TORQUE_TRIM  -8550.0f
+#define POSHOLD_OPT_BASE_YAW_TORQUE_TRIM     8600.0f
+#define POSHOLD_OPT_BASE_ROLL_TILT_TRIM_DEG  0.02f
+#define POSHOLD_OPT_BASE_PITCH_TILT_TRIM_DEG -0.08f
 #define POSHOLD_OPT_BASE_ACC_BIAS_X          -0.015f
 #define POSHOLD_OPT_BASE_ACC_BIAS_Y          0.085f
 
@@ -369,17 +369,22 @@ static void posholdPdcaPlanBeforeTakeoff(void)
   bool sameSession = false;
   bool keepLiveRamTrim = false;
   portENTER_CRITICAL(&posholdMux);
-  hasBase = posholdNvsHasValid;
-  if (hasBase) {
+  if (!posholdPdcaLearningEnabled && posholdLiveSessionTrimValid) {
+    /* Preserve verified in-session RAM hover trim across landings on the same power cycle
+     * without writing or mutating stored NVS calibration when PDCA learning switch is OFF. */
+    keepLiveRamTrim = true;
+  } else if (posholdNvsHasValid) {
+    hasBase = true;
     snap = posholdNvsStored;
     sameSession = (posholdSessionVerifiedFlights > 0U);
-  } else if (!posholdPdcaLearningEnabled && posholdLiveSessionTrimValid) {
-    keepLiveRamTrim = true;
   }
   portEXIT_CRITICAL(&posholdMux);
+  if (keepLiveRamTrim) {
+    return;
+  }
   if (hasBase) {
     posholdApplyCalibToLive(&snap, sameSession);
-  } else if (!keepLiveRamTrim) {
+  } else {
     posholdPdcaApplyFallbackDefaults();
   }
 }
@@ -426,6 +431,7 @@ void posholdPdcaSetLearningEnabled(bool enabled)
   if (!enabled) {
     posholdCalibSavePending = false;
   }
+  posholdLiveSessionTrimValid = false;
   portEXIT_CRITICAL(&posholdMux);
 
   if (prev != enabled) {
@@ -739,7 +745,8 @@ bool posholdRuntimeRequestCommand(poshold_cmd_t cmd)
 
 bool posholdRuntimeIsSpinupActive(void)
 {
-  return flight_mode == POSHOLD_MODE && posholdCtx.spinupActive;
+  return flight_mode == POSHOLD_MODE &&
+         (posholdCtx.spinupActive || posholdCtx.propTestActive || posholdCtx.armedIdleActive);
 }
 
 bool posholdRuntimeIsTakeoffActive(void)
@@ -812,6 +819,59 @@ poshold_reason_t posholdRuntimeGetReason(void)
 float posholdRuntimeGetTargetZ(void)
 {
   return posholdCtx.targetZ;
+}
+
+uint32_t posholdRuntimeGetArmedIdleRemainMs(void)
+{
+  uint32_t rem = 0U;
+  portENTER_CRITICAL(&posholdMux);
+  if (flight_mode == POSHOLD_MODE &&
+      posholdCtx.phase == POSHOLD_PHASE_GROUND &&
+      posholdCtx.armedIdleActive) {
+    rem = posholdCtx.armedIdleRemainMs;
+  }
+  portEXIT_CRITICAL(&posholdMux);
+  return rem;
+}
+
+void posholdRuntimeReportPropMotorFault(void)
+{
+  if (flight_mode != POSHOLD_MODE) {
+    return;
+  }
+  const uint32_t nowMs = T2M(xTaskGetTickCount());
+  portENTER_CRITICAL(&posholdMux);
+  posholdCtx.phase = POSHOLD_PHASE_ESTOP;
+  posholdCtx.reason = POSHOLD_REASON_PROP_MOTOR_FAULT;
+  posholdCtx.phaseStartMs = nowMs;
+  posholdCtx.spinupActive = false;
+  posholdCtx.armedIdleActive = false;
+  posholdCtx.propTestActive = false;
+  posholdCtx.armedIdleStartMs = 0U;
+  posholdCtx.armedIdleRemainMs = 0U;
+  posholdCtx.propTestSpinMs = 0U;
+  posholdCtx.pendingArmIdleUntilMs = 0U;
+  posholdCtx.pendingTakeoffUntilMs = 0U;
+  posholdCtx.highThrustNoLiftStartMs = 0U;
+  posholdCtx.landingProtection = false;
+  posholdCtx.touchdownSpoolActive = false;
+  posholdCtx.landingVelModeLatch = false;
+  posholdCtx.takeoffUnweighted = false;
+  posholdCtx.xyLocked = false;
+  posholdCtx.xyMoving = false;
+  posholdCtx.xyBraking = false;
+  posholdCtx.xyLockStartMs = 0U;
+  posholdCtx.cmdVxBody = 0.0f;
+  posholdCtx.cmdVyBody = 0.0f;
+  posholdPendingCmd = POSHOLD_CMD_NONE;
+  posholdLatestSample.phase = (uint8_t)POSHOLD_PHASE_ESTOP;
+  posholdLatestSample.reason = (uint8_t)POSHOLD_REASON_PROP_MOTOR_FAULT;
+  portEXIT_CRITICAL(&posholdMux);
+
+  posholdPdcaResetCandidate();
+  posholdLiveSessionTrimValid = false;
+  posholdLiveHoverTicks = 0U;
+  posholdCalibSavePending = false;
 }
 
 void posholdRuntimeGetLatestSample(poshold_log_sample_t *out)
@@ -1093,12 +1153,18 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
           (hoverThrEst > 20000.0f) &&
           (lastCmdThr > 0.0f) &&
           (lastCmdThr <= 0.80f * hoverThrEst);
+      in.highThrustNoLift =
+          (posholdCtx.phase == POSHOLD_PHASE_TAKEOFF) &&
+          (hoverThrEst > 20000.0f) &&
+          (lastCmdThr >= 1.18f * hoverThrEst);
     }
     in.linkAgeMs = linkAgeMs;
 
     const poshold_phase_t prevPhase = posholdCtx.phase;
     posholdStateStep(&posholdCtx, setpoint, state, &in, cmd, nowMs);
-    if (prevPhase == POSHOLD_PHASE_GROUND && posholdCtx.phase == POSHOLD_PHASE_SPINUP) {
+    if (prevPhase == POSHOLD_PHASE_GROUND &&
+        (posholdCtx.phase == POSHOLD_PHASE_SPINUP ||
+         posholdCtx.phase == POSHOLD_PHASE_TAKEOFF)) {
       /* PDCA PLAN: load committed baseline cleanly before every takeoff spinup. */
       posholdPdcaPlanBeforeTakeoff();
     } else if (posholdCtx.phase == POSHOLD_PHASE_ESTOP) {
@@ -1118,7 +1184,9 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
         posholdPdcaPlanBeforeTakeoff();
       }
     }
-    if ((prevPhase == POSHOLD_PHASE_GROUND && posholdCtx.phase == POSHOLD_PHASE_SPINUP) ||
+    if ((prevPhase == POSHOLD_PHASE_GROUND &&
+         (posholdCtx.phase == POSHOLD_PHASE_SPINUP || posholdCtx.armedIdleActive)) ||
+        (posholdCtx.phase == POSHOLD_PHASE_GROUND && posholdCtx.armedIdleActive) ||
         (prevPhase == POSHOLD_PHASE_SPINUP && posholdCtx.phase == POSHOLD_PHASE_TAKEOFF) ||
         (posholdCtx.phase == POSHOLD_PHASE_TAKEOFF && !posholdCtx.xyLocked)) {
       /* Wipe any ground/skid accelerometer XY velocity/position drift until liftoff. */

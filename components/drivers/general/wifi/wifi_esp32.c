@@ -225,7 +225,18 @@ static void web_fill_poshold_ws_telemetry(web_poshold_ws_telemetry_t *pkt,
     pkt->phase = s.phase;
     pkt->reason = s.reason;
     pkt->ridState = remoteIdGetOperationState();
-    pkt->altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive() ? 1U : 0U;
+    {
+        const uint32_t armedIdleRemMs = posholdRuntimeGetArmedIdleRemainMs();
+        if (armedIdleRemMs > 0U)
+        {
+            const uint32_t clampedRem = (armedIdleRemMs > 5000U) ? 5000U : armedIdleRemMs;
+            pkt->altitudeHolding = (uint8_t)(100U + ((clampedRem + 99U) / 100U));
+        }
+        else
+        {
+            pkt->altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive() ? 1U : 0U;
+        }
+    }
     pkt->tofRawStatus = s.tofRawStatus;
     pkt->tofOk = s.tofOk;
     pkt->flowMotion = s.flowMotion;
@@ -467,12 +478,13 @@ static esp_err_t web_telemetry_handler(httpd_req_t *req)
         crtpCommanderRpytGetFlightTelemetry(&relativeHeightM);
     const uint8_t ridState = remoteIdGetOperationState();
     const bool altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive();
+    const uint32_t armedIdleMs = posholdRuntimeGetArmedIdleRemainMs();
     poshold_log_sample_t s = {0};
     posholdRuntimeGetLatestSample(&s);
-    char telemetry[640];
+    char telemetry[688];
     snprintf(telemetry, sizeof(telemetry),
              "{\"battery\":%.3f,\"relativeHeight\":%.3f,"
-             "\"flightMode\":%u,\"altitudeHolding\":%s,\"ridState\":%u,"
+             "\"flightMode\":%u,\"altitudeHolding\":%s,\"armedIdleMs\":%lu,\"ridState\":%u,"
              "\"uptimeMs\":%lu,\"posholdPhase\":%u,\"posholdReason\":%u,"
              "\"posholdTargetX\":%.3f,\"posholdTargetY\":%.3f,\"posholdTargetZ\":%.3f,"
              "\"estX\":%.3f,\"estY\":%.3f,\"estZ\":%.3f,"
@@ -487,7 +499,7 @@ static esp_err_t web_telemetry_handler(httpd_req_t *req)
              "\"linkAgeMs\":%u}",
              (double)finite_or_zero(pmGetBatteryVoltage()), (double)finite_or_zero(relativeHeightM),
              (unsigned int)flightMode, altitudeHolding ? "true" : "false",
-             (unsigned int)ridState,
+             (unsigned long)armedIdleMs, (unsigned int)ridState,
              (unsigned long)s.uptimeMs, (unsigned)s.phase, (unsigned)s.reason,
              (double)finite_or_zero(s.targetX), (double)finite_or_zero(s.targetY), (double)finite_or_zero(s.targetZ),
              (double)finite_or_zero(s.estX), (double)finite_or_zero(s.estY), (double)finite_or_zero(s.estZ),
@@ -634,10 +646,12 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
                 posholdPdcaSetLearningEnabled(cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON);
                 cmdAck = 1U;
             }
-            else if (cmdBuf[3] >= POSHOLD_CMD_TAKEOFF &&
-                     cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP)
+            else if ((cmdBuf[3] >= POSHOLD_CMD_TAKEOFF &&
+                      cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP) ||
+                     cmdBuf[3] == POSHOLD_CMD_ARM_IDLE)
             {
-                if (cmdBuf[3] == POSHOLD_CMD_TAKEOFF &&
+                if ((cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
+                     cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
                     get_flight_mode() == POSHOLD_MODE)
                 {
                     const web_control_packet_t neutral = {
@@ -863,7 +877,7 @@ static esp_err_t web_control_handler(httpd_req_t *req)
             got += (size_t)len;
         }
         if (cmdBuf[0] != 'P' || cmdBuf[1] != 'H' || cmdBuf[2] != 1U ||
-            cmdBuf[3] < POSHOLD_CMD_TAKEOFF || cmdBuf[3] > POSHOLD_CMD_PDCA_LEARN_ON)
+            cmdBuf[3] < POSHOLD_CMD_TAKEOFF || cmdBuf[3] > POSHOLD_CMD_ARM_IDLE)
         {
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid poshold cmd");
             return ESP_FAIL;
@@ -880,7 +894,8 @@ static esp_err_t web_control_handler(httpd_req_t *req)
                             HTTPD_RESP_USE_STRLEN);
             return ESP_OK;
         }
-        if (cmdBuf[3] == POSHOLD_CMD_TAKEOFF &&
+        if ((cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
+             cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
             get_flight_mode() == POSHOLD_MODE)
         {
             const web_control_packet_t neutral = {

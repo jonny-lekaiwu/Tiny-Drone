@@ -72,6 +72,7 @@
 #include "xtensa_math.h"
 #include "static_mem.h"
 #include "crtp_commander.h"
+#include "poshold_state.h"
 
 //#include "lighthouse_calibration.h"
 
@@ -537,9 +538,18 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
         stdX * stdX;
     const float gateX = 4.0f * sqrtf(fmaxf(hphrX, 1e-6f));
     if (fabsf(errX) > gateX) {
-      /* Redescending Cauchy M-estimator gate against dim-light correlation hops & specular glints. */
-      const float exX = (fabsf(errX) - gateX) / gateX;
-      stdX *= (1.0f + 2.0f * exX * exX);
+      const bool convexHuber =
+          (posholdRuntimeGetPhase() != POSHOLD_PHASE_HOVER) || (z_g < 0.32f);
+      if (convexHuber) {
+        /* Convex 4-sigma Huber M-estimator during low-altitude takeoff & landing:
+         * prevents non-convex redescending self-lockout when 1/z flow gain amplifies
+         * real ground-effect lateral drift (202013/202033.csv). */
+        stdX *= (fabsf(errX) / gateX);
+      } else {
+        /* Redescending Cauchy M-estimator gate against dim-light correlation hops & specular glints in hover. */
+        const float exX = (fabsf(errX) - gateX) / gateX;
+        stdX *= (1.0f + 2.0f * exX * exX);
+      }
     }
   }
 
@@ -569,8 +579,14 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
         stdY * stdY;
     const float gateY = 4.0f * sqrtf(fmaxf(hphrY, 1e-6f));
     if (fabsf(errY) > gateY) {
-      const float exY = (fabsf(errY) - gateY) / gateY;
-      stdY *= (1.0f + 2.0f * exY * exY);
+      const bool convexHuber =
+          (posholdRuntimeGetPhase() != POSHOLD_PHASE_HOVER) || (z_g < 0.32f);
+      if (convexHuber) {
+        stdY *= (fabsf(errY) / gateY);
+      } else {
+        const float exY = (fabsf(errY) - gateY) / gateY;
+        stdY *= (1.0f + 2.0f * exY * exY);
+      }
     }
   }
 

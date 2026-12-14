@@ -32,8 +32,9 @@ typedef enum {
   POSHOLD_REASON_MANUAL_LAND     = 10,
   POSHOLD_REASON_LINK_LOST       = 11,
   POSHOLD_REASON_LANDED          = 12,
-  POSHOLD_REASON_TOF_DEAD        = 13,
-  POSHOLD_REASON_TOF_TOO_HIGH    = 14,
+  POSHOLD_REASON_TOF_DEAD         = 13,
+  POSHOLD_REASON_TOF_TOO_HIGH     = 14,
+  POSHOLD_REASON_PROP_MOTOR_FAULT = 15,
 } poshold_reason_t;
 
 typedef enum {
@@ -44,6 +45,7 @@ typedef enum {
   POSHOLD_CMD_CLEAR_ESTOP    = 4,
   POSHOLD_CMD_PDCA_LEARN_OFF = 5,
   POSHOLD_CMD_PDCA_LEARN_ON  = 6,
+  POSHOLD_CMD_ARM_IDLE       = 7,
 } poshold_cmd_t;
 
 typedef struct {
@@ -65,6 +67,7 @@ typedef struct {
   bool     flowMotionFresh; /* PMW3901 motion==0xB0 within 500 ms (diagnostic) */
   uint8_t  flowSqual;       /* PMW3901 surface quality (0 = unknown/legacy caller) */
   bool     thrustDeficitTouchdown; /* collective dropped <=80% hover thrust near floor */
+  bool     highThrustNoLift;       /* collective >=118% hover thrust during takeoff */
   uint32_t linkAgeMs;       /* elapsed ms since last valid control packet */
 } poshold_input_t;
 
@@ -79,6 +82,11 @@ typedef struct {
   uint32_t         xyBrakeCalmStartMs;
   uint32_t         xyLockStartMs;
   uint32_t         pendingTakeoffUntilMs;
+  uint32_t         pendingArmIdleUntilMs;
+  uint32_t         armedIdleStartMs;
+  uint32_t         armedIdleRemainMs;
+  uint32_t         propTestSpinMs;
+  uint32_t         highThrustNoLiftStartMs;
 
   float            groundZ;
   float            takeoffTargetZ;
@@ -97,6 +105,8 @@ typedef struct {
   bool             touchdownSpoolActive;
   bool             landingVelModeLatch;
   bool             spinupActive;
+  bool             armedIdleActive;
+  bool             propTestActive;
 } poshold_state_t;
 
 typedef struct {
@@ -169,6 +179,8 @@ bool posholdRuntimeIsXYMovingOrBraking(void);
 poshold_phase_t posholdRuntimeGetPhase(void);
 poshold_reason_t posholdRuntimeGetReason(void);
 float posholdRuntimeGetTargetZ(void);
+uint32_t posholdRuntimeGetArmedIdleRemainMs(void);
+void posholdRuntimeReportPropMotorFault(void);
 void posholdRuntimeGetLatestSample(poshold_log_sample_t *out);
 uint32_t posholdRuntimeGetRingLogCount(void);
 bool posholdRuntimeGetRingLogEntry(uint32_t indexFromOldest, poshold_log_sample_t *out);

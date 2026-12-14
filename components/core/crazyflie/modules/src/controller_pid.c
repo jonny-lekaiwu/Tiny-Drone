@@ -73,6 +73,15 @@ static float posholdAttSubStepPitch = 0.0f;
 static uint8_t posholdAttSubTicksLeft = 0U;
 static float posholdLiftoffGndRollDeg = 0.0f;
 static float posholdLiftoffGndPitchDeg = 0.0f;
+static bool posholdPreSpinValid = false;
+static float posholdPreSpinRollDeg = 0.0f;
+static float posholdPreSpinPitchDeg = 0.0f;
+static float posholdPreSpinYawDeg = 0.0f;
+static float posholdFaultGyroRollLpf = 0.0f;
+static float posholdFaultGyroPitchLpf = 0.0f;
+static float posholdFaultGyroYawLpf = 0.0f;
+static uint8_t posholdFaultTiltTicks = 0U;
+static uint8_t posholdFaultYawTicks = 0U;
 
 static void posholdEnsureHoverTrimInit(void)
 {
@@ -271,6 +280,9 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     posholdYawClampedLastStep = 0;
     posholdAttInterpValid = false;
     posholdAttSubTicksLeft = 0U;
+    posholdPreSpinValid = false;
+    posholdFaultTiltTicks = 0U;
+    posholdFaultYawTicks = 0U;
   }
 
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, tick)) {
@@ -336,6 +348,93 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     // Switch between manual and automatic position control
     if (setpoint->mode.z == modeDisable) {
       actuatorThrust = setpoint->thrust;
+    }
+    if (get_flight_mode() == POSHOLD_MODE) {
+      const poshold_phase_t phPhaseNow = posholdRuntimeGetPhase();
+      if (phPhaseNow == POSHOLD_PHASE_ESTOP) {
+        actuatorThrust = 0.0f;
+      } else if (phPhaseNow == POSHOLD_PHASE_GROUND && actuatorThrust <= 0.0f) {
+        if (isfinite(state->attitude.roll) && isfinite(state->attitude.pitch) &&
+            isfinite(state->attitude.yaw)) {
+          posholdPreSpinRollDeg = state->attitude.roll;
+          posholdPreSpinPitchDeg = state->attitude.pitch;
+          posholdPreSpinYawDeg = state->attitude.yaw;
+          posholdPreSpinValid = true;
+        }
+        posholdFaultGyroRollLpf = 0.0f;
+        posholdFaultGyroPitchLpf = 0.0f;
+        posholdFaultGyroYawLpf = 0.0f;
+        posholdFaultTiltTicks = 0U;
+        posholdFaultYawTicks = 0U;
+      } else if ((phPhaseNow == POSHOLD_PHASE_GROUND ||
+                  phPhaseNow == POSHOLD_PHASE_SPINUP ||
+                  (phPhaseNow == POSHOLD_PHASE_TAKEOFF && state->position.z < 0.25f)) &&
+                 actuatorThrust > 4000.0f) {
+        if (!posholdPreSpinValid &&
+            isfinite(state->attitude.roll) && isfinite(state->attitude.pitch) &&
+            isfinite(state->attitude.yaw)) {
+          posholdPreSpinRollDeg = state->attitude.roll;
+          posholdPreSpinPitchDeg = state->attitude.pitch;
+          posholdPreSpinYawDeg = state->attitude.yaw;
+          posholdPreSpinValid = true;
+        }
+        const float lpfAlpha = 0.20f;
+        const float gxRaw = isfinite(sensors->gyro.x) ? sensors->gyro.x : 0.0f;
+        const float gyRaw = isfinite(sensors->gyro.y) ? (-sensors->gyro.y) : 0.0f;
+        const float gzRaw = isfinite(sensors->gyro.z) ? sensors->gyro.z : 0.0f;
+        posholdFaultGyroRollLpf += lpfAlpha * (gxRaw - posholdFaultGyroRollLpf);
+        posholdFaultGyroPitchLpf += lpfAlpha * (gyRaw - posholdFaultGyroPitchLpf);
+        posholdFaultGyroYawLpf += lpfAlpha * (gzRaw - posholdFaultGyroYawLpf);
+
+        if (posholdPreSpinValid && state->position.z < 0.035f &&
+            isfinite(state->attitude.roll) && isfinite(state->attitude.pitch) &&
+            isfinite(state->attitude.yaw)) {
+          const float dRoll = state->attitude.roll - posholdPreSpinRollDeg;
+          const float dPitch = state->attitude.pitch - posholdPreSpinPitchDeg;
+          const float dYaw = capAngle(state->attitude.yaw - posholdPreSpinYawDeg);
+
+          const bool fastOutwardFlip =
+              (fabsf(dRoll) > 11.5f && (dRoll * posholdFaultGyroRollLpf) > (11.5f * 95.0f)) ||
+              (fabsf(dPitch) > 11.5f && (dPitch * posholdFaultGyroPitchLpf) > (11.5f * 95.0f));
+
+          if (fabsf(dRoll) > 16.5f || fabsf(dPitch) > 16.5f) {
+            if (posholdFaultTiltTicks < 255U) posholdFaultTiltTicks++;
+          } else {
+            posholdFaultTiltTicks = 0U;
+          }
+
+          if (fabsf(dYaw) > 35.0f && fabsf(posholdFaultGyroYawLpf) > 135.0f) {
+            if (posholdFaultYawTicks < 255U) posholdFaultYawTicks++;
+          } else {
+            posholdFaultYawTicks = 0U;
+          }
+
+          if (fastOutwardFlip || posholdFaultTiltTicks >= 6U || posholdFaultYawTicks >= 15U) {
+            posholdRuntimeReportPropMotorFault();
+            posholdFaultTiltTicks = 0U;
+            posholdFaultYawTicks = 0U;
+            actuatorThrust = 0.0f;
+            control->thrust = 0;
+            control->roll = 0;
+            control->pitch = 0;
+            control->yaw = 0;
+            cmd_thrust = 0;
+            cmd_roll = 0;
+            cmd_pitch = 0;
+            cmd_yaw = 0;
+            attitudeControllerResetAllPID();
+            positionControllerResetAllPID();
+            attitudeDesired.yaw = state->attitude.yaw;
+            return;
+          }
+        } else {
+          posholdFaultTiltTicks = 0U;
+          posholdFaultYawTicks = 0U;
+        }
+      } else {
+        posholdFaultTiltTicks = 0U;
+        posholdFaultYawTicks = 0U;
+      }
     }
     if (setpoint->mode.x == modeDisable || setpoint->mode.y == modeDisable) {
       posholdAttInterpValid = false;
@@ -464,14 +563,14 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                !posholdRuntimeIsSpinupActive()) {
       const bool liftoffCaptureZone =
           posholdRuntimeIsTakeoffActive() &&
-          (state->position.z < 0.14f) &&
-          (actuatorThrust >= 0.76f * posholdHoverThrNow || state->position.z >= 0.016f);
+          (state->position.z < 0.22f) &&
+          (actuatorThrust >= 0.75f * posholdHoverThrNow || state->position.z >= 0.015f);
       if (posholdNearFloorLandGuard) {
         pidRollRate.integ = savedPosholdRollInteg;
         pidPitchRate.integ = savedPosholdPitchInteg;
         pidYawRate.integ = savedPosholdYawInteg;
       } else {
-        const float rpFactor = liftoffCaptureZone ? 1.35f : 1.0f;
+        const float rpFactor = liftoffCaptureZone ? 2.10f : 1.0f;
         pidRollRate.integ = constrain(
             savedPosholdRollInteg + pidRollRate.error * (rpFactor / posholdThrRatio) * ATTITUDE_UPDATE_DT,
             -pidRollRate.iLimit, pidRollRate.iLimit);
@@ -604,13 +703,13 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         control->yaw = (int16_t)((float)control->yaw * scale);
       }
 
-      /* Continuously refine live CG & yaw torque trim in calm, low-rotation flight (>18cm)
+      /* Continuously refine live CG & yaw torque trim in calm, low-rotation free-air flight (>24cm)
        * for near-floor touchdown protection, same-session takeoffs, and optional PDCA export. */
       if (setpoint->mode.x == modeAbs && setpoint->mode.y == modeAbs &&
           setpoint->mode.z != modeDisable &&
-          (!posholdRuntimeIsLandingProtectionActive() || state->position.z > 0.18f) &&
+          (!posholdRuntimeIsLandingProtectionActive() || state->position.z > 0.24f) &&
           !posholdRuntimeIsXYMovingOrBraking() &&
-          state->position.z > 0.18f &&
+          state->position.z > 0.24f &&
           fabsf(state->velocity.x) < 0.09f && fabsf(state->velocity.y) < 0.09f &&
           fabsf(state->velocity.z) < 0.12f &&
           fabsf(state->attitude.roll) < 2.8f && fabsf(state->attitude.pitch) < 2.8f &&
@@ -658,16 +757,35 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     control->thrust = actuatorThrust;
   }
 
+  if (get_flight_mode() == POSHOLD_MODE &&
+      posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP)
+  {
+    actuatorThrust = 0.0f;
+    control->thrust = 0;
+  }
+
   if (get_flight_mode() == POSHOLD_MODE && posholdRuntimeIsSpinupActive() &&
       control->thrust > 0)
   {
+    int16_t spinYawCmd = 0;
+    if (actuatorThrust >= 7000.0f && posholdPreSpinValid &&
+        isfinite(state->attitude.yaw) && isfinite(sensors->gyro.z)) {
+      const float spinScale =
+          constrain((actuatorThrust - 7000.0f) / 7000.0f, 0.0f, 1.0f);
+      const float spinYawRateDes =
+          constrain(4.5f * capAngle(posholdPreSpinYawDeg - state->attitude.yaw),
+                    -40.0f, 40.0f);
+      const float spinYawRaw =
+          155.0f * (sensors->gyro.z - spinYawRateDes) * spinScale;
+      spinYawCmd = (int16_t)constrain(spinYawRaw, -7000.0f, 7000.0f);
+    }
     control->roll = 0;
     control->pitch = 0;
-    control->yaw = 0;
+    control->yaw = spinYawCmd;
     cmd_thrust = control->thrust;
     cmd_roll = 0;
     cmd_pitch = 0;
-    cmd_yaw = 0;
+    cmd_yaw = spinYawCmd;
     attitudeControllerResetAllPID();
     positionControllerResetAllPID();
     attitudeDesired.yaw = state->attitude.yaw;
