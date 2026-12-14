@@ -62,7 +62,7 @@
       background: radial-gradient(circle at center, #28313a, #101317 68%);
       color: #8e99a5;
     }
-    #video img {
+    #video img, #video canvas {
       display: block;
       width: 320px;
       height: 240px;
@@ -746,6 +746,10 @@
     let wsVideoFrame = null;
     let wsVideoReceived = 0;
     let wsVideoImage = null;
+    let wsVideoCanvas = null;
+    let wsVideoCtx = null;
+    let queuedVideoBitmap = null;
+    let videoRafId = 0;
     let lastVideoPacketAt = 0;
     let desiredConnected = false;
     let cameraAvailable = false;
@@ -1281,7 +1285,7 @@
 
     async function pollBattery() {
       if (!desiredConnected || batteryPollInFlight) return;
-      if (isAssistedMode() && (Date.now() - lastWsTelemetryAt) < 1200) {
+      if ((Date.now() - lastWsTelemetryAt) < 1500) {
         return;
       }
       batteryPollInFlight = true;
@@ -1358,10 +1362,11 @@
         'checked', cameraFlipHorizontal.checked);
       cameraFlipVertical.closest('.flip-option').classList.toggle(
         'checked', cameraFlipVertical.checked);
-      if (!wsVideoImage) return;
       const scaleX = enabled && cameraFlipHorizontal.checked ? -1 : 1;
       const scaleY = enabled && cameraFlipVertical.checked ? -1 : 1;
-      wsVideoImage.style.transform = `scale(${scaleX},${scaleY})`;
+      const xform = `scale(${scaleX},${scaleY})`;
+      if (wsVideoCanvas) wsVideoCanvas.style.transform = xform;
+      if (wsVideoImage) wsVideoImage.style.transform = xform;
     }
 
     function syncOrientationUi() {
@@ -1697,10 +1702,57 @@
       }
     }
 
+    function presentQueuedVideoBitmap() {
+      videoRafId = 0;
+      if (!desiredConnected) {
+        if (queuedVideoBitmap) {
+          queuedVideoBitmap.close();
+          queuedVideoBitmap = null;
+        }
+        return;
+      }
+      const bmp = queuedVideoBitmap;
+      if (!bmp) return;
+      queuedVideoBitmap = null;
+      if (!wsVideoCanvas || !wsVideoCanvas.isConnected) {
+        wsVideoImage = null;
+        wsVideoCanvas = document.createElement('canvas');
+        wsVideoCanvas.width = bmp.width || 320;
+        wsVideoCanvas.height = bmp.height || 240;
+        wsVideoCtx = wsVideoCanvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+                     wsVideoCanvas.getContext('2d');
+        applyCameraFlip();
+        document.getElementById('video').replaceChildren(wsVideoCanvas);
+      } else if (bmp.width && bmp.height &&
+                 (wsVideoCanvas.width !== bmp.width || wsVideoCanvas.height !== bmp.height)) {
+        wsVideoCanvas.width = bmp.width;
+        wsVideoCanvas.height = bmp.height;
+      }
+      if (wsVideoCtx) {
+        wsVideoCtx.drawImage(bmp, 0, 0, wsVideoCanvas.width, wsVideoCanvas.height);
+      }
+      bmp.close();
+      lastRenderedFrameAt = performance.now();
+      displayedFrameCount++;
+    }
+
+    function scheduleVideoBitmapRender(bitmap) {
+      if (!desiredConnected || !bitmap) {
+        if (bitmap && bitmap.close) bitmap.close();
+        return;
+      }
+      if (queuedVideoBitmap) {
+        queuedVideoBitmap.close();
+      }
+      queuedVideoBitmap = bitmap;
+      if (!videoRafId) {
+        videoRafId = requestAnimationFrame(presentQueuedVideoBitmap);
+      }
+    }
+
     function renderVideoFrame(frameBytes) {
       if (!desiredConnected) return;
-      /* JPEG decoding is single-flight. While one image is decoding, replace
-       * the pending frame so the browser never works through an old backlog. */
+      /* Fallback path when Worker createImageBitmap is unavailable. */
       pendingVideoFrame = frameBytes;
       if (videoDecodeBusy) return;
       decodeLatestVideoFrame();
@@ -1857,11 +1909,14 @@
         const MAX_CONGESTION_MS = 250;
         const PH_PING = new Uint8Array([0x50, 0x48, 0x01, 0x00]);
 
+        let idlePingTick = 0;
         function sendPosHoldPing() {
           if (!desired || !socket || socket.readyState !== WebSocket.OPEN) return;
           if (active && latest) return;
-          const withinBootProbe = flightMode === 0 && (Date.now() - connectedAt) < 8000;
-          if (flightMode !== 1 && flightMode !== 2 && !withinBootProbe) return;
+          idlePingTick = (idlePingTick + 1) | 0;
+          if (flightMode === 0 && (Date.now() - connectedAt) >= 8000 && (idlePingTick % 3) !== 0) {
+            return;
+          }
           if (socket.bufferedAmount <= MAX_BUFFERED_BYTES) {
             socket.send(PH_PING);
           }
@@ -1989,7 +2044,13 @@
       if (!videoWorker) {
         const source = `
           const MAGIC = 0x44575654;
+          const VACK_MAGIC = 0x4B434156;
           const HEADER_SIZE = 34;
+          const HAS_BITMAP = typeof createImageBitmap === 'function';
+          const vackBuffer = new ArrayBuffer(8);
+          const vackView = new DataView(vackBuffer);
+          vackView.setUint32(0, VACK_MAGIC, true);
+
           let socket = null;
           let desired = false;
           let endpoint = '';
@@ -1997,11 +2058,56 @@
           let frameId = -1;
           let frame = null;
           let received = 0;
+          let decoding = false;
+          let pendingJpeg = null;
 
           function resetFrame() {
             frameId = -1;
             frame = null;
             received = 0;
+            pendingJpeg = null;
+          }
+
+          function sendVack(seqId) {
+            if (socket && socket.readyState === WebSocket.OPEN &&
+                socket.bufferedAmount <= 512) {
+              vackView.setUint32(4, seqId >>> 0, true);
+              socket.send(vackBuffer);
+            }
+          }
+
+          function pumpBitmapDecode() {
+            if (decoding || !pendingJpeg || !desired) return;
+            const jpegView = pendingJpeg;
+            pendingJpeg = null;
+            decoding = true;
+            createImageBitmap(new Blob([jpegView], { type: 'image/jpeg' }))
+              .then(bitmap => {
+                decoding = false;
+                if (!desired) {
+                  bitmap.close();
+                  return;
+                }
+                postMessage({ type: 'bitmap', bitmap }, [bitmap]);
+                if (pendingJpeg) pumpBitmapDecode();
+              })
+              .catch(() => {
+                decoding = false;
+                if (pendingJpeg) pumpBitmapDecode();
+              });
+          }
+
+          function deliverCompleteJpeg(seqId, jpegView, ownedBuffer) {
+            sendVack(seqId);
+            if (HAS_BITMAP) {
+              pendingJpeg = jpegView;
+              pumpBitmapDecode();
+            } else if (ownedBuffer) {
+              postMessage({ type: 'frame', data: ownedBuffer }, [ownedBuffer]);
+            } else {
+              const copy = jpegView.slice().buffer;
+              postMessage({ type: 'frame', data: copy }, [copy]);
+            }
           }
 
           function handlePacket(data) {
@@ -2015,6 +2121,16 @@
             const length = view.getUint16(32, true);
             if (!length || offset + length > total ||
                 HEADER_SIZE + length > bytes.length) return;
+
+            /* Fast path: single whole-frame binary WS message (zero reassembly copy). */
+            if (offset === 0 && length === total) {
+              frameId = -1;
+              frame = null;
+              received = 0;
+              deliverCompleteJpeg(nextId, bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), null);
+              return;
+            }
+
             if (nextId !== frameId || offset === 0) {
               frameId = nextId;
               frame = new Uint8Array(total);
@@ -2024,10 +2140,10 @@
             frame.set(bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), offset);
             received += length;
             if (received === frame.length) {
-              const completed = frame.buffer;
+              const completed = frame;
               frame = null;
               received = 0;
-              postMessage({ type: 'frame', data: completed }, [completed]);
+              deliverCompleteJpeg(nextId, completed, completed.buffer);
             }
           }
 
@@ -2050,7 +2166,7 @@
               if (!desired) return;
               postMessage({ type: 'close' });
               clearTimeout(reconnectTimer);
-              reconnectTimer = setTimeout(connect, 300);
+              reconnectTimer = setTimeout(connect, 150);
             };
           }
 
@@ -2072,7 +2188,10 @@
         videoWorker = new Worker(URL.createObjectURL(
           new Blob([source], { type: 'text/javascript' })));
         videoWorker.onmessage = event => {
-          if (event.data.type === 'frame') {
+          if (event.data.type === 'bitmap') {
+            lastVideoPacketAt = Date.now();
+            scheduleVideoBitmapRender(event.data.bitmap);
+          } else if (event.data.type === 'frame') {
             lastVideoPacketAt = Date.now();
             renderVideoFrame(new Uint8Array(event.data.data));
           } else if (event.data.type === 'open') {
@@ -2362,12 +2481,22 @@
       resetDisplayedFps(false);
       if (controlWorker) controlWorker.postMessage({ type: 'stop' });
       if (videoWorker) videoWorker.postMessage({ type: 'stop' });
+      if (videoRafId) {
+        cancelAnimationFrame(videoRafId);
+        videoRafId = 0;
+      }
+      if (queuedVideoBitmap) {
+        queuedVideoBitmap.close();
+        queuedVideoBitmap = null;
+      }
       const videoImage = document.querySelector('#video img');
       if (videoImage) videoImage.src = '';
       controlConnected = false;
       wsVideoFrame = null;
       wsVideoReceived = 0;
       wsVideoImage = null;
+      wsVideoCanvas = null;
+      wsVideoCtx = null;
       pendingVideoFrame = null;
       videoDecodeBusy = false;
       if (activeVideoUrl) URL.revokeObjectURL(activeVideoUrl);

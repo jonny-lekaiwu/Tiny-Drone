@@ -34,14 +34,10 @@
 #include <rom/ets_sys.h>   
 #include "web_ota.h"
 #include "esp_ota_ops.h"
-#include "esp_http_client.h"
-#include "esp_https_ota.h" 
-#include "esp_netif.h"
-#include "lwip/netdb.h"
-#include "lwip/dns.h" 
+#include "esp_netif.h" 
 
  
-static char buffer[WEB_BUFSIZE] = {0}; 
+/* Allocate the 4 KB OTA receive buffer on demand only during /up_fw uploads. */
  
 static esp_err_t get_handler(httpd_req_t *req)
 {      
@@ -133,7 +129,14 @@ static void delayed_restart_task(void *arg)
  
 static esp_err_t ota_data_post_handler(httpd_req_t *req)
 {
-    char *buf = buffer;
+    char fallback_buf[512];
+    int buf_cap = WEB_BUFSIZE;
+    char *heap_buf = (char *)malloc(WEB_BUFSIZE);
+    char *buf = (heap_buf != NULL) ? heap_buf : fallback_buf;
+    if (heap_buf == NULL)
+    {
+        buf_cap = (int)sizeof(fallback_buf);
+    }
     int total_len = req->content_len;
     int remaining_len = req->content_len;
     int received_len = 0;
@@ -142,12 +145,12 @@ static esp_err_t ota_data_post_handler(httpd_req_t *req)
  
     const esp_partition_t *update_partition = _get_ota_update_partition();
    
-    if (update_partition->size < total_len) 
+    if (!update_partition || (int)update_partition->size < total_len) 
     {
         goto err_handler;
     }
  
-    memset(buf, 0x0, WEB_BUFSIZE);
+    memset(buf, 0x0, (size_t)buf_cap);
       
     err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle);
     if (err != ESP_OK) 
@@ -157,7 +160,7 @@ static esp_err_t ota_data_post_handler(httpd_req_t *req)
     
     while (remaining_len > 0) 
     {
-        received_len = httpd_req_recv(req, buf, WEB_MIN(remaining_len, WEB_BUFSIZE));
+        received_len = httpd_req_recv(req, buf, WEB_MIN(remaining_len, buf_cap));
         if (received_len <= 0) 
         {
             if (received_len == HTTPD_SOCK_ERR_TIMEOUT) 
@@ -183,6 +186,12 @@ static esp_err_t ota_data_post_handler(httpd_req_t *req)
     if (err != ESP_OK) {
         goto err_handler;
     }
+
+    if (heap_buf != NULL)
+    {
+        free(heap_buf);
+        heap_buf = NULL;
+    }
  
     char response_res[32]={0};
 
@@ -198,7 +207,12 @@ static esp_err_t ota_data_post_handler(httpd_req_t *req)
 
     return ESP_OK;
 
-err_handler:  
+err_handler:
+    if (heap_buf != NULL)
+    {
+        free(heap_buf);
+        heap_buf = NULL;
+    }
     web_response(req, HTTPD_500, NULL); 
     
     return ESP_FAIL;
@@ -255,7 +269,9 @@ static httpd_handle_t _httpd_start(void)
      * lwIP socket budget.
      */
     config.max_open_sockets = 4;
-     
+#if !CONFIG_FREERTOS_UNICORE
+    config.core_id = 0;
+#endif
     config.lru_purge_enable = true; 
 
     if (httpd_start(&hd, &config) == ESP_OK) 

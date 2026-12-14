@@ -52,6 +52,7 @@
 #else
 #define CAM_TASK_STACK             (4*1024)
 #endif
+#define CAM_TASK_STACK_DRAM_JPEG   (2560)
 
 static const char *TAG = "cam_hal";
 static cam_obj_t *cam_obj = NULL;
@@ -586,6 +587,12 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
     if(cam_obj->jpeg_mode){
 #ifdef CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO
         cam_obj->recv_size = cam_obj->width * cam_obj->height / 5;
+        if (!cam_obj->psram_mode && cam_obj->width == 320 &&
+            cam_obj->height == 240 && cam_obj->recv_size > 11264) {
+            /* Right-size non-PSRAM QVGA JPEG framebuffer to 11 KB (typical q=16
+             * QVGA JPEG is 4.5-6.8 KB), freeing 4 KB per framebuffer in DRAM. */
+            cam_obj->recv_size = 11264;
+        }
 #else
         cam_obj->recv_size = CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE;
 #endif
@@ -615,14 +622,15 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
     ret = ll_cam_init_isr(cam_obj);
     CAM_CHECK_GOTO(ret == ESP_OK, "cam intr alloc failed", err);
 
-#define CONFIG_CAMERA_CORE1 0
-
-#if CONFIG_CAMERA_CORE0
-    xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, 0);
-#elif CONFIG_CAMERA_CORE1
-    xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, 7, &cam_obj->task_handle, 1);
+    const uint32_t camTaskStack = (!cam_obj->psram_mode && cam_obj->jpeg_mode)
+                                      ? CAM_TASK_STACK_DRAM_JPEG
+                                      : CAM_TASK_STACK;
+#if !CONFIG_FREERTOS_UNICORE
+    /* Pin cam_task strictly to Core 0 alongside lwIP & Wi-Fi so GDMA frame
+     * copies never preempt Core 1 1 kHz flight-control tasks. */
+    xTaskCreatePinnedToCore(cam_task, "cam_task", camTaskStack, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, 0);
 #else
-    xTaskCreate(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle);
+    xTaskCreate(cam_task, "cam_task", camTaskStack, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle);
 #endif
 
     ESP_LOGI(TAG, "cam config ok");

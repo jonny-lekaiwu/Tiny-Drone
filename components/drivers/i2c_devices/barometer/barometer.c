@@ -116,15 +116,18 @@ static bool initProfile(barometer_t *dev, I2C_Dev *bus, uint8_t address,
     temperatureSource = source & 0x80U;
   }
 
-  /* Pressure and temperature at 16 Hz with 16x oversampling. This leaves
-   * enough time for both conversions to complete before the next cycle. */
-  const uint8_t rate16Osr16 = (4U << 4) | 4U;
-  if (!i2cdevWriteByte(bus, address, BAROMETER_REG_PRS_CFG, rate16Osr16)) {
+  /* Pressure at 16 Hz / 16x OSR (27.6 ms, 44.2% duty) + Temperature at
+   * 4 Hz / 16x OSR (27.6 ms, 11.0% duty) => 55.2% total ADC duty cycle
+   * (down from 88.3%), preventing conversion overlap while retaining full
+   * 16x oversampling precision and identical compensation scale factors. */
+  const uint8_t prsRate16Osr16 = (4U << 4) | 4U;
+  const uint8_t tmpRate4Osr16  = (2U << 4) | 4U;
+  if (!i2cdevWriteByte(bus, address, BAROMETER_REG_PRS_CFG, prsRate16Osr16)) {
     ESP_LOGW(TAG, "init %s profile: pressure configuration write failed", profileName);
     return false;
   }
   if (!i2cdevWriteByte(bus, address, BAROMETER_REG_TMP_CFG,
-                       temperatureSource | rate16Osr16)) {
+                       temperatureSource | tmpRate4Osr16)) {
     ESP_LOGW(TAG, "init %s profile: temperature configuration write failed", profileName);
     return false;
   }
@@ -138,7 +141,7 @@ static bool initProfile(barometer_t *dev, I2C_Dev *bus, uint8_t address,
   }
   dev->pressureScale = 253952.0f;
   dev->temperatureScale = 253952.0f;
-  if (!waitMask(dev, BAROMETER_READY_PRESSURE | BAROMETER_READY_TEMP, 150)) {
+  if (!waitMask(dev, BAROMETER_READY_PRESSURE | BAROMETER_READY_TEMP, 350)) {
     ESP_LOGW(TAG, "init %s profile: first pressure/temperature ready timeout", profileName);
     return false;
   }
@@ -162,7 +165,7 @@ bool barometerInit(barometer_t *dev, I2C_Dev *bus, uint8_t address, uint8_t *pro
     /* The validation read clears the data-ready flags. Wait for the next
      * complete sample so the caller's first read cannot be misclassified as
      * an initialization failure. */
-    if (!waitMask(dev, BAROMETER_READY_PRESSURE | BAROMETER_READY_TEMP, 150)) {
+    if (!waitMask(dev, BAROMETER_READY_PRESSURE, 150)) {
       ESP_LOGW(TAG, "init native profile: next sample ready timeout after validation");
       return false;
     }
@@ -175,7 +178,7 @@ bool barometerInit(barometer_t *dev, I2C_Dev *bus, uint8_t address, uint8_t *pro
 
   if (initProfile(dev, bus, address, productId, true) &&
       barometerRead(dev, &pressurePa, &temperatureC)) {
-    if (!waitMask(dev, BAROMETER_READY_PRESSURE | BAROMETER_READY_TEMP, 150)) {
+    if (!waitMask(dev, BAROMETER_READY_PRESSURE, 150)) {
       ESP_LOGW(TAG, "init compatibility profile: next sample ready timeout after validation");
       return false;
     }
@@ -201,6 +204,12 @@ bool barometerRead(barometer_t *dev, float *pressurePa, float *temperatureC)
     return false;
   }
 
+  static TickType_t lastPressureReadyTick = 0;
+  const TickType_t nowTick = xTaskGetTickCount();
+  if (lastPressureReadyTick == 0) {
+    lastPressureReadyTick = nowTick;
+  }
+
   uint8_t status = 0;
   if (!i2cdevReadByte(dev->bus, dev->address, BAROMETER_REG_MEAS_CFG, &status)) {
     if (shouldLogReadFailure()) {
@@ -209,19 +218,24 @@ bool barometerRead(barometer_t *dev, float *pressurePa, float *temperatureC)
     return false;
   }
 
-  const uint8_t readyMask = BAROMETER_READY_PRESSURE | BAROMETER_READY_TEMP;
-  if ((status & readyMask) != readyMask) {
-    if (shouldLogReadFailure()) {
+  /* sensorsTask intentionally polls slightly ahead of the 62.5 ms (16 Hz)
+   * conversion boundary (58 ms + 15 ms retry, and 5 ms during startup).
+   * TMP_B2..B0 latches the latest 16x background temperature continuously, so
+   * accept every fresh PRS_RDY sample and return silently on routine early
+   * polls—logging a warning only if PRS_RDY stalls for >= 500 ms. */
+  if ((status & BAROMETER_READY_PRESSURE) == 0U) {
+    if ((nowTick - lastPressureReadyTick) >= pdMS_TO_TICKS(500) &&
+        shouldLogReadFailure()) {
       ESP_LOGW(TAG,
-               "data not ready: MEAS_CFG=0x%02X PRS_RDY=%u TMP_RDY=%u SENSOR_RDY=%u COEF_RDY=%u",
+               "pressure conversion stalled (%lu ms): MEAS_CFG=0x%02X SENSOR_RDY=%u COEF_RDY=%u",
+               (unsigned long)((nowTick - lastPressureReadyTick) * portTICK_PERIOD_MS),
                status,
-               (status & BAROMETER_READY_PRESSURE) != 0,
-               (status & BAROMETER_READY_TEMP) != 0,
                (status & BAROMETER_READY_SENSOR) != 0,
                (status & BAROMETER_READY_COEF) != 0);
     }
     return false;
   }
+  lastPressureReadyTick = nowTick;
 
   uint8_t raw[6];
   if (!i2cdevReadReg8(dev->bus, dev->address, BAROMETER_REG_PRS_B2, sizeof(raw), raw)) {

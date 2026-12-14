@@ -163,12 +163,17 @@ static int set_window(sensor_t *sensor, ov2640_sensor_mode_t mode, int offset_x,
         c.clk_div = 0;
         c.pclk_auto = 0;
         c.pclk_div = 8;
-        if(mode == OV2640_MODE_UXGA) {
+        if (mode == OV2640_MODE_CIF &&
+            sensor->xclk_freq_hz > 0 &&
+            sensor->xclk_freq_hz <= 14000000) {
+            /* With 13.333 MHz XCLK (160 MHz / 12 exact integer divider),
+             * clk_2x=1 drives the internal timing generator at 26.67 MHz
+             * (within OV2640's 27 MHz max datasheet spec), delivering ~37.5 FPS
+             * hardware VSYNC cadence for smooth 30+ FPS QVGA streaming. */
+            c.clk_2x = 1;
+        } else if(mode == OV2640_MODE_UXGA) {
             c.pclk_div = 12;
         }
-        // if (sensor->xclk_freq_hz == 16000000) {
-        //     c.pclk_div = c.pclk_div / 2;
-        // }
     } else {
 #if CONFIG_IDF_TARGET_ESP32
         c.clk_2x = 0;

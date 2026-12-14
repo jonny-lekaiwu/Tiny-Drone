@@ -543,7 +543,9 @@ bool ll_cam_dma_sizes(cam_obj_t *cam)
             cam->dma_half_buffer_cnt = cam->dma_buffer_size / cam->dma_half_buffer_size;
             cam->dma_node_buffer_size = cam->dma_half_buffer_size;
         } else {
-            cam->dma_half_buffer_cnt = 16;
+            /* Non-PSRAM JPEG mode: 8 x 1 KB circular GDMA ring provides >2 ms ISR
+             * buffering for QVGA JPEG while freeing 8 KB of DMA-capable internal SRAM. */
+            cam->dma_half_buffer_cnt = 8;
             cam->dma_buffer_size = cam->dma_half_buffer_cnt * 1024;
             cam->dma_half_buffer_size = cam->dma_buffer_size / cam->dma_half_buffer_cnt;
             cam->dma_node_buffer_size = cam->dma_half_buffer_size;
