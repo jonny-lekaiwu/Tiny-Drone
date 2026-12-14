@@ -85,6 +85,64 @@ bool sensfusion6Test(void)
   return isInit;
 }
 
+void sensfusion6ResetCalibration(void)
+{
+#ifndef MADWICK_QUATERNION_IMU
+  integralFBx = 0.0f;
+  integralFBy = 0.0f;
+  integralFBz = 0.0f;
+#endif
+  isCalibrated = false;
+}
+
+void sensfusion6AlignToGravity(float ax, float ay, float az)
+{
+  const float normSq = ax * ax + ay * ay + az * az;
+  if (!isfinite(normSq) || normSq < (0.70f * 0.70f) || normSq > (1.30f * 1.30f)) {
+    return;
+  }
+  const float norm = sqrtf(normSq);
+  const float nx = ax / norm;
+  const float ny = ay / norm;
+  const float nz = az / norm;
+  const float yawRad = atan2f(2.0f * (qw * qz + qx * qy),
+                              qw * qw + qx * qx - qy * qy - qz * qz);
+  const float rollRad = atan2f(ny, nz);
+  const float pitchRad = asinf(fminf(1.0f, fmaxf(-1.0f, -nx)));
+  const float cr = cosf(0.5f * rollRad), sr = sinf(0.5f * rollRad);
+  const float cp = cosf(0.5f * pitchRad), sp = sinf(0.5f * pitchRad);
+  const float cy = cosf(0.5f * yawRad), sy = sinf(0.5f * yawRad);
+  qw = cr * cp * cy + sr * sp * sy;
+  qx = sr * cp * cy - cr * sp * sy;
+  qy = cr * sp * cy + sr * cp * sy;
+  qz = cr * cp * sy - sr * sp * cy;
+#ifndef MADWICK_QUATERNION_IMU
+  integralFBx = 0.0f;
+  integralFBy = 0.0f;
+  integralFBz = 0.0f;
+#endif
+  estimatedGravityDirection(&gravX, &gravY, &gravZ);
+  baseZacc = sensfusion6GetAccZ(ax, ay, az);
+  isCalibrated = true;
+}
+
+void sensfusion6RefineStationaryGround(float ax, float ay, float az, float alpha)
+{
+  if (!isCalibrated) {
+    estimatedGravityDirection(&gravX, &gravY, &gravZ);
+    const float zAcc = sensfusion6GetAccZ(ax, ay, az);
+    if (isfinite(zAcc) && zAcc > 0.85f && zAcc < 1.15f) {
+      baseZacc = zAcc;
+      isCalibrated = true;
+    }
+    return;
+  }
+  const float zAcc = sensfusion6GetAccZ(ax, ay, az);
+  if (isfinite(zAcc) && zAcc > 0.85f && zAcc < 1.15f && alpha > 0.0f && alpha <= 1.0f) {
+    baseZacc += alpha * (zAcc - baseZacc);
+  }
+}
+
 void sensfusion6UpdateQ(float gx, float gy, float gz, float ax, float ay, float az, float dt)
 {
   sensfusion6UpdateQImpl(gx, gy, gz, ax, ay, az, dt);
@@ -291,6 +349,9 @@ float sensfusion6GetInvThrustCompensationForTilt()
 // See: http://en.wikipedia.org/wiki/Fast_inverse_square_root
 float invSqrt(float x)
 {
+#if defined(__LP64__) || defined(_LP64)
+  return 1.0f / sqrtf(fmaxf(x, 1e-12f));
+#else
   float halfx = 0.5f * x;
   float y = x;
   long i = *(long*)&y;
@@ -298,6 +359,7 @@ float invSqrt(float x)
   y = *(float*)&i;
   y = y * (1.5f - (halfx * y * y));
   return y;
+#endif
 }
 
 static float sensfusion6GetAccZ(const float ax, const float ay, const float az)

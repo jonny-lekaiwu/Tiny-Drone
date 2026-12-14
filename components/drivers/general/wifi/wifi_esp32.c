@@ -22,7 +22,9 @@
 
 #include "queuemonitor.h"
 #include "wifi_esp32.h"
+#include "commander.h"
 #include "crtp_commander.h"
+#include "position_estimator.h"
 #include "poshold_state.h"
 #include "pm_esplane.h"
 #include "remote_id.h"
@@ -375,7 +377,7 @@ static esp_err_t web_camera_status_handler(httpd_req_t *req)
 
 static esp_err_t web_features_handler(httpd_req_t *req)
 {
-    char response[192];
+    char response[224];
 #if CONFIG_USING_CAMERA
     const char *camera = "true";
 #else
@@ -388,9 +390,10 @@ static esp_err_t web_features_handler(httpd_req_t *req)
 #endif
     snprintf(response, sizeof(response),
              "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\",\"flightMode\":%u,"
-             "\"pdcaLearning\":%s,\"pdcaHasNvs\":%s}",
+             "\"altSensorCfg\":%u,\"pdcaLearning\":%s,\"pdcaHasNvs\":%s}",
              camera, ws_video, CONFIG_FIRMWARE_VERSION,
              (unsigned int)get_flight_mode(),
+             (unsigned int)positionEstimatorAltitudeGetSensorConfig(),
              posholdPdcaIsLearningEnabled() ? "true" : "false",
              posholdPdcaHasStoredNvsCalib() ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
@@ -479,12 +482,13 @@ static esp_err_t web_telemetry_handler(httpd_req_t *req)
     const uint8_t ridState = remoteIdGetOperationState();
     const bool altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive();
     const uint32_t armedIdleMs = posholdRuntimeGetArmedIdleRemainMs();
+    const uint8_t altSensorCfg = (uint8_t)positionEstimatorAltitudeGetSensorConfig();
     poshold_log_sample_t s = {0};
     posholdRuntimeGetLatestSample(&s);
-    char telemetry[688];
+    char telemetry[736];
     snprintf(telemetry, sizeof(telemetry),
              "{\"battery\":%.3f,\"relativeHeight\":%.3f,"
-             "\"flightMode\":%u,\"altitudeHolding\":%s,\"armedIdleMs\":%lu,\"ridState\":%u,"
+             "\"flightMode\":%u,\"altSensorCfg\":%u,\"altitudeHolding\":%s,\"armedIdleMs\":%lu,\"ridState\":%u,"
              "\"uptimeMs\":%lu,\"posholdPhase\":%u,\"posholdReason\":%u,"
              "\"posholdTargetX\":%.3f,\"posholdTargetY\":%.3f,\"posholdTargetZ\":%.3f,"
              "\"estX\":%.3f,\"estY\":%.3f,\"estZ\":%.3f,"
@@ -498,7 +502,7 @@ static esp_err_t web_telemetry_handler(httpd_req_t *req)
              "\"flowDx\":%d,\"flowDy\":%d,\"flowPollAgeMs\":%u,\"flowMotionAgeMs\":%u,"
              "\"linkAgeMs\":%u}",
              (double)finite_or_zero(pmGetBatteryVoltage()), (double)finite_or_zero(relativeHeightM),
-             (unsigned int)flightMode, altitudeHolding ? "true" : "false",
+             (unsigned int)flightMode, (unsigned int)altSensorCfg, altitudeHolding ? "true" : "false",
              (unsigned long)armedIdleMs, (unsigned int)ridState,
              (unsigned long)s.uptimeMs, (unsigned)s.phase, (unsigned)s.reason,
              (double)finite_or_zero(s.targetX), (double)finite_or_zero(s.targetY), (double)finite_or_zero(s.targetZ),
@@ -650,9 +654,11 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
                       cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP) ||
                      cmdBuf[3] == POSHOLD_CMD_ARM_IDLE)
             {
+                const uint8_t curMode = get_flight_mode();
                 if ((cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
                      cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
-                    get_flight_mode() == POSHOLD_MODE)
+                    (curMode == POSHOLD_MODE || curMode == ALTHOLD_MODE) &&
+                    (curMode == POSHOLD_MODE || commanderGetInactivityTime() > M2T(250)))
                 {
                     const web_control_packet_t neutral = {
                         .roll = 0.0f,
@@ -732,7 +738,8 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
         accepted = web_apply_control(&command) ? 0U : 1U;
 #else
         (void)web_apply_control(&command);
-        if (get_flight_mode() == POSHOLD_MODE)
+        const uint8_t curFlightMode = get_flight_mode();
+        if (curFlightMode == POSHOLD_MODE || curFlightMode == ALTHOLD_MODE)
         {
             static TickType_t lastPosholdWsTelemTick = 0;
             const TickType_t now = xTaskGetTickCount();
@@ -894,9 +901,11 @@ static esp_err_t web_control_handler(httpd_req_t *req)
                             HTTPD_RESP_USE_STRLEN);
             return ESP_OK;
         }
+        const uint8_t curMode = get_flight_mode();
         if ((cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
              cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
-            get_flight_mode() == POSHOLD_MODE)
+            (curMode == POSHOLD_MODE || curMode == ALTHOLD_MODE) &&
+            (curMode == POSHOLD_MODE || commanderGetInactivityTime() > M2T(250)))
         {
             const web_control_packet_t neutral = {
                 .roll = 0.0f,

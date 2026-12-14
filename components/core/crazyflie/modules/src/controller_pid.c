@@ -9,6 +9,7 @@
 #include "controller_pid.h"
 #include "crtp_commander.h"
 #include "poshold_state.h"
+#include "position_estimator.h"
 
 #include "log.h"
 #include "debug_cf.h"
@@ -32,6 +33,22 @@
 #define POSHOLD_YAW_RATE_KD           4.20f
 #define POSHOLD_YAW_RATE_D_LPF_HZ     20.0f
 #define POSHOLD_YAW_RATE_ILIMIT       (15200.0f / POSHOLD_YAW_RATE_KI)
+
+/* Dedicated ALTHOLD_MODE attitude & rate gains:
+ * - Zero extra gyro LPF in series with sensorsTask's hardware 42 Hz DLPF + 80 Hz 2-pole LPF
+ *   (eliminates the 5 Hz phase-lag oscillation seen in 144825/144847.csv; PM >= 48..56 deg).
+ * - Plant-matched rate gains for lighter bare-Baro & ToF airframes + 55 Hz pure derivative-on-gyro
+ *   (-Kd * d(gyro)/dt) + 14 ms pilot stick smoothing (eliminates 141312.csv +-32767 stick D-kicks). */
+#define ALTHOLD_ROLL_KP               4.30f
+#define ALTHOLD_PITCH_KP              4.40f
+#define ALTHOLD_ROLL_RATE_KP          92.0f
+#define ALTHOLD_ROLL_RATE_KI          290.0f
+#define ALTHOLD_PITCH_RATE_KP         104.0f
+#define ALTHOLD_PITCH_RATE_KI         330.0f
+#define ALTHOLD_ROLL_RATE_MEAS_KD     2.10f
+#define ALTHOLD_PITCH_RATE_MEAS_KD    2.30f
+#define ALTHOLD_GYRO_DERIV_LPF_HZ     45.0f
+#define ALTHOLD_SETPOINT_SMOOTH_TAU_S 0.014f
 
 static bool tiltCompensationEnabled = false;
 
@@ -82,6 +99,58 @@ static float posholdFaultGyroPitchLpf = 0.0f;
 static float posholdFaultGyroYawLpf = 0.0f;
 static uint8_t posholdFaultTiltTicks = 0U;
 static uint8_t posholdFaultYawTicks = 0U;
+static uint8_t assistedPrevFlightMode = 0xFFU;
+
+/* Dedicated ALTHOLD_MODE hover torque trim (in PWM counts) & vibration-free gyro filters. */
+static bool altholdHoverTrimInited = false;
+static float altholdHoverRollCmd = 2950.0f;
+static float altholdHoverPitchCmd = -6650.0f;
+static float altholdHoverYawCmd = 9200.0f;
+static lpf2pData altholdGyroDerivRollLpf;
+static lpf2pData altholdGyroDerivPitchLpf;
+static bool altholdGyroFilterValid = false;
+static float altholdPrevGyroRoll = 0.0f;
+static float altholdPrevGyroPitch = 0.0f;
+static bool altholdSetpointSmoothValid = false;
+static float altholdSmoothedRollDes = 0.0f;
+static float altholdSmoothedPitchDes = 0.0f;
+
+static void altholdEnsureHoverTrimInit(void)
+{
+  if (!altholdHoverTrimInited) {
+    altholdHoverRollCmd = 2950.0f;
+    altholdHoverPitchCmd = -6650.0f;
+    altholdHoverYawCmd = 9200.0f;
+    altholdHoverTrimInited = true;
+  }
+}
+
+void altholdAttitudeGetHoverTorqueTrim(float *rollCmd, float *pitchCmd, float *yawCmd)
+{
+  altholdEnsureHoverTrimInit();
+  if (rollCmd) *rollCmd = altholdHoverRollCmd;
+  if (pitchCmd) *pitchCmd = altholdHoverPitchCmd;
+  if (yawCmd) *yawCmd = altholdHoverYawCmd;
+}
+
+void altholdAttitudeSetHoverTorqueTrim(float rollCmd, float pitchCmd, float yawCmd)
+{
+  altholdEnsureHoverTrimInit();
+  if (isfinite(rollCmd) && isfinite(pitchCmd) && isfinite(yawCmd)) {
+    altholdHoverRollCmd = constrain(rollCmd, -11000.0f, 11000.0f);
+    altholdHoverPitchCmd = constrain(pitchCmd, -14000.0f, 14000.0f);
+    altholdHoverYawCmd = constrain(yawCmd, -15000.0f, 15000.0f);
+  }
+}
+
+static void altholdResetRateFilters(void)
+{
+  lpf2pInit(&altholdGyroDerivRollLpf, ATTITUDE_RATE, ALTHOLD_GYRO_DERIV_LPF_HZ);
+  lpf2pInit(&altholdGyroDerivPitchLpf, ATTITUDE_RATE, ALTHOLD_GYRO_DERIV_LPF_HZ);
+  altholdGyroFilterValid = false;
+  altholdPrevGyroRoll = 0.0f;
+  altholdPrevGyroPitch = 0.0f;
+}
 
 static void posholdEnsureHoverTrimInit(void)
 {
@@ -166,37 +235,65 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                                          const state_t *state,
                                          const uint32_t tick)
 {
-  if (get_flight_mode() == POSHOLD_MODE) {
-    if (!posholdPrevModeValid) {
+  const uint8_t curFlightMode = get_flight_mode();
+  const bool isPosHold = (curFlightMode == POSHOLD_MODE);
+  const bool isAltHold = (curFlightMode == ALTHOLD_MODE);
+  const bool isAssisted = (isPosHold || isAltHold);
+  const bool altTofActive = isPosHold || (isAltHold && positionEstimatorAltitudeIsTofActive());
+
+  if (isAssisted) {
+    if (!posholdPrevModeValid || assistedPrevFlightMode != curFlightMode) {
       posholdPrevModeX = setpoint->mode.x;
       posholdPrevModeY = setpoint->mode.y;
       posholdPrevModeZ = setpoint->mode.z;
       posholdPrevModeValid = true;
-      lpf2pInit(&pidRollRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
-      lpf2pInit(&pidPitchRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
+      assistedPrevFlightMode = curFlightMode;
       lpf2pInit(&pidYawRate.dFilter, ATTITUDE_RATE, POSHOLD_YAW_RATE_D_LPF_HZ);
-      pidRollRate.enableDFilter = true;
-      pidPitchRate.enableDFilter = true;
       pidYawRate.enableDFilter = true;
-      /* Pure proportional outer angle loop (pidRoll.ki=0, pidPitch.ki=0, matching PX4 / upstream
-       * Crazyflie 2.1): eliminates double-integrator ground-windup and its 2.04s climb unwinding drift. */
-      pidRoll.kp = POSHOLD_UNIFIED_ROLL_KP;
-      pidRoll.ki = 0.0f;
-      pidRoll.integ = 0.0f;
-      pidPitch.kp = POSHOLD_UNIFIED_PITCH_KP;
-      pidPitch.ki = 0.0f;
-      pidPitch.integ = 0.0f;
-      pidRollRate.kp = POSHOLD_ROLL_RATE_KP;
-      pidRollRate.ki = POSHOLD_ROLL_RATE_KI;
-      pidRollRate.kd = POSHOLD_ROLL_RATE_KD;
-      pidPitchRate.kp = POSHOLD_PITCH_RATE_KP;
-      pidPitchRate.ki = POSHOLD_PITCH_RATE_KI;
-      pidPitchRate.kd = POSHOLD_PITCH_RATE_KD;
+      if (isAltHold) {
+        altholdResetRateFilters();
+        altholdSetpointSmoothValid = false;
+        pidRollRate.enableDFilter = false;
+        pidPitchRate.enableDFilter = false;
+        pidRoll.kp = ALTHOLD_ROLL_KP;
+        pidRoll.ki = 0.0f;
+        pidRoll.integ = 0.0f;
+        pidPitch.kp = ALTHOLD_PITCH_KP;
+        pidPitch.ki = 0.0f;
+        pidPitch.integ = 0.0f;
+        pidRollRate.kp = ALTHOLD_ROLL_RATE_KP;
+        pidRollRate.ki = ALTHOLD_ROLL_RATE_KI;
+        pidRollRate.kd = 0.0f;
+        pidPitchRate.kp = ALTHOLD_PITCH_RATE_KP;
+        pidPitchRate.ki = ALTHOLD_PITCH_RATE_KI;
+        pidPitchRate.kd = 0.0f;
+        pidRollRate.iLimit = 45.0f;
+        pidPitchRate.iLimit = 48.0f;
+      } else {
+        lpf2pInit(&pidRollRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
+        lpf2pInit(&pidPitchRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
+        pidRollRate.enableDFilter = true;
+        pidPitchRate.enableDFilter = true;
+        /* Pure proportional outer angle loop (pidRoll.ki=0, pidPitch.ki=0, matching PX4 / upstream
+         * Crazyflie 2.1): eliminates double-integrator ground-windup and its 2.04s climb unwinding drift. */
+        pidRoll.kp = POSHOLD_UNIFIED_ROLL_KP;
+        pidRoll.ki = 0.0f;
+        pidRoll.integ = 0.0f;
+        pidPitch.kp = POSHOLD_UNIFIED_PITCH_KP;
+        pidPitch.ki = 0.0f;
+        pidPitch.integ = 0.0f;
+        pidRollRate.kp = POSHOLD_ROLL_RATE_KP;
+        pidRollRate.ki = POSHOLD_ROLL_RATE_KI;
+        pidRollRate.kd = POSHOLD_ROLL_RATE_KD;
+        pidPitchRate.kp = POSHOLD_PITCH_RATE_KP;
+        pidPitchRate.ki = POSHOLD_PITCH_RATE_KI;
+        pidPitchRate.kd = POSHOLD_PITCH_RATE_KD;
+        pidRollRate.iLimit = 26.0f;
+        pidPitchRate.iLimit = 26.0f;
+      }
       pidYawRate.kp = POSHOLD_YAW_RATE_KP;
       pidYawRate.ki = POSHOLD_YAW_RATE_KI;
       pidYawRate.kd = POSHOLD_YAW_RATE_KD;
-      pidRollRate.iLimit = 26.0f;
-      pidPitchRate.iLimit = 26.0f;
       pidYawRate.iLimit = POSHOLD_YAW_RATE_ILIMIT;
     } else {
       if (setpoint->mode.x != posholdPrevModeX ||
@@ -214,16 +311,28 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         if (posholdPrevModeZ == modeDisable || setpoint->mode.z == modeDisable) {
           positionControllerResetZPID();
           if (posholdPrevModeZ == modeDisable && setpoint->mode.z != modeDisable) {
-            posholdEnsureHoverTrimInit();
             attitudeControllerResetAllPID();
-            lpf2pInit(&pidRollRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
-            lpf2pInit(&pidPitchRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
             lpf2pInit(&pidYawRate.dFilter, ATTITUDE_RATE, POSHOLD_YAW_RATE_D_LPF_HZ);
             pidRoll.integ = 0.0f;
             pidPitch.integ = 0.0f;
-            pidRollRate.integ = posholdHoverRollRateInteg;
-            pidPitchRate.integ = posholdHoverPitchRateInteg;
-            pidYawRate.integ = posholdHoverYawRateInteg;
+            if (isAltHold) {
+              altholdEnsureHoverTrimInit();
+              altholdResetRateFilters();
+              altholdSetpointSmoothValid = false;
+              pidRollRate.integ = constrain(altholdHoverRollCmd / ALTHOLD_ROLL_RATE_KI,
+                                            -pidRollRate.iLimit, pidRollRate.iLimit);
+              pidPitchRate.integ = constrain(altholdHoverPitchCmd / ALTHOLD_PITCH_RATE_KI,
+                                             -pidPitchRate.iLimit, pidPitchRate.iLimit);
+              pidYawRate.integ = constrain(-altholdHoverYawCmd / POSHOLD_YAW_RATE_KI,
+                                           -POSHOLD_YAW_RATE_ILIMIT, POSHOLD_YAW_RATE_ILIMIT);
+            } else {
+              posholdEnsureHoverTrimInit();
+              lpf2pInit(&pidRollRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
+              lpf2pInit(&pidPitchRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
+              pidRollRate.integ = posholdHoverRollRateInteg;
+              pidPitchRate.integ = posholdHoverPitchRateInteg;
+              pidYawRate.integ = posholdHoverYawRateInteg;
+            }
             attitudeDesired.yaw = state->attitude.yaw;
             posholdLiftoffGndRollDeg = isfinite(state->attitude.roll)
                                            ? constrain(state->attitude.roll, -1.5f, 1.5f)
@@ -276,6 +385,9 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       pidPitchRate.iLimit = (float)PID_PITCH_RATE_INTEGRATION_LIMIT;
     }
     posholdPrevModeValid = false;
+    assistedPrevFlightMode = 0xFFU;
+    altholdGyroFilterValid = false;
+    altholdSetpointSmoothValid = false;
     posholdYawStickWasActive = false;
     posholdYawClampedLastStep = 0;
     posholdAttInterpValid = false;
@@ -288,12 +400,16 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, tick)) {
     // Rate-controled YAW is moving YAW angle setpoint
     if (setpoint->mode.yaw == modeVelocity) {
-       if (get_flight_mode() == POSHOLD_MODE) {
+       if (isAssisted) {
          const bool yawStickActive = (fabsf(setpoint->attitudeRate.yaw) > 0.5f);
          if (posholdYawStickWasActive && !yawStickActive) {
            /* Latch current heading on yaw-stick release (with 60ms stopping lead <=2 deg)
             * so a brief yaw tap never coasts 10-12 deg after stick release (100056.csv rows 73-81). */
-           const float stopLead = constrain(0.06f * sensors->gyro.z, -2.0f, 2.0f);
+           float gndBzYaw = 0.0f;
+           if (isAltHold) {
+             altholdEstimatorGetGndGyroBias(NULL, NULL, &gndBzYaw);
+           }
+           const float stopLead = constrain(0.06f * (sensors->gyro.z - gndBzYaw), -2.0f, 2.0f);
            attitudeDesired.yaw = capAngle(state->attitude.yaw + stopLead);
          } else {
            attitudeDesired.yaw += setpoint->attitudeRate.yaw * ATTITUDE_UPDATE_DT;
@@ -319,7 +435,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
   if (RATE_DO_EXECUTE(POSITION_RATE, tick)) {
     attitude_t nextAttDesired = attitudeDesired;
     positionController(&actuatorThrust, &nextAttDesired, setpoint, state);
-    if (get_flight_mode() == POSHOLD_MODE &&
+    if (isPosHold &&
         setpoint->mode.x != modeDisable && setpoint->mode.y != modeDisable) {
       /* Multi-rate 100 Hz -> 500 Hz linear first-order interpolation:
        * delivers exact 1.0x continuous derivative across all 5 inner sub-ticks
@@ -349,7 +465,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     if (setpoint->mode.z == modeDisable) {
       actuatorThrust = setpoint->thrust;
     }
-    if (get_flight_mode() == POSHOLD_MODE) {
+    if (isAssisted) {
       const poshold_phase_t phPhaseNow = posholdRuntimeGetPhase();
       if (phPhaseNow == POSHOLD_PHASE_ESTOP) {
         actuatorThrust = 0.0f;
@@ -386,7 +502,11 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         posholdFaultGyroPitchLpf += lpfAlpha * (gyRaw - posholdFaultGyroPitchLpf);
         posholdFaultGyroYawLpf += lpfAlpha * (gzRaw - posholdFaultGyroYawLpf);
 
-        if (posholdPreSpinValid && state->position.z < 0.035f &&
+        const bool onFloorForFaultCheck = altTofActive
+            ? (state->position.z < 0.035f)
+            : (phPhaseNow == POSHOLD_PHASE_GROUND || phPhaseNow == POSHOLD_PHASE_SPINUP ||
+               !posholdRuntimeIsTakeoffUnweighted());
+        if (posholdPreSpinValid && onFloorForFaultCheck &&
             isfinite(state->attitude.roll) && isfinite(state->attitude.pitch) &&
             isfinite(state->attitude.yaw)) {
           const float dRoll = state->attitude.roll - posholdPreSpinRollDeg;
@@ -441,15 +561,44 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       posholdAttSubTicksLeft = 0U;
       attitudeDesired.roll = setpoint->attitude.roll;
       attitudeDesired.pitch = setpoint->attitude.pitch;
-      if (get_flight_mode() == POSHOLD_MODE && posholdRuntimeIsTakeoffActive()) {
+      if (isAltHold) {
+        if (setpoint->mode.z == modeDisable || posholdRuntimeIsSpinupActive()) {
+          altholdSmoothedRollDes = attitudeDesired.roll;
+          altholdSmoothedPitchDes = attitudeDesired.pitch;
+          altholdSetpointSmoothValid = true;
+        } else {
+          if (!altholdSetpointSmoothValid) {
+            altholdSmoothedRollDes = attitudeDesired.roll;
+            altholdSmoothedPitchDes = attitudeDesired.pitch;
+            altholdSetpointSmoothValid = true;
+          } else {
+            const float spAlpha =
+                ATTITUDE_UPDATE_DT / (ALTHOLD_SETPOINT_SMOOTH_TAU_S + ATTITUDE_UPDATE_DT);
+            altholdSmoothedRollDes += spAlpha * (attitudeDesired.roll - altholdSmoothedRollDes);
+            altholdSmoothedPitchDes += spAlpha * (attitudeDesired.pitch - altholdSmoothedPitchDes);
+          }
+          attitudeDesired.roll = altholdSmoothedRollDes;
+          attitudeDesired.pitch = altholdSmoothedPitchDes;
+        }
+      }
+      if (isPosHold && posholdRuntimeIsTakeoffActive()) {
         float trimR = 0.0f;
         float trimP = 0.0f;
         posholdControllerGetHoverTiltTrim(&trimR, &trimP);
         const float unwBlend = constrain(state->position.z / 0.026f, 0.0f, 1.0f);
         attitudeDesired.roll += (1.0f - unwBlend) * posholdLiftoffGndRollDeg + unwBlend * trimR;
         attitudeDesired.pitch += (1.0f - unwBlend) * posholdLiftoffGndPitchDeg + unwBlend * trimP;
+      } else if (isAltHold && posholdRuntimeIsTakeoffActive()) {
+        /* Release floor-skid resting angle smoothly across physical unweighting [0.62*H .. 0.80*H]
+         * so Single-Baro liftoff never holds a floor tilt in mid-air or steps attitudeDesired. */
+        const float hoverRefNow = fmaxf(20000.0f, posholdControllerGetHoverThrustEstimate());
+        const float unwBlend = posholdRuntimeIsTakeoffUnweighted()
+            ? 1.0f
+            : constrain((actuatorThrust - 0.62f * hoverRefNow) / (0.18f * hoverRefNow), 0.0f, 1.0f);
+        attitudeDesired.roll += (1.0f - unwBlend) * posholdLiftoffGndRollDeg;
+        attitudeDesired.pitch += (1.0f - unwBlend) * posholdLiftoffGndPitchDeg;
       }
-    } else if (get_flight_mode() == POSHOLD_MODE && posholdAttSubTicksLeft > 0U) {
+    } else if (isPosHold && posholdAttSubTicksLeft > 0U) {
       attitudeDesired.roll += posholdAttSubStepRoll;
       attitudeDesired.pitch += posholdAttSubStepPitch;
       posholdAttSubTicksLeft--;
@@ -459,8 +608,8 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                                 attitudeDesired.roll, attitudeDesired.pitch, attitudeDesired.yaw,
                                 &rateDesired.roll, &rateDesired.pitch, &rateDesired.yaw);
 
-    if (get_flight_mode() == POSHOLD_MODE) {
-      /* Eliminate 5x staircase spikes from 100 Hz EKF yaw feeding 500 Hz
+    if (isAssisted) {
+      /* Eliminate staircase spikes on outer yaw D while inner pidYawRate damps 500 Hz gyro.z
        * unfiltered PID_YAW_KD (which saturated cmd_yaw to +-32767 during climb).
        * Inner pidYawRate still damps true 500 Hz gyro.z directly. */
       const float yawErr = capAngle(attitudeDesired.yaw - state->attitude.yaw);
@@ -475,7 +624,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       if (rateDesired.yaw > 90.0f) rateDesired.yaw = 90.0f;
       if (rateDesired.yaw < -90.0f) rateDesired.yaw = -90.0f;
 
-      if (posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP) {
+      if (isPosHold && posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP) {
         posholdHoverRollRateInteg = 0.0f;
         posholdHoverPitchRateInteg = 0.0f;
         posholdHoverYawRateInteg = 0.0f;
@@ -484,15 +633,28 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       const float hoverThrEst = posholdControllerGetHoverThrustEstimate();
       const float unweightThr = 0.70f * hoverThrEst;
 
+      const bool preBreakawayFloor = altTofActive
+          ? (state->position.z < 0.015f)
+          : (!posholdRuntimeIsTakeoffUnweighted() && posholdRuntimeIsTakeoffActive());
       pidRoll.integ = 0.0f;
       pidPitch.integ = 0.0f;
       if (setpoint->mode.z != modeDisable &&
           actuatorThrust < unweightThr &&
-          state->position.z < 0.015f) {
-        posholdEnsureHoverTrimInit();
-        pidRollRate.integ = posholdHoverRollRateInteg;
-        pidPitchRate.integ = posholdHoverPitchRateInteg;
-        pidYawRate.integ = posholdHoverYawRateInteg;
+          preBreakawayFloor) {
+        if (isAltHold) {
+          altholdEnsureHoverTrimInit();
+          pidRollRate.integ = constrain(altholdHoverRollCmd / pidRollRate.ki,
+                                        -pidRollRate.iLimit, pidRollRate.iLimit);
+          pidPitchRate.integ = constrain(altholdHoverPitchCmd / pidPitchRate.ki,
+                                         -pidPitchRate.iLimit, pidPitchRate.iLimit);
+          pidYawRate.integ = constrain(-altholdHoverYawCmd / pidYawRate.ki,
+                                       -pidYawRate.iLimit, pidYawRate.iLimit);
+        } else {
+          posholdEnsureHoverTrimInit();
+          pidRollRate.integ = posholdHoverRollRateInteg;
+          pidPitchRate.integ = posholdHoverPitchRateInteg;
+          pidYawRate.integ = posholdHoverYawRateInteg;
+        }
       }
     }
 
@@ -511,19 +673,61 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     const float savedPosholdRollInteg = pidRollRate.integ;
     const float savedPosholdPitchInteg = pidPitchRate.integ;
     const float savedPosholdYawInteg = pidYawRate.integ;
-    // TODO: Investigate possibility to subtract gyro drift.
-    attitudeControllerCorrectRatePID(sensors->gyro.x, -sensors->gyro.y, sensors->gyro.z,
+
+    float rateGyroRoll = sensors->gyro.x;
+    float rateGyroPitch = -sensors->gyro.y;
+    float rateGyroYaw = sensors->gyro.z;
+    float altholdMeasOutDRoll = 0.0f;
+    float altholdMeasOutDPitch = 0.0f;
+    if (isAltHold) {
+      float gndBx = 0.0f, gndBy = 0.0f, gndBz = 0.0f;
+      altholdEstimatorGetGndGyroBias(&gndBx, &gndBy, &gndBz);
+      rateGyroRoll = (isfinite(sensors->gyro.x) ? sensors->gyro.x : 0.0f) - gndBx;
+      rateGyroPitch = -((isfinite(sensors->gyro.y) ? sensors->gyro.y : 0.0f) - gndBy);
+      rateGyroYaw = (isfinite(sensors->gyro.z) ? sensors->gyro.z : 0.0f) - gndBz;
+      if (!altholdGyroFilterValid || setpoint->mode.z == modeDisable ||
+          posholdRuntimeIsSpinupActive()) {
+        lpf2pInit(&altholdGyroDerivRollLpf, ATTITUDE_RATE, ALTHOLD_GYRO_DERIV_LPF_HZ);
+        lpf2pInit(&altholdGyroDerivPitchLpf, ATTITUDE_RATE, ALTHOLD_GYRO_DERIV_LPF_HZ);
+        altholdPrevGyroRoll = rateGyroRoll;
+        altholdPrevGyroPitch = rateGyroPitch;
+        altholdGyroFilterValid = true;
+      } else {
+        const float dGyroRoll =
+            -(rateGyroRoll - altholdPrevGyroRoll) / ATTITUDE_UPDATE_DT;
+        const float dGyroPitch =
+            -(rateGyroPitch - altholdPrevGyroPitch) / ATTITUDE_UPDATE_DT;
+        altholdPrevGyroRoll = rateGyroRoll;
+        altholdPrevGyroPitch = rateGyroPitch;
+        altholdMeasOutDRoll =
+            ALTHOLD_ROLL_RATE_MEAS_KD * lpf2pApply(&altholdGyroDerivRollLpf, dGyroRoll);
+        altholdMeasOutDPitch =
+            ALTHOLD_PITCH_RATE_MEAS_KD * lpf2pApply(&altholdGyroDerivPitchLpf, dGyroPitch);
+      }
+    }
+
+    attitudeControllerCorrectRatePID(rateGyroRoll, rateGyroPitch, rateGyroYaw,
                              rateDesired.roll, rateDesired.pitch, rateDesired.yaw);
+    if (isAltHold) {
+      pidRollRate.outD = altholdMeasOutDRoll;
+      pidPitchRate.outD = altholdMeasOutDPitch;
+    }
 
     const float posholdHoverThrNow =
-        (get_flight_mode() == POSHOLD_MODE) ? posholdControllerGetHoverThrustEstimate() : 40000.0f;
+        isAssisted ? posholdControllerGetHoverThrustEstimate() : 40000.0f;
     const float posholdUnweightThrNow = 0.70f * posholdHoverThrNow;
 
     float posholdEffectiveThrust = actuatorThrust;
+    const bool altholdBaroNearFloorGuard =
+        isAltHold && !altTofActive &&
+        posholdRuntimeIsLandingProtectionActive() &&
+        (state->position.z <= 0.12f);
     const bool posholdNearFloorNoTiltComp =
         posholdRuntimeIsLandingProtectionActive() &&
-        (posholdRuntimeIsTouchdownSpoolActive() || state->position.z <= 0.055f);
-    if (get_flight_mode() == POSHOLD_MODE && !tiltCompensationEnabled &&
+        (posholdRuntimeIsTouchdownSpoolActive() ||
+         (altTofActive && state->position.z <= 0.055f) ||
+         altholdBaroNearFloorGuard);
+    if (isAssisted && !tiltCompensationEnabled &&
         setpoint->mode.z != modeDisable &&
         !posholdNearFloorNoTiltComp &&
         !posholdRuntimeIsSpinupActive()) {
@@ -531,46 +735,60 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
           cosf(radians(state->attitude.roll)) * cosf(radians(state->attitude.pitch));
       const float invCos = 1.0f / ((cosTilt > 0.90f) ? cosTilt : 0.90f);
       posholdEffectiveThrust = actuatorThrust * invCos;
-      if (posholdEffectiveThrust > 60000.0f && actuatorThrust <= 60000.0f) {
+      if (isAltHold) {
+        if (posholdEffectiveThrust > 60000.0f) posholdEffectiveThrust = 60000.0f;
+      } else if (posholdEffectiveThrust > 60000.0f && actuatorThrust <= 60000.0f) {
         posholdEffectiveThrust = 60000.0f;
       }
     }
 
-    /* Keep 1g CG torque compensation invariant through ground-effect landing & climb flares:
-     * in IGE (z < 14.5cm), geComp lowers PWM because rotor aerodynamic efficiency rises ~15%,
-     * while physical lift force F_lift = m*g and CG gravity moment m*g*x_cg stay 100% constant! */
     const float posholdThrRatio = 1.0f;
     const bool posholdNearFloorLandGuard =
-        (get_flight_mode() == POSHOLD_MODE) &&
+        isAssisted &&
         posholdRuntimeIsLandingProtectionActive() &&
-        (posholdRuntimeIsTouchdownSpoolActive() || state->position.z <= 0.035f);
+        (posholdRuntimeIsTouchdownSpoolActive() ||
+         (altTofActive && state->position.z <= 0.035f) ||
+         altholdBaroNearFloorGuard);
     const bool posholdYawStickActiveNow = (fabsf(setpoint->attitudeRate.yaw) > 0.5f);
     const bool yawClampWinding =
         (posholdYawClampedLastStep > 0 && pidYawRate.error < 0.0f) ||
         (posholdYawClampedLastStep < 0 && pidYawRate.error > 0.0f);
+    const bool onSkidsLowNow = altTofActive
+        ? (state->position.z < 0.015f)
+        : (!posholdRuntimeIsTakeoffUnweighted() && posholdRuntimeIsTakeoffActive());
 
-    if (get_flight_mode() == POSHOLD_MODE &&
+    if (isAssisted &&
         setpoint->mode.z != modeDisable &&
         actuatorThrust < posholdUnweightThrNow &&
-        state->position.z < 0.015f) {
+        onSkidsLowNow) {
       pidRoll.integ = 0.0f;
       pidPitch.integ = 0.0f;
-      pidRollRate.integ = posholdHoverRollRateInteg;
-      pidPitchRate.integ = posholdHoverPitchRateInteg;
-      pidYawRate.integ = posholdHoverYawRateInteg;
-    } else if (get_flight_mode() == POSHOLD_MODE &&
+      if (isAltHold) {
+        altholdEnsureHoverTrimInit();
+        pidRollRate.integ = constrain(altholdHoverRollCmd / pidRollRate.ki,
+                                      -pidRollRate.iLimit, pidRollRate.iLimit);
+        pidPitchRate.integ = constrain(altholdHoverPitchCmd / pidPitchRate.ki,
+                                       -pidPitchRate.iLimit, pidPitchRate.iLimit);
+        pidYawRate.integ = constrain(-altholdHoverYawCmd / pidYawRate.ki,
+                                     -pidYawRate.iLimit, pidYawRate.iLimit);
+      } else {
+        pidRollRate.integ = posholdHoverRollRateInteg;
+        pidPitchRate.integ = posholdHoverPitchRateInteg;
+        pidYawRate.integ = posholdHoverYawRateInteg;
+      }
+    } else if (isAssisted &&
                setpoint->mode.z != modeDisable &&
                !posholdRuntimeIsSpinupActive()) {
       const bool liftoffCaptureZone =
           posholdRuntimeIsTakeoffActive() &&
           (state->position.z < 0.22f) &&
-          (actuatorThrust >= 0.75f * posholdHoverThrNow || state->position.z >= 0.015f);
+          (actuatorThrust >= 0.75f * posholdHoverThrNow || !onSkidsLowNow);
       if (posholdNearFloorLandGuard) {
         pidRollRate.integ = savedPosholdRollInteg;
         pidPitchRate.integ = savedPosholdPitchInteg;
         pidYawRate.integ = savedPosholdYawInteg;
       } else {
-        const float rpFactor = liftoffCaptureZone ? 2.10f : 1.0f;
+        const float rpFactor = (!isAltHold && liftoffCaptureZone) ? 2.10f : 1.0f;
         pidRollRate.integ = constrain(
             savedPosholdRollInteg + pidRollRate.error * (rpFactor / posholdThrRatio) * ATTITUDE_UPDATE_DT,
             -pidRollRate.iLimit, pidRollRate.iLimit);
@@ -579,7 +797,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
             -pidPitchRate.iLimit, pidPitchRate.iLimit);
 
         if (posholdYawStickActiveNow || yawClampWinding ||
-            (actuatorThrust < 0.74f * posholdHoverThrNow && state->position.z < 0.015f)) {
+            (actuatorThrust < 0.74f * posholdHoverThrNow && onSkidsLowNow)) {
           pidYawRate.integ = savedPosholdYawInteg;
         } else {
           const float yFactor = posholdRuntimeIsTakeoffActive() ? 2.5f : 1.0f;
@@ -599,7 +817,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
 
     control->yaw = -control->yaw;
 
-    if (get_flight_mode() == POSHOLD_MODE) {
+    if (isAssisted) {
       float baseYawCap = posholdRuntimeIsTakeoffActive() ? 15000.0f : 16000.0f;
       float yawCap = baseYawCap;
       if (setpoint->mode.z != modeDisable) {
@@ -664,10 +882,20 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       /* Prevent uneven skid floor contact right at touchdown (<=3.5cm or spool-down)
        * from slamming cmd_roll/cmd_pitch to +-32767 and torquing a ground spin. */
       if (posholdNearFloorLandGuard) {
-        posholdEnsureHoverTrimInit();
-        const float trimRoll = posholdHoverRollRateInteg * pidRollRate.ki;
-        const float trimPitch = posholdHoverPitchRateInteg * pidPitchRate.ki;
-        const float trimYaw = -posholdHoverYawRateInteg * pidYawRate.ki;
+        float trimRoll = 0.0f;
+        float trimPitch = 0.0f;
+        float trimYaw = 0.0f;
+        if (isAltHold) {
+          altholdEnsureHoverTrimInit();
+          trimRoll = altholdHoverRollCmd;
+          trimPitch = altholdHoverPitchCmd;
+          trimYaw = altholdHoverYawCmd;
+        } else {
+          posholdEnsureHoverTrimInit();
+          trimRoll = posholdHoverRollRateInteg * pidRollRate.ki;
+          trimPitch = posholdHoverPitchRateInteg * pidPitchRate.ki;
+          trimYaw = -posholdHoverYawRateInteg * pidYawRate.ki;
+        }
         const float maxDelta = posholdRuntimeIsTouchdownSpoolActive() ? 3200.0f : 5200.0f;
         const float maxYawDelta = posholdRuntimeIsTouchdownSpoolActive() ? 2800.0f : 4000.0f;
         float rCmd = (float)control->roll;
@@ -684,9 +912,18 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         control->roll = (int16_t)rCmd;
         control->pitch = (int16_t)pCmd;
         control->yaw = (int16_t)yCmd;
-        pidRollRate.integ = posholdHoverRollRateInteg;
-        pidPitchRate.integ = posholdHoverPitchRateInteg;
-        pidYawRate.integ = posholdHoverYawRateInteg;
+        if (isAltHold) {
+          pidRollRate.integ = constrain(trimRoll / pidRollRate.ki,
+                                        -pidRollRate.iLimit, pidRollRate.iLimit);
+          pidPitchRate.integ = constrain(trimPitch / pidPitchRate.ki,
+                                         -pidPitchRate.iLimit, pidPitchRate.iLimit);
+          pidYawRate.integ = constrain(-trimYaw / pidYawRate.ki,
+                                       -pidYawRate.iLimit, pidYawRate.iLimit);
+        } else {
+          pidRollRate.integ = posholdHoverRollRateInteg;
+          pidPitchRate.integ = posholdHoverPitchRateInteg;
+          pidYawRate.integ = posholdHoverYawRateInteg;
+        }
       }
 
       /* Smoothly ramp differential roll/pitch/yaw torque across skid unweighting [0.56*H .. 0.80*H]
@@ -694,7 +931,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       const float blendTopThr = 0.80f * posholdHoverThrNow;
       const float blendBotThr = 0.56f * posholdHoverThrNow;
       if (setpoint->mode.z != modeDisable && actuatorThrust < blendTopThr &&
-          state->position.z < 0.015f) {
+          onSkidsLowNow) {
         float scale = (actuatorThrust - blendBotThr) / fmaxf(blendTopThr - blendBotThr, 4000.0f);
         if (scale < 0.0f) scale = 0.0f;
         if (scale > 1.0f) scale = 1.0f;
@@ -705,7 +942,9 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
 
       /* Continuously refine live CG & yaw torque trim in calm, low-rotation free-air flight (>24cm)
        * for near-floor touchdown protection, same-session takeoffs, and optional PDCA export. */
-      if (setpoint->mode.x == modeAbs && setpoint->mode.y == modeAbs &&
+      const bool posholdCalmTorqueSample =
+          isPosHold &&
+          setpoint->mode.x == modeAbs && setpoint->mode.y == modeAbs &&
           setpoint->mode.z != modeDisable &&
           (!posholdRuntimeIsLandingProtectionActive() || state->position.z > 0.24f) &&
           !posholdRuntimeIsXYMovingOrBraking() &&
@@ -714,12 +953,37 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
           fabsf(state->velocity.z) < 0.12f &&
           fabsf(state->attitude.roll) < 2.8f && fabsf(state->attitude.pitch) < 2.8f &&
           fabsf(sensors->gyro.x) < 18.0f && fabsf(sensors->gyro.y) < 18.0f &&
-          fabsf(sensors->gyro.z) < 20.0f) {
+          fabsf(sensors->gyro.z) < 20.0f;
+      const bool altholdCalmTorqueSample =
+          isAltHold &&
+          posholdRuntimeGetPhase() == POSHOLD_PHASE_HOVER &&
+          setpoint->mode.z != modeDisable &&
+          state->position.z > 0.26f &&
+          fabsf(setpoint->attitude.roll) < 0.35f &&
+          fabsf(setpoint->attitude.pitch) < 0.35f &&
+          fabsf(setpoint->attitudeRate.yaw) < 0.5f &&
+          fabsf(state->velocity.z) < 0.10f &&
+          fabsf(state->attitude.roll) < 2.5f && fabsf(state->attitude.pitch) < 2.5f &&
+          fabsf(sensors->gyro.x) < 14.0f && fabsf(sensors->gyro.y) < 14.0f &&
+          fabsf(sensors->gyro.z) < 16.0f;
+      if (posholdCalmTorqueSample) {
         posholdEnsureHoverTrimInit();
         const float alpha = 0.008f;
         posholdHoverRollRateInteg += alpha * (pidRollRate.integ - posholdHoverRollRateInteg);
         posholdHoverPitchRateInteg += alpha * (pidPitchRate.integ - posholdHoverPitchRateInteg);
         posholdHoverYawRateInteg += alpha * (pidYawRate.integ - posholdHoverYawRateInteg);
+      } else if (altholdCalmTorqueSample) {
+        altholdEnsureHoverTrimInit();
+        const float alpha = 0.008f;
+        altholdHoverRollCmd = constrain(
+            altholdHoverRollCmd + alpha * (pidRollRate.outI - altholdHoverRollCmd),
+            -11000.0f, 11000.0f);
+        altholdHoverPitchCmd = constrain(
+            altholdHoverPitchCmd + alpha * (pidPitchRate.outI - altholdHoverPitchCmd),
+            -14000.0f, 14000.0f);
+        altholdHoverYawCmd = constrain(
+            altholdHoverYawCmd + alpha * (-pidYawRate.outI - altholdHoverYawCmd),
+            -15000.0f, 15000.0f);
       }
     }
 
@@ -737,17 +1001,21 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
   {
     control->thrust = actuatorThrust / sensfusion6GetInvThrustCompensationForTilt();
   }
-  else if (get_flight_mode() == POSHOLD_MODE &&
+  else if (isAssisted &&
            setpoint->mode.z != modeDisable &&
            !(posholdRuntimeIsLandingProtectionActive() &&
-             (posholdRuntimeIsTouchdownSpoolActive() || state->position.z <= 0.055f)) &&
+             (posholdRuntimeIsTouchdownSpoolActive() ||
+              (altTofActive && state->position.z <= 0.055f) ||
+              (isAltHold && !altTofActive && state->position.z <= 0.12f))) &&
            !posholdRuntimeIsSpinupActive())
   {
     const float cosTilt =
         cosf(radians(state->attitude.roll)) * cosf(radians(state->attitude.pitch));
     const float invCos = 1.0f / ((cosTilt > 0.90f) ? cosTilt : 0.90f);
     float compensated = actuatorThrust * invCos;
-    if (compensated > 60000.0f && actuatorThrust <= 60000.0f) {
+    if (isAltHold) {
+      if (compensated > 60000.0f) compensated = 60000.0f;
+    } else if (compensated > 60000.0f && actuatorThrust <= 60000.0f) {
       compensated = 60000.0f;
     }
     control->thrust = compensated;
@@ -757,14 +1025,16 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     control->thrust = actuatorThrust;
   }
 
-  if (get_flight_mode() == POSHOLD_MODE &&
+  cmd_thrust = control->thrust;
+
+  if (isAssisted &&
       posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP)
   {
     actuatorThrust = 0.0f;
     control->thrust = 0;
   }
 
-  if (get_flight_mode() == POSHOLD_MODE && posholdRuntimeIsSpinupActive() &&
+  if (isAssisted && posholdRuntimeIsSpinupActive() &&
       control->thrust > 0)
   {
     int16_t spinYawCmd = 0;

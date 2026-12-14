@@ -3,15 +3,21 @@
 
 #include "poshold_state.h"
 
-/* Tuned constants for Tiny-Drone POSHOLD (PX4 takeoff/land state design + 1:1 Crazyflie hover). */
+/* Tuned constants for Tiny-Drone POSHOLD & ALTHOLD (PX4 takeoff/land state design + 1:1 Crazyflie hover). */
 #define POSHOLD_TAKEOFF_HEIGHT_M          0.50f
+#define ALTHOLD_BARO_TAKEOFF_HEIGHT_M     0.60f
 #define POSHOLD_MAX_HEIGHT_M              1.50f
+#define ALTHOLD_TOF_ONLY_MAX_HEIGHT_M     1.80f
+#define ALTHOLD_TOF_ONLY_SLOWDOWN_M       1.50f
+#define ALTHOLD_BARO_MAX_HEIGHT_M         3.50f
+#define ALTHOLD_BARO_SLOWDOWN_M           3.10f
 #define POSHOLD_GROUND_TOF_MIN_M          0.00f
 #define POSHOLD_GROUND_TOF_MAX_M          0.45f
 #define POSHOLD_CLEAR_FLOOR_Z_M           0.020f
 #define POSHOLD_CLEAR_FLOOR_RAW_MM        20
 #define POSHOLD_AIRBORNE_DELTA_Z_M        0.08f
 #define POSHOLD_NEAR_GROUND_Z_M           0.18f
+#define ALTHOLD_BARO_NEAR_GROUND_Z_M      0.38f
 #define POSHOLD_TOUCHDOWN_Z_M             0.075f
 #define POSHOLD_TOUCHDOWN_VZ_MAX_MS       0.08f
 #define POSHOLD_MAX_GROUND_TILT_DEG       12.0f
@@ -40,10 +46,16 @@
 #define POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS   360U
 #define POSHOLD_TAKEOFF_FLARE_DECEL_MS2   0.16f
 #define POSHOLD_TAKEOFF_DONE_ERR_M        0.045f
+#define ALTHOLD_BARO_TAKEOFF_DONE_ERR_M   0.075f
 
 #define POSHOLD_CLIMB_RATE_MAX_MS         0.35f
+#define ALTHOLD_BARO_CLIMB_RATE_MAX_MS    0.30f
 #define POSHOLD_DESCENT_RATE_MAX_MS       0.16f
+#define ALTHOLD_BARO_DESCENT_RATE_MAX_MS  0.15f
 #define POSHOLD_LAND_SPEED_MS             0.14f
+#define ALTHOLD_HIGH_LAND_SPEED_MS        0.22f
+#define ALTHOLD_BARO_LAND_SPEED_MS        0.14f
+#define ALTHOLD_BARO_FLARE_SPEED_MS       0.095f
 #define POSHOLD_LAND_FLARE_START_Z_M      0.22f
 #define POSHOLD_LAND_FLARE_END_Z_M        0.08f
 #define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.095f
@@ -68,9 +80,13 @@
 #define POSHOLD_YAW_RATE_MAX_DPS          90.0f
 #define POSHOLD_LAND_STICK_THRESHOLD      (-0.25f)
 #define POSHOLD_LAND_STICK_CONFIRM_MS     300U
+#define ALTHOLD_BARO_LAND_STICK_MS        380U
 #define POSHOLD_TOUCHDOWN_CONFIRM_MS      120U
+#define ALTHOLD_BARO_TOUCHDOWN_CONFIRM_MS 130U
 #define POSHOLD_TOF_STALE_LAND_MS         3000U
+#define ALTHOLD_TOF_OOR_LAND_MS           3200U
 #define POSHOLD_LAND_SAFETY_TIMEOUT_MS    15000U
+#define ALTHOLD_LAND_SAFETY_TIMEOUT_MS    28000U
 #define POSHOLD_XY_BRAKE_MIN_MS           220U
 #define POSHOLD_XY_BRAKE_SETTLE_MS        100U
 #define POSHOLD_XY_BRAKE_MAX_MS           1400U
@@ -81,6 +97,12 @@
 #define POSHOLD_LINK_SHUTDOWN_MS          1000U
 #define POSHOLD_SPINUP_LINK_GRACE_MS      250U
 #define POSHOLD_TAKEOFF_RETRY_WINDOW_MS   600U
+
+/* Mirror alt_sensor_cfg_t ordinals without coupling headers. */
+#define ALT_CFG_NONE      0U
+#define ALT_CFG_BARO_ONLY 1U
+#define ALT_CFG_TOF_ONLY  2U
+#define ALT_CFG_BARO_TOF  3U
 
 static float clampf(float v, float lo, float hi)
 {
@@ -121,15 +143,12 @@ static void enterPhase(poshold_state_t *ctx,
   ctx->phaseStartMs = nowMs;
   ctx->touchdownStartMs = 0U;
   ctx->nearGroundDescendStartMs = 0U;
+  ctx->tofOorStartMs = 0U;
   ctx->xyBrakeStartMs = 0U;
   ctx->xyBrakeCalmStartMs = 0U;
   ctx->pendingTakeoffUntilMs = 0U;
   ctx->highThrustNoLiftStartMs = 0U;
-  if (phase != POSHOLD_PHASE_GROUND) {
-    clearGroundIdle(ctx);
-  } else {
-    clearGroundIdle(ctx);
-  }
+  clearGroundIdle(ctx);
   ctx->spinupActive = (phase == POSHOLD_PHASE_SPINUP);
   ctx->landingProtection = (phase == POSHOLD_PHASE_LANDING);
   ctx->touchdownSpoolActive = false;
@@ -162,10 +181,29 @@ static void latchCurrentXYForLanding(poshold_state_t *ctx, const state_t *state)
   ctx->xyBrakeCalmStartMs = 0U;
 }
 
+static float getModeMaxHeightM(const poshold_input_t *input)
+{
+  if (input->inPosHoldMode) {
+    return POSHOLD_MAX_HEIGHT_M;
+  }
+  if (input->altSensorCfg == ALT_CFG_TOF_ONLY) {
+    return ALTHOLD_TOF_ONLY_MAX_HEIGHT_M;
+  }
+  return ALTHOLD_BARO_MAX_HEIGHT_M;
+}
+
+static float getModeTakeoffDeltaM(const poshold_input_t *input)
+{
+  if (!input->inPosHoldMode && input->altSensorCfg == ALT_CFG_BARO_ONLY) {
+    return ALTHOLD_BARO_TAKEOFF_HEIGHT_M;
+  }
+  return POSHOLD_TAKEOFF_HEIGHT_M;
+}
+
 static poshold_reason_t checkPreTakeoffInterlocks(const state_t *state,
                                                   const poshold_input_t *input)
 {
-  if (!input->inPosHoldMode) {
+  if (!input->inPosHoldMode && !input->inAltHoldMode) {
     return POSHOLD_REASON_WRONG_MODE;
   }
   if (input->tumbled) {
@@ -182,20 +220,59 @@ static poshold_reason_t checkPreTakeoffInterlocks(const state_t *state,
       fabsf(state->attitude.pitch) > POSHOLD_MAX_GROUND_TILT_DEG) {
     return POSHOLD_REASON_TILT_EXCESSIVE;
   }
-  if (!input->tofAlive) {
-    return POSHOLD_REASON_TOF_DEAD;
+
+  if (input->inPosHoldMode) {
+    if (!input->tofAlive) {
+      return POSHOLD_REASON_TOF_DEAD;
+    }
+    if (!input->tofEkfFresh || !isfinite(input->tofHeightM)) {
+      return POSHOLD_REASON_TOF_STALE;
+    }
+    if (input->tofHeightM < POSHOLD_GROUND_TOF_MIN_M) {
+      return POSHOLD_REASON_TOF_STALE;
+    }
+    if (input->tofHeightM > POSHOLD_GROUND_TOF_MAX_M) {
+      return POSHOLD_REASON_TOF_TOO_HIGH;
+    }
+    if (!input->flowAlive) {
+      return POSHOLD_REASON_FLOW_STALE;
+    }
+    return POSHOLD_REASON_NONE;
   }
-  if (!input->tofEkfFresh || !isfinite(input->tofHeightM)) {
-    return POSHOLD_REASON_TOF_STALE;
+
+  /* ALTHOLD_MODE sensor-specific pre-takeoff checks (Baro-only, ToF-only, Baro+ToF). */
+  if (input->altSensorCfg == ALT_CFG_TOF_ONLY) {
+    if (!input->tofAlive) {
+      return POSHOLD_REASON_TOF_DEAD;
+    }
+    if (!input->altEstReady || !input->tofEkfFresh || !isfinite(input->tofHeightM)) {
+      return POSHOLD_REASON_TOF_STALE;
+    }
+    if (input->tofHeightM < POSHOLD_GROUND_TOF_MIN_M) {
+      return POSHOLD_REASON_TOF_STALE;
+    }
+    if (input->tofHeightM > POSHOLD_GROUND_TOF_MAX_M) {
+      return POSHOLD_REASON_TOF_TOO_HIGH;
+    }
+    return POSHOLD_REASON_NONE;
   }
-  if (input->tofHeightM < POSHOLD_GROUND_TOF_MIN_M) {
-    return POSHOLD_REASON_TOF_STALE;
+
+  if (input->altSensorCfg == ALT_CFG_BARO_TOF) {
+    if (!input->tofAlive) {
+      return POSHOLD_REASON_TOF_DEAD;
+    }
+    if (!input->altEstReady || !input->tofEkfFresh || !isfinite(input->tofHeightM)) {
+      return POSHOLD_REASON_TOF_STALE;
+    }
+    if (input->tofHeightM > POSHOLD_GROUND_TOF_MAX_M) {
+      return POSHOLD_REASON_TOF_TOO_HIGH;
+    }
+    return POSHOLD_REASON_NONE;
   }
-  if (input->tofHeightM > POSHOLD_GROUND_TOF_MAX_M) {
-    return POSHOLD_REASON_TOF_TOO_HIGH;
-  }
-  if (!input->flowAlive) {
-    return POSHOLD_REASON_FLOW_STALE;
+
+  /* ALT_CFG_BARO_ONLY */
+  if (!input->altEstReady) {
+    return POSHOLD_REASON_BARO_NOT_READY;
   }
   return POSHOLD_REASON_NONE;
 }
@@ -238,7 +315,8 @@ void posholdStateStep(poshold_state_t *ctx,
     return;
   }
 
-  if (!input->inPosHoldMode) {
+  const bool isAltHold = (!input->inPosHoldMode && input->inAltHoldMode);
+  if (!input->inPosHoldMode && !input->inAltHoldMode) {
     enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_WRONG_MODE, nowMs);
     return;
   }
@@ -299,6 +377,10 @@ void posholdStateStep(poshold_state_t *ctx,
   float climbNorm = linkStabilize ? 0.0f : clampf(input->climbNorm, -1.0f, 1.0f);
   float bodyVxNorm = linkStabilize ? 0.0f : clampf(input->bodyVxNorm, -1.0f, 1.0f);
   float bodyVyNorm = linkStabilize ? 0.0f : clampf(input->bodyVyNorm, -1.0f, 1.0f);
+  float rollDegCmd = linkStabilize ? 0.0f :
+      (isfinite(input->rollDegCmd) ? clampf(input->rollDegCmd, -15.0f, 15.0f) : 0.0f);
+  float pitchDegCmd = linkStabilize ? 0.0f :
+      (isfinite(input->pitchDegCmd) ? clampf(input->pitchDegCmd, -15.0f, 15.0f) : 0.0f);
   float yawRateDegS = 0.0f;
   if (ctx->phase == POSHOLD_PHASE_HOVER && !linkStabilize && isfinite(input->yawRateDegS)) {
     const float rawYaw = clampf(input->yawRateDegS, -POSHOLD_YAW_RATE_MAX_DPS, POSHOLD_YAW_RATE_MAX_DPS);
@@ -308,6 +390,9 @@ void posholdStateStep(poshold_state_t *ctx,
       yawRateDegS = signY * ((fabsf(rawYaw) - yawDz) / (POSHOLD_YAW_RATE_MAX_DPS - yawDz)) * POSHOLD_YAW_RATE_MAX_DPS;
     }
   }
+
+  const float maxHeightM = getModeMaxHeightM(input);
+  const float takeoffDeltaM = getModeTakeoffDeltaM(input);
 
   switch (ctx->phase) {
     case POSHOLD_PHASE_GROUND: {
@@ -435,8 +520,8 @@ void posholdStateStep(poshold_state_t *ctx,
               (ctx->propTestSpinMs >= POSHOLD_ARM_IDLE_WARM_TAKEOFF_MS);
           ctx->pendingTakeoffUntilMs = 0U;
           ctx->groundZ = isfinite(state->position.z) ? fmaxf(0.0f, state->position.z) : 0.0f;
-          ctx->takeoffTargetZ = clampf(ctx->groundZ + POSHOLD_TAKEOFF_HEIGHT_M,
-                                       0.40f, POSHOLD_MAX_HEIGHT_M);
+          ctx->takeoffTargetZ = clampf(ctx->groundZ + takeoffDeltaM,
+                                       0.40f, maxHeightM);
           ctx->targetZ = ctx->groundZ;
           ctx->xyLocked = false;
           ctx->xyMoving = false;
@@ -454,6 +539,8 @@ void posholdStateStep(poshold_state_t *ctx,
             setpoint->mode.y = modeDisable;
             setpoint->mode.roll = modeAbs;
             setpoint->mode.pitch = modeAbs;
+            setpoint->attitude.roll = 0.0f;
+            setpoint->attitude.pitch = 0.0f;
             setpoint->mode.yaw = modeVelocity;
             setpoint->attitudeRate.yaw = 0.0f;
             return;
@@ -495,13 +582,31 @@ void posholdStateStep(poshold_state_t *ctx,
         enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_MANUAL_LAND, nowMs);
         return;
       }
-      if (!input->tofAlive) {
-        enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_TOF_DEAD, nowMs);
-        return;
-      }
-      if (!input->tofEkfFresh) {
-        enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_TOF_STALE, nowMs);
-        return;
+      if (isAltHold) {
+        if (input->altSensorCfg == ALT_CFG_TOF_ONLY ||
+            input->altSensorCfg == ALT_CFG_BARO_TOF) {
+          if (!input->tofAlive) {
+            enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_TOF_DEAD, nowMs);
+            return;
+          }
+          if (!input->tofEkfFresh) {
+            enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_TOF_STALE, nowMs);
+            return;
+          }
+        }
+        if (!input->altEstReady) {
+          enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_BARO_NOT_READY, nowMs);
+          return;
+        }
+      } else {
+        if (!input->tofAlive) {
+          enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_TOF_DEAD, nowMs);
+          return;
+        }
+        if (!input->tofEkfFresh) {
+          enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_TOF_STALE, nowMs);
+          return;
+        }
       }
       if (fabsf(state->attitude.roll) > POSHOLD_MAX_SPINUP_TILT_DEG ||
           fabsf(state->attitude.pitch) > POSHOLD_MAX_SPINUP_TILT_DEG) {
@@ -512,15 +617,13 @@ void posholdStateStep(poshold_state_t *ctx,
       uint32_t elapsed = nowMs - ctx->phaseStartMs;
       if (elapsed >= POSHOLD_SPINUP_DURATION_MS) {
         ctx->groundZ = isfinite(state->position.z) ? fmaxf(0.0f, state->position.z) : 0.0f;
-        ctx->takeoffTargetZ = clampf(ctx->groundZ + POSHOLD_TAKEOFF_HEIGHT_M,
-                                     0.40f, POSHOLD_MAX_HEIGHT_M);
+        ctx->takeoffTargetZ = clampf(ctx->groundZ + takeoffDeltaM,
+                                     0.40f, maxHeightM);
         /* Continuous vertical reference starts smoothly at groundZ with velocity
          * feedforward (zero step jump and zero mid-climb modeVelocity->modeAbs switch). */
         ctx->targetZ = ctx->groundZ;
         ctx->holdX = 0.0f;
         ctx->holdY = 0.0f;
-        /* Keep xyLocked=false until clearOfFloor so EKF XY is continuously zeroed
-         * while skids are still unweighting on a slightly tilted floor. */
         ctx->xyLocked = false;
         ctx->xyMoving = false;
         ctx->xyBraking = false;
@@ -534,6 +637,8 @@ void posholdStateStep(poshold_state_t *ctx,
         setpoint->mode.y = modeDisable;
         setpoint->mode.roll = modeAbs;
         setpoint->mode.pitch = modeAbs;
+        setpoint->attitude.roll = 0.0f;
+        setpoint->attitude.pitch = 0.0f;
         setpoint->mode.yaw = modeVelocity;
         return;
       }
@@ -555,6 +660,10 @@ void posholdStateStep(poshold_state_t *ctx,
       const float curZ = isfinite(state->position.z) ? state->position.z : ctx->groundZ;
       const float curVz = isfinite(state->velocity.z) ? state->velocity.z : 0.0f;
       const float relZ = fmaxf(0.0f, curZ - ctx->groundZ);
+      const bool hasTofInMode =
+          input->inPosHoldMode ||
+          input->altSensorCfg == ALT_CFG_TOF_ONLY ||
+          input->altSensorCfg == ALT_CFG_BARO_TOF;
 
       if (climbNorm <= POSHOLD_TAKEOFF_ABORT_STICK) {
         if (relZ < POSHOLD_TAKEOFF_ABORT_CUTOFF_Z_M) {
@@ -567,7 +676,7 @@ void posholdStateStep(poshold_state_t *ctx,
         enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_MANUAL_LAND, nowMs);
         setpoint->mode.z = modeVelocity;
         setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
-        if (ctx->xyLocked && input->flowAlive) {
+        if (!isAltHold && ctx->xyLocked && input->flowAlive) {
           setpoint->mode.x = modeAbs;
           setpoint->mode.y = modeAbs;
           setpoint->position.x = ctx->holdX;
@@ -575,35 +684,73 @@ void posholdStateStep(poshold_state_t *ctx,
         } else {
           setpoint->mode.roll = modeAbs;
           setpoint->mode.pitch = modeAbs;
+          setpoint->attitude.roll = isAltHold ? rollDegCmd : 0.0f;
+          setpoint->attitude.pitch = isAltHold ? pitchDegCmd : 0.0f;
         }
         setpoint->mode.yaw = modeVelocity;
         setpoint->attitudeRate.yaw = 0.0f;
         return;
       }
 
-      /* Require real VL53L1X focal clearance (>=45mm, outside PMW3901 near-field
-       * defocus zone) plus EKF Z rise so motor vibration on the ground (tof=0mm)
-       * cannot prematurely lock XY or inject defocused ground-blur spikes. */
       const bool tofClearOfFloor =
           input->tofAlive &&
           (input->tofRawMm >= POSHOLD_CLEAR_FLOOR_RAW_MM ||
            input->tofHeightM >= POSHOLD_CLEAR_FLOOR_Z_M);
-      const bool clearOfFloor =
-          tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.018f);
+      const bool clearOfFloor = hasTofInMode
+          ? (tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.018f))
+          : (relZ >= 0.045f);
       const bool airborne = (state->position.z >= ctx->groundZ + POSHOLD_AIRBORNE_DELTA_Z_M);
 
-      const bool tofOkNow = airborne ? (input->tofAlive && input->tofValidFresh)
-                                     : (input->tofAlive && input->tofEkfFresh);
-      if (!tofOkNow) {
-        ctx->targetZ = state->position.z;
-        latchCurrentXYForLanding(ctx, state);
-        enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_STALE, nowMs);
-        setpoint->mode.z = modeVelocity;
-        setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
-        setpoint->mode.roll = modeAbs;
-        setpoint->mode.pitch = modeAbs;
-        setpoint->mode.yaw = modeVelocity;
-        return;
+      if (!isAltHold) {
+        const bool tofOkNow = airborne ? (input->tofAlive && input->tofValidFresh)
+                                       : (input->tofAlive && input->tofEkfFresh);
+        if (!tofOkNow) {
+          ctx->targetZ = state->position.z;
+          latchCurrentXYForLanding(ctx, state);
+          enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_STALE, nowMs);
+          setpoint->mode.z = modeVelocity;
+          setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
+          setpoint->mode.roll = modeAbs;
+          setpoint->mode.pitch = modeAbs;
+          setpoint->mode.yaw = modeVelocity;
+          return;
+        }
+      } else {
+        /* ALTHOLD sensor validity during climb. */
+        if (input->altSensorCfg == ALT_CFG_TOF_ONLY) {
+          if (!input->tofAlive) {
+            ctx->targetZ = curZ;
+            enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_DEAD, nowMs);
+            setpoint->mode.z = modeVelocity;
+            setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
+            setpoint->mode.roll = modeAbs;
+            setpoint->mode.pitch = modeAbs;
+            setpoint->mode.yaw = modeVelocity;
+            return;
+          }
+          const bool tofOkClimb = airborne
+              ? (input->tofValidFresh || input->altTofRangeExceeded)
+              : input->tofEkfFresh;
+          if (!tofOkClimb) {
+            ctx->targetZ = curZ;
+            enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_STALE, nowMs);
+            setpoint->mode.z = modeVelocity;
+            setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
+            setpoint->mode.roll = modeAbs;
+            setpoint->mode.pitch = modeAbs;
+            setpoint->mode.yaw = modeVelocity;
+            return;
+          }
+        } else if (!input->altEstReady) {
+          ctx->targetZ = curZ;
+          enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_BARO_NOT_READY, nowMs);
+          setpoint->mode.z = modeVelocity;
+          setpoint->velocity.z = -ALTHOLD_BARO_LAND_SPEED_MS;
+          setpoint->mode.roll = modeAbs;
+          setpoint->mode.pitch = modeAbs;
+          setpoint->mode.yaw = modeVelocity;
+          return;
+        }
       }
 
       if (!airborne && elapsed >= POSHOLD_TAKEOFF_TIMEOUT_MS) {
@@ -611,8 +758,11 @@ void posholdStateStep(poshold_state_t *ctx,
         return;
       }
 
+      const bool stillPinnedOnFloor = hasTofInMode
+          ? (relZ < 0.014f && input->tofRawMm < 20)
+          : (relZ < 0.016f && fabsf(curVz) < 0.035f);
       if (elapsed >= ((POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS * 9U) / 10U) &&
-          input->highThrustNoLift && relZ < 0.014f && input->tofRawMm < 20) {
+          input->highThrustNoLift && stillPinnedOnFloor) {
         if (ctx->highThrustNoLiftStartMs == 0U) {
           ctx->highThrustNoLiftStartMs = (nowMs != 0U) ? nowMs : 1U;
         } else if ((nowMs - ctx->highThrustNoLiftStartMs) >=
@@ -627,9 +777,11 @@ void posholdStateStep(poshold_state_t *ctx,
 
       if (!ctx->takeoffUnweighted) {
         const bool tofBreakaway =
-            input->tofAlive && (input->tofRawMm >= 18) && (curVz >= 0.035f);
+            hasTofInMode && input->tofAlive && (input->tofRawMm >= 18) && (curVz >= 0.035f);
+        const bool baroBreakaway =
+            !hasTofInMode && (relZ >= 0.018f || (curVz >= 0.050f && elapsed >= 140U));
         if (relZ >= 0.012f || (curVz >= 0.045f && relZ >= 0.005f) ||
-            tofBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
+            tofBreakaway || baroBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
           ctx->takeoffUnweighted = true;
           ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
         }
@@ -650,10 +802,15 @@ void posholdStateStep(poshold_state_t *ctx,
           const float stepDt = (dt > 0.0f) ? dt : 0.010f;
           ctx->targetZ = clampf(ctx->targetZ + climbVel * stepDt,
                                 ctx->groundZ, ctx->takeoffTargetZ);
-          const float zLeash =
-              0.035f + 0.035f * clampf((relZ - 0.016f) / 0.050f, 0.0f, 1.0f);
+          const float zLeash = (!hasTofInMode)
+              ? (0.060f + 0.040f * clampf((relZ - 0.016f) / 0.080f, 0.0f, 1.0f))
+              : (0.035f + 0.035f * clampf((relZ - 0.016f) / 0.050f, 0.0f, 1.0f));
           if (ctx->targetZ > curZ + zLeash) {
             ctx->targetZ = clampf(curZ + zLeash, ctx->groundZ, ctx->takeoffTargetZ);
+          }
+          if (isAltHold && curZ > ctx->targetZ) {
+            /* Never drag an already-climbed ALTHOLD aircraft back down to a lagging ramp. */
+            ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
           }
         }
       }
@@ -663,10 +820,7 @@ void posholdStateStep(poshold_state_t *ctx,
       setpoint->mode.yaw = modeVelocity;
       setpoint->attitudeRate.yaw = 0.0f;
 
-      /* Dedicated vertical climb to (holdX=0, holdY=0): ignore right-stick XY
-       * inputs during automatic takeoff so accidental palm/bezel contact on the
-       * phone screen cannot bank mid-climb. */
-      if (clearOfFloor && input->flowAlive) {
+      if (!isAltHold && clearOfFloor && input->flowAlive) {
         if (!ctx->xyLocked) {
           ctx->holdX = 0.0f;
           ctx->holdY = 0.0f;
@@ -684,16 +838,22 @@ void posholdStateStep(poshold_state_t *ctx,
         setpoint->mode.y = modeDisable;
         setpoint->mode.roll = modeAbs;
         setpoint->mode.pitch = modeAbs;
-        setpoint->attitude.roll = 0.0f;
-        setpoint->attitude.pitch = 0.0f;
+        /* Full +-15 deg pilot right-stick authority immediately once unweighted off skids! */
+        const bool allowPilotTilt = isAltHold && (ctx->takeoffUnweighted || clearOfFloor);
+        setpoint->attitude.roll = allowPilotTilt ? rollDegCmd : 0.0f;
+        setpoint->attitude.pitch = allowPilotTilt ? pitchDegCmd : 0.0f;
       }
 
-      const bool reachedHeight =
-          (ctx->targetZ >= ctx->takeoffTargetZ - 0.008f) &&
-          (fabsf(curZ - ctx->takeoffTargetZ) <= POSHOLD_TAKEOFF_DONE_ERR_M);
+      const float doneErr = (!hasTofInMode)
+          ? ALTHOLD_BARO_TAKEOFF_DONE_ERR_M
+          : POSHOLD_TAKEOFF_DONE_ERR_M;
+      const bool reachedHeight = isAltHold
+          ? (curZ >= ctx->takeoffTargetZ - doneErr)
+          : ((ctx->targetZ >= ctx->takeoffTargetZ - 0.008f) &&
+             (fabsf(curZ - ctx->takeoffTargetZ) <= doneErr));
       if (airborne && (reachedHeight || elapsed >= POSHOLD_TAKEOFF_SETTLE_MS)) {
         ctx->targetZ = ctx->takeoffTargetZ;
-        if (!ctx->xyLocked) {
+        if (!isAltHold && !ctx->xyLocked) {
           ctx->holdX = state->position.x;
           ctx->holdY = state->position.y;
           ctx->xyLocked = true;
@@ -707,40 +867,134 @@ void posholdStateStep(poshold_state_t *ctx,
     }
 
     case POSHOLD_PHASE_HOVER: {
-      if (!input->tofAlive || !input->tofValidFresh) {
-        ctx->targetZ = state->position.z;
-        latchCurrentXYForLanding(ctx, state);
-        enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_STALE, nowMs);
-        setpoint->mode.z = modeVelocity;
-        setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
-        setpoint->mode.roll = modeAbs;
-        setpoint->mode.pitch = modeAbs;
-        setpoint->mode.yaw = modeVelocity;
-        return;
+      if (!isAltHold) {
+        if (!input->tofAlive || !input->tofValidFresh) {
+          ctx->targetZ = state->position.z;
+          latchCurrentXYForLanding(ctx, state);
+          enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_STALE, nowMs);
+          setpoint->mode.z = modeVelocity;
+          setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
+          setpoint->mode.roll = modeAbs;
+          setpoint->mode.pitch = modeAbs;
+          setpoint->mode.yaw = modeVelocity;
+          return;
+        }
+      } else {
+        /* ALTHOLD_MODE sensor envelope handling across Baro-only, ToF-only, and Baro+ToF:
+         * - Baro+ToF: climbs seamlessly past ToF ceiling on fused Baro+IMU (never aborts on ToF range loss).
+         * - ToF-only: if ToF hardware I2C dies -> emergency landing; if ToF exceeds max height ceiling ->
+         *   controlled IMU-Vz recovery descent (-0.12 m/s) back into ToF lock (or full landing if >3.2s).
+         * - Baro-only: if estimator becomes invalid -> controlled landing. */
+        if (input->altSensorCfg == ALT_CFG_TOF_ONLY) {
+          if (!input->tofAlive) {
+            ctx->targetZ = state->position.z;
+            enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_DEAD, nowMs);
+            setpoint->mode.z = modeVelocity;
+            setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
+            setpoint->mode.roll = modeAbs;
+            setpoint->mode.pitch = modeAbs;
+            setpoint->attitude.roll = rollDegCmd;
+            setpoint->attitude.pitch = pitchDegCmd;
+            setpoint->mode.yaw = modeVelocity;
+            setpoint->attitudeRate.yaw = -yawRateDegS;
+            return;
+          }
+          if (input->altTofRangeExceeded || !input->tofValidFresh) {
+            if (ctx->tofOorStartMs == 0U) {
+              ctx->tofOorStartMs = (nowMs != 0U) ? nowMs : 1U;
+            }
+            ctx->reason = POSHOLD_REASON_TOF_OUT_OF_RANGE;
+            if ((nowMs - ctx->tofOorStartMs) >= ALTHOLD_TOF_OOR_LAND_MS) {
+              ctx->targetZ = state->position.z;
+              enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_TOF_OUT_OF_RANGE, nowMs);
+              setpoint->mode.z = modeVelocity;
+              setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
+              setpoint->mode.roll = modeAbs;
+              setpoint->mode.pitch = modeAbs;
+              setpoint->attitude.roll = rollDegCmd;
+              setpoint->attitude.pitch = pitchDegCmd;
+              setpoint->mode.yaw = modeVelocity;
+              setpoint->attitudeRate.yaw = 0.0f;
+              return;
+            }
+            const float userPullVz = (climbNorm < -POSHOLD_Z_DEADZONE)
+                ? (-0.12f + climbNorm * 0.08f)
+                : -0.12f;
+            ctx->targetZ = clampf(state->position.z, 0.35f, 1.65f);
+            setpoint->mode.z = modeVelocity;
+            setpoint->velocity.z = userPullVz;
+            setpoint->mode.x = modeDisable;
+            setpoint->mode.y = modeDisable;
+            setpoint->mode.roll = modeAbs;
+            setpoint->mode.pitch = modeAbs;
+            setpoint->attitude.roll = rollDegCmd;
+            setpoint->attitude.pitch = pitchDegCmd;
+            setpoint->mode.yaw = modeVelocity;
+            setpoint->attitudeRate.yaw = -yawRateDegS;
+            return;
+          }
+          if (ctx->tofOorStartMs != 0U) {
+            ctx->tofOorStartMs = 0U;
+            ctx->targetZ = clampf(state->position.z, 0.18f, 1.65f);
+            if (ctx->reason == POSHOLD_REASON_TOF_OUT_OF_RANGE) {
+              ctx->reason = POSHOLD_REASON_NONE;
+            }
+          }
+        } else if (!input->altEstReady) {
+          ctx->targetZ = state->position.z;
+          enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_BARO_NOT_READY, nowMs);
+          setpoint->mode.z = modeVelocity;
+          setpoint->velocity.z = -ALTHOLD_BARO_LAND_SPEED_MS;
+          setpoint->mode.roll = modeAbs;
+          setpoint->mode.pitch = modeAbs;
+          setpoint->attitude.roll = rollDegCmd;
+          setpoint->attitude.pitch = pitchDegCmd;
+          setpoint->mode.yaw = modeVelocity;
+          setpoint->attitudeRate.yaw = 0.0f;
+          return;
+        }
       }
+
+      const bool baroOnlyMode = (isAltHold && input->altSensorCfg == ALT_CFG_BARO_ONLY);
+      const float maxClimbRate = baroOnlyMode ? ALTHOLD_BARO_CLIMB_RATE_MAX_MS : POSHOLD_CLIMB_RATE_MAX_MS;
+      const float maxDescRate = baroOnlyMode ? ALTHOLD_BARO_DESCENT_RATE_MAX_MS : POSHOLD_DESCENT_RATE_MAX_MS;
+      const float slowdownStartM = (!isAltHold) ? (POSHOLD_MAX_HEIGHT_M - 0.15f) :
+          ((input->altSensorCfg == ALT_CFG_TOF_ONLY) ? ALTHOLD_TOF_ONLY_SLOWDOWN_M : ALTHOLD_BARO_SLOWDOWN_M);
 
       float hoverVzFf = 0.0f;
       if (climbNorm > POSHOLD_Z_DEADZONE) {
         float scale = (climbNorm - POSHOLD_Z_DEADZONE) / (1.0f - POSHOLD_Z_DEADZONE);
-        hoverVzFf = scale * POSHOLD_CLIMB_RATE_MAX_MS;
+        float ceilingScale = 1.0f;
+        const float curH = fmaxf(state->position.z, ctx->targetZ);
+        if (curH > slowdownStartM && maxHeightM > slowdownStartM) {
+          ceilingScale = clampf((maxHeightM - curH) / (maxHeightM - slowdownStartM), 0.0f, 1.0f);
+        }
+        hoverVzFf = scale * maxClimbRate * ceilingScale;
         ctx->targetZ += hoverVzFf * dt;
         ctx->nearGroundDescendStartMs = 0U;
       } else if (climbNorm < -POSHOLD_Z_DEADZONE) {
         float scale = (-climbNorm - POSHOLD_Z_DEADZONE) / (1.0f - POSHOLD_Z_DEADZONE);
-        hoverVzFf = -scale * POSHOLD_DESCENT_RATE_MAX_MS;
+        hoverVzFf = -scale * maxDescRate;
         ctx->targetZ += hoverVzFf * dt;
 
+        const float landTrigZ = baroOnlyMode ? ALTHOLD_BARO_NEAR_GROUND_Z_M : POSHOLD_NEAR_GROUND_Z_M;
+        const uint32_t landConfirmMs = baroOnlyMode ? ALTHOLD_BARO_LAND_STICK_MS : POSHOLD_LAND_STICK_CONFIRM_MS;
+        const bool explicitBaroFullDown =
+            baroOnlyMode && (climbNorm <= -0.75f) && (state->position.z <= 0.60f);
         if (climbNorm <= POSHOLD_LAND_STICK_THRESHOLD &&
-            state->position.z <= POSHOLD_NEAR_GROUND_Z_M) {
+            (state->position.z <= landTrigZ || explicitBaroFullDown)) {
           if (ctx->nearGroundDescendStartMs == 0U) {
             ctx->nearGroundDescendStartMs = nowMs;
-          } else if ((nowMs - ctx->nearGroundDescendStartMs) >= POSHOLD_LAND_STICK_CONFIRM_MS) {
+          } else if ((nowMs - ctx->nearGroundDescendStartMs) >=
+                     (explicitBaroFullDown ? 550U : landConfirmMs)) {
             latchCurrentXYForLanding(ctx, state);
             enterPhase(ctx, POSHOLD_PHASE_LANDING, POSHOLD_REASON_MANUAL_LAND, nowMs);
             setpoint->mode.z = modeVelocity;
-            setpoint->velocity.z = -POSHOLD_LAND_FLARE_MIN_SPEED_MS;
+            setpoint->velocity.z = baroOnlyMode ? -ALTHOLD_BARO_FLARE_SPEED_MS : -POSHOLD_LAND_FLARE_MIN_SPEED_MS;
             setpoint->mode.roll = modeAbs;
             setpoint->mode.pitch = modeAbs;
+            setpoint->attitude.roll = isAltHold ? rollDegCmd : 0.0f;
+            setpoint->attitude.pitch = isAltHold ? pitchDegCmd : 0.0f;
             setpoint->mode.yaw = modeVelocity;
             return;
           }
@@ -751,10 +1005,23 @@ void posholdStateStep(poshold_state_t *ctx,
         ctx->nearGroundDescendStartMs = 0U;
       }
 
-      ctx->targetZ = clampf(ctx->targetZ, 0.08f, POSHOLD_MAX_HEIGHT_M);
+      const float minHoverTargetZ = baroOnlyMode ? 0.22f : 0.08f;
+      ctx->targetZ = clampf(ctx->targetZ, minHoverTargetZ, maxHeightM);
       setpoint->mode.z = modeAbs;
       setpoint->position.z = ctx->targetZ;
       setpoint->velocity.z = hoverVzFf;
+
+      if (isAltHold) {
+        setpoint->mode.x = modeDisable;
+        setpoint->mode.y = modeDisable;
+        setpoint->mode.roll = modeAbs;
+        setpoint->mode.pitch = modeAbs;
+        setpoint->attitude.roll = rollDegCmd;
+        setpoint->attitude.pitch = pitchDegCmd;
+        setpoint->mode.yaw = modeVelocity;
+        setpoint->attitudeRate.yaw = -yawRateDegS;
+        return;
+      }
 
       if (!input->flowAlive) {
         ctx->xyLocked = false;
@@ -829,10 +1096,6 @@ void posholdStateStep(poshold_state_t *ctx,
                                 state->position.y + POSHOLD_XY_REF_LEASH_M);
           }
         } else if (ctx->xyMoving) {
-          /* Stick released (MANUAL_BRAKE -> HOLD_LOCKED):
-           * keep modeAbs continuously (0 mode switch!), follow actual decelerating position
-           * while inner velocity PID + D-on-measurement brakes velocity cleanly to 0, then
-           * lock exact stopped position with 0.0 cm backward snapback (fixes 144649 L103-125). */
           ctx->xyLocked = false;
           ctx->xyBraking = true;
           ctx->xyLockStartMs = 0U;
@@ -891,9 +1154,6 @@ void posholdStateStep(poshold_state_t *ctx,
     }
 
     case POSHOLD_PHASE_LANDING: {
-      /* Immediate tip-over / obstacle-snag motor cutoff during landing descent
-       * (well above the 12 deg POSHOLD attitude limit): prevents a clipped skid
-       * from spinning an opposing motor at 65535 until full 170 deg inversion. */
       if (!isfinite(state->attitude.roll) || !isfinite(state->attitude.pitch) ||
           fabsf(state->attitude.roll) > POSHOLD_MAX_LANDING_TILT_DEG ||
           fabsf(state->attitude.pitch) > POSHOLD_MAX_LANDING_TILT_DEG) {
@@ -903,7 +1163,11 @@ void posholdStateStep(poshold_state_t *ctx,
       }
       uint32_t elapsed = nowMs - ctx->phaseStartMs;
       ctx->landingProtection = true;
-      const bool tofUsable = (input->tofAlive && input->tofEkfFresh);
+
+      const bool tofUsable = isAltHold
+          ? ((input->altSensorCfg == ALT_CFG_TOF_ONLY || input->altSensorCfg == ALT_CFG_BARO_TOF) &&
+             input->tofAlive && input->altTofActive && input->tofEkfFresh)
+          : (input->tofAlive && input->tofEkfFresh);
 
       float landingControlZ = isfinite(state->position.z) ? fmaxf(0.0f, state->position.z) : 0.0f;
       if (tofUsable) {
@@ -931,44 +1195,68 @@ void posholdStateStep(poshold_state_t *ctx,
         }
         setpoint->mode.z = modeVelocity;
         setpoint->velocity.z = -descentSpeed;
+      } else if (isAltHold) {
+        /* Baro-only landing, or Baro+ToF / ToF-only descending from above ToF lock:
+         * smoothly ramp descent speed via fused IMU+Baro Vz without relying on baro z==0. */
+        ctx->targetZ = landingControlZ;
+        float descentSpeed = ALTHOLD_BARO_LAND_SPEED_MS;
+        if (input->altSensorCfg == ALT_CFG_BARO_TOF && landingControlZ > 1.40f) {
+          descentSpeed = ALTHOLD_HIGH_LAND_SPEED_MS;
+        } else if (landingControlZ <= 0.48f || elapsed >= 2000U) {
+          const float flareBlend = (landingControlZ <= 0.22f || elapsed >= 3000U)
+              ? 0.0f
+              : clampf((landingControlZ - 0.22f) / 0.26f, 0.0f, 1.0f);
+          descentSpeed = ALTHOLD_BARO_FLARE_SPEED_MS +
+                         flareBlend * (ALTHOLD_BARO_LAND_SPEED_MS - ALTHOLD_BARO_FLARE_SPEED_MS);
+        }
+        if (elapsed < 600U) {
+          const float entryRamp = (float)elapsed / 600.0f;
+          descentSpeed *= (0.18f + 0.82f * entryRamp);
+        }
+        setpoint->mode.z = modeVelocity;
+        setpoint->velocity.z = -descentSpeed;
       } else {
         ctx->touchdownSpoolActive = false;
         setpoint->mode.z = modeVelocity;
         setpoint->velocity.z = -POSHOLD_LAND_SPEED_MS;
       }
 
-      if (ctx->touchdownSpoolActive || landingControlZ <= POSHOLD_LAND_XY_ABS_MIN_Z_M) {
-        ctx->landingVelModeLatch = true;
-      }
-      const bool flowQualityOk = (input->flowSqual == 0U || input->flowSqual >= 22U);
-      if (input->flowAlive && tofUsable && !ctx->touchdownSpoolActive &&
-          !ctx->landingVelModeLatch &&
-          landingControlZ > POSHOLD_LAND_XY_ABS_MIN_Z_M && ctx->xyLocked) {
-        /* Upper & mid descent (>7.5cm): hold exact horizontal spot below start of landing. */
-        setpoint->mode.x = modeAbs;
-        setpoint->mode.y = modeAbs;
-        setpoint->position.x = ctx->holdX;
-        setpoint->position.y = ctx->holdY;
-      } else if (input->flowAlive && tofUsable &&
-                 (flowQualityOk || ctx->touchdownSpoolActive ||
-                  landingControlZ <= POSHOLD_LAND_XY_VEL_MIN_Z_M ||
-                  input->tofRawMm <= POSHOLD_LAND_XY_VEL_MIN_RAW_MM)) {
-        /* Ground-effect cushion & touchdown spool-down (<=7.5cm): stay in modeVelocity(0,0)
-         * so controller_pid never wipes pidVX/pidVY learned hover trim while airborne.
-         * Above 2.4cm actively brakes lateral cushion drift; <=2.4cm / spool-down holds
-         * pure learned trim angle (zScale=0) with zero defocused near-floor flow kicks. */
-        setpoint->mode.x = modeVelocity;
-        setpoint->mode.y = modeVelocity;
-        setpoint->velocity_body = true;
-        setpoint->velocity.x = 0.0f;
-        setpoint->velocity.y = 0.0f;
-      } else {
+      if (isAltHold) {
         setpoint->mode.x = modeDisable;
         setpoint->mode.y = modeDisable;
         setpoint->mode.roll = modeAbs;
         setpoint->mode.pitch = modeAbs;
-        setpoint->attitude.roll = 0.0f;
-        setpoint->attitude.pitch = 0.0f;
+        setpoint->attitude.roll = rollDegCmd;
+        setpoint->attitude.pitch = pitchDegCmd;
+      } else {
+        if (ctx->touchdownSpoolActive || landingControlZ <= POSHOLD_LAND_XY_ABS_MIN_Z_M) {
+          ctx->landingVelModeLatch = true;
+        }
+        const bool flowQualityOk = (input->flowSqual == 0U || input->flowSqual >= 22U);
+        if (input->flowAlive && tofUsable && !ctx->touchdownSpoolActive &&
+            !ctx->landingVelModeLatch &&
+            landingControlZ > POSHOLD_LAND_XY_ABS_MIN_Z_M && ctx->xyLocked) {
+          setpoint->mode.x = modeAbs;
+          setpoint->mode.y = modeAbs;
+          setpoint->position.x = ctx->holdX;
+          setpoint->position.y = ctx->holdY;
+        } else if (input->flowAlive && tofUsable &&
+                   (flowQualityOk || ctx->touchdownSpoolActive ||
+                    landingControlZ <= POSHOLD_LAND_XY_VEL_MIN_Z_M ||
+                    input->tofRawMm <= POSHOLD_LAND_XY_VEL_MIN_RAW_MM)) {
+          setpoint->mode.x = modeVelocity;
+          setpoint->mode.y = modeVelocity;
+          setpoint->velocity_body = true;
+          setpoint->velocity.x = 0.0f;
+          setpoint->velocity.y = 0.0f;
+        } else {
+          setpoint->mode.x = modeDisable;
+          setpoint->mode.y = modeDisable;
+          setpoint->mode.roll = modeAbs;
+          setpoint->mode.pitch = modeAbs;
+          setpoint->attitude.roll = 0.0f;
+          setpoint->attitude.pitch = 0.0f;
+        }
       }
 
       setpoint->mode.yaw = modeVelocity;
@@ -983,18 +1271,12 @@ void posholdStateStep(poshold_state_t *ctx,
              input->tofRawMm <= POSHOLD_SPOOL_DOWN_RAW_MM) &&
             (state->velocity.z >= POSHOLD_TOUCHDOWN_VZ_MIN_MS &&
              state->velocity.z <= POSHOLD_TOUCHDOWN_VZ_MAX_MS);
-        /* Guard against floor-tap EKF Z bounce & impact vz spike (194340.csv & 152801.csv
-         * rows 380-381 where tofRawMm=32mm, est_z=0.021..-0.021m, est_vz=-0.96m/s):
-         * <=34mm laser range with EKF Z <=3.5cm after >=600ms confirms floor contact. */
         const bool tofSolidFloor =
             !directFloorContact &&
             (elapsed >= 600U) &&
             (state->position.z <= 0.035f) &&
             (input->tofRawMm >= 0 && input->tofRawMm <= 34) &&
             (input->tofHeightM <= 0.034f);
-        /* PX4 MulticopterLandDetector thrust-deficit floor confirmation: when skids rest
-         * on the floor (<=6.0cm, |vz|<=5.5cm/s) and collective drops <=80% of hover thrust,
-         * normal force is already supporting >=20% weight even if ToF recess reads 40-55mm. */
         const bool thrustDeficitFloor =
             !directFloorContact && !tofSolidFloor &&
             (elapsed >= 500U) &&
@@ -1013,6 +1295,40 @@ void posholdStateStep(poshold_state_t *ctx,
         } else if (tofSolidFloor) {
           requiredConfirmMs = 150U;
         }
+      } else if (isAltHold) {
+        /* Physics multi-cue touchdown detector for Baro-only (and ToF-lost fallback):
+         * Floor normal force arrests downward Vz (|vz|<=6.8 cm/s, quiet gyro/acc) while
+         * closed-loop Vz controller sheds collective below 77% (or 64% deep) of hover thrust.
+         * Works on any floor height (even raised tables) immune to +-30cm baro ground offset. */
+        const float absVz = isfinite(state->velocity.z) ? fabsf(state->velocity.z) : 1.0f;
+        const bool tofShowsAirborne =
+            (input->altSensorCfg == ALT_CFG_TOF_ONLY || input->altSensorCfg == ALT_CFG_BARO_TOF) &&
+            input->tofAlive && input->tofValidFresh &&
+            isfinite(input->tofHeightM) && (input->tofHeightM > 0.12f);
+        const bool notHighPreTof =
+            !tofShowsAirborne &&
+            !(input->altSensorCfg == ALT_CFG_TOF_ONLY && elapsed < 3500U) &&
+            !(input->altSensorCfg == ALT_CFG_BARO_TOF && input->tofAlive &&
+              landingControlZ > 0.75f && elapsed < 2500U);
+        const bool baroPrimaryContact =
+            notHighPreTof &&
+            (elapsed >= 650U) &&
+            input->thrustDeficitTouchdown &&
+            input->attitudeStationary &&
+            (absVz <= 0.072f);
+        const bool baroLowSkidContact =
+            notHighPreTof &&
+            (elapsed >= 900U) &&
+            (landingControlZ <= 0.12f) &&
+            input->thrustDeficitTouchdown &&
+            (absVz <= 0.085f);
+        const bool baroDeepContact =
+            !tofShowsAirborne &&
+            (elapsed >= 750U) &&
+            input->deepThrustDeficit &&
+            (absVz <= 0.065f);
+        touchdownNow = baroPrimaryContact || baroLowSkidContact || baroDeepContact;
+        requiredConfirmMs = (baroDeepContact || baroLowSkidContact) ? 110U : ALTHOLD_BARO_TOUCHDOWN_CONFIRM_MS;
       } else {
         touchdownNow = (elapsed >= POSHOLD_TOF_STALE_LAND_MS);
       }
@@ -1024,13 +1340,15 @@ void posholdStateStep(poshold_state_t *ctx,
         const uint32_t contactMs = nowMs - ctx->touchdownStartMs;
         const uint32_t spoolDelayMs =
             (requiredConfirmMs >= 800U) ? 650U :
-            ((requiredConfirmMs > POSHOLD_TOUCHDOWN_CONFIRM_MS) ? 15U : 10U);
-        if (tofUsable && contactMs >= spoolDelayMs) {
+            ((!tofUsable && isAltHold) ? 15U :
+             ((requiredConfirmMs > POSHOLD_TOUCHDOWN_CONFIRM_MS) ? 15U : 10U));
+        if ((tofUsable || isAltHold) && contactMs >= spoolDelayMs) {
           ctx->touchdownSpoolActive = true;
         }
       } else {
         ctx->touchdownStartMs = 0U;
-        if (!tofUsable || state->position.z > 0.06f) {
+        if ((!tofUsable && !isAltHold) || (tofUsable && state->position.z > 0.06f) ||
+            (!tofUsable && isAltHold && !input->thrustDeficitTouchdown)) {
           ctx->touchdownSpoolActive = false;
         }
       }
@@ -1038,7 +1356,10 @@ void posholdStateStep(poshold_state_t *ctx,
       const bool touchdownConfirmed =
           (ctx->touchdownStartMs != 0U &&
            (nowMs - ctx->touchdownStartMs) >= requiredConfirmMs);
-      const bool safetyTimeout = (elapsed >= POSHOLD_LAND_SAFETY_TIMEOUT_MS);
+      const uint32_t maxLandTimeoutMs = isAltHold
+          ? ALTHOLD_LAND_SAFETY_TIMEOUT_MS
+          : POSHOLD_LAND_SAFETY_TIMEOUT_MS;
+      const bool safetyTimeout = (elapsed >= maxLandTimeoutMs);
 
       if (touchdownConfirmed || safetyTimeout) {
         poshold_reason_t doneReason =
@@ -1077,22 +1398,24 @@ const char *posholdPhaseName(poshold_phase_t phase)
 const char *posholdReasonName(poshold_reason_t reason)
 {
   switch (reason) {
-    case POSHOLD_REASON_NONE:            return "NONE";
-    case POSHOLD_REASON_WRONG_MODE:      return "WRONG_MODE";
-    case POSHOLD_REASON_ESTOP:           return "ESTOP";
-    case POSHOLD_REASON_TUMBLED:         return "TUMBLED";
-    case POSHOLD_REASON_MOTORS_LOCKED:   return "MOTORS_LOCKED";
-    case POSHOLD_REASON_LOW_BATTERY:     return "LOW_BATTERY";
-    case POSHOLD_REASON_TILT_EXCESSIVE:  return "TILT_EXCESSIVE";
-    case POSHOLD_REASON_TOF_STALE:       return "TOF_STALE";
-    case POSHOLD_REASON_FLOW_STALE:      return "FLOW_STALE";
-    case POSHOLD_REASON_TAKEOFF_TIMEOUT: return "TAKEOFF_TIMEOUT";
-    case POSHOLD_REASON_MANUAL_LAND:     return "MANUAL_LAND";
-    case POSHOLD_REASON_LINK_LOST:       return "LINK_LOST";
-    case POSHOLD_REASON_LANDED:          return "LANDED";
-    case POSHOLD_REASON_TOF_DEAD:         return "TOF_DEAD";
-    case POSHOLD_REASON_TOF_TOO_HIGH:     return "TOF_TOO_HIGH";
-    case POSHOLD_REASON_PROP_MOTOR_FAULT: return "PROP_MOTOR_FAULT";
-    default:                              return "UNKNOWN";
+    case POSHOLD_REASON_NONE:              return "NONE";
+    case POSHOLD_REASON_WRONG_MODE:        return "WRONG_MODE";
+    case POSHOLD_REASON_ESTOP:             return "ESTOP";
+    case POSHOLD_REASON_TUMBLED:           return "TUMBLED";
+    case POSHOLD_REASON_MOTORS_LOCKED:     return "MOTORS_LOCKED";
+    case POSHOLD_REASON_LOW_BATTERY:       return "LOW_BATTERY";
+    case POSHOLD_REASON_TILT_EXCESSIVE:    return "TILT_EXCESSIVE";
+    case POSHOLD_REASON_TOF_STALE:         return "TOF_STALE";
+    case POSHOLD_REASON_FLOW_STALE:        return "FLOW_STALE";
+    case POSHOLD_REASON_TAKEOFF_TIMEOUT:   return "TAKEOFF_TIMEOUT";
+    case POSHOLD_REASON_MANUAL_LAND:       return "MANUAL_LAND";
+    case POSHOLD_REASON_LINK_LOST:         return "LINK_LOST";
+    case POSHOLD_REASON_LANDED:            return "LANDED";
+    case POSHOLD_REASON_TOF_DEAD:          return "TOF_DEAD";
+    case POSHOLD_REASON_TOF_TOO_HIGH:      return "TOF_TOO_HIGH";
+    case POSHOLD_REASON_PROP_MOTOR_FAULT:  return "PROP_MOTOR_FAULT";
+    case POSHOLD_REASON_BARO_NOT_READY:    return "BARO_NOT_READY";
+    case POSHOLD_REASON_TOF_OUT_OF_RANGE:  return "TOF_OUT_OF_RANGE";
+    default:                               return "UNKNOWN";
   }
 }

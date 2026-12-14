@@ -19,22 +19,24 @@ typedef enum {
 } poshold_phase_t;
 
 typedef enum {
-  POSHOLD_REASON_NONE            = 0,
-  POSHOLD_REASON_WRONG_MODE      = 1,
-  POSHOLD_REASON_ESTOP           = 2,
-  POSHOLD_REASON_TUMBLED         = 3,
-  POSHOLD_REASON_MOTORS_LOCKED   = 4,
-  POSHOLD_REASON_LOW_BATTERY     = 5,
-  POSHOLD_REASON_TILT_EXCESSIVE  = 6,
-  POSHOLD_REASON_TOF_STALE       = 7,
-  POSHOLD_REASON_FLOW_STALE      = 8,
-  POSHOLD_REASON_TAKEOFF_TIMEOUT = 9,
-  POSHOLD_REASON_MANUAL_LAND     = 10,
-  POSHOLD_REASON_LINK_LOST       = 11,
-  POSHOLD_REASON_LANDED          = 12,
-  POSHOLD_REASON_TOF_DEAD         = 13,
-  POSHOLD_REASON_TOF_TOO_HIGH     = 14,
-  POSHOLD_REASON_PROP_MOTOR_FAULT = 15,
+  POSHOLD_REASON_NONE              = 0,
+  POSHOLD_REASON_WRONG_MODE        = 1,
+  POSHOLD_REASON_ESTOP             = 2,
+  POSHOLD_REASON_TUMBLED           = 3,
+  POSHOLD_REASON_MOTORS_LOCKED     = 4,
+  POSHOLD_REASON_LOW_BATTERY       = 5,
+  POSHOLD_REASON_TILT_EXCESSIVE    = 6,
+  POSHOLD_REASON_TOF_STALE         = 7,
+  POSHOLD_REASON_FLOW_STALE        = 8,
+  POSHOLD_REASON_TAKEOFF_TIMEOUT   = 9,
+  POSHOLD_REASON_MANUAL_LAND       = 10,
+  POSHOLD_REASON_LINK_LOST         = 11,
+  POSHOLD_REASON_LANDED            = 12,
+  POSHOLD_REASON_TOF_DEAD          = 13,
+  POSHOLD_REASON_TOF_TOO_HIGH      = 14,
+  POSHOLD_REASON_PROP_MOTOR_FAULT  = 15,
+  POSHOLD_REASON_BARO_NOT_READY    = 16,
+  POSHOLD_REASON_TOF_OUT_OF_RANGE  = 17,
 } poshold_reason_t;
 
 typedef enum {
@@ -49,26 +51,35 @@ typedef enum {
 } poshold_cmd_t;
 
 typedef struct {
-  float    climbNorm;       /* [-1, +1], left stick vertical (0 = hold height) */
-  float    yawRateDegS;     /* deg/s, left stick horizontal */
-  float    bodyVxNorm;      /* [-1, +1], right stick forward/back (+forward) */
-  float    bodyVyNorm;      /* [-1, +1], right stick left/right (+left) */
+  float    climbNorm;           /* [-1, +1], left stick vertical (0 = hold height) */
+  float    yawRateDegS;         /* deg/s, left stick horizontal */
+  float    bodyVxNorm;          /* [-1, +1], right stick forward/back (+forward) */
+  float    bodyVyNorm;          /* [-1, +1], right stick left/right (+left) */
+  float    rollDegCmd;          /* deg, right stick roll + Web UI rollTrim in ALTHOLD */
+  float    pitchDegCmd;         /* deg, right stick pitch + Web UI pitchTrim in ALTHOLD */
   bool     inPosHoldMode;
+  bool     inAltHoldMode;
+  uint8_t  altSensorCfg;        /* 1 = BARO_ONLY, 2 = TOF_ONLY, 3 = BARO_TOF */
+  bool     altEstReady;         /* altitude estimator initialized & reference valid */
+  bool     altTofActive;        /* ToF currently active & reliable in height domain */
+  bool     altTofRangeExceeded; /* ToF ceiling exceeded while I2C polling alive */
+  bool     attitudeStationary;  /* low gyro XY & low vertical acc for baro touchdown */
+  bool     deepThrustDeficit;   /* collective <= 64% hover thrust during touchdown */
   bool     motorsLocked;
   bool     tumbled;
   bool     batteryCritical;
-  bool     tofAlive;        /* VL53L1X I2C polling alive within 400 ms */
-  bool     tofValidFresh;   /* VL53L1X RANGE_VALID within 400 ms (used airborne) */
-  bool     tofEkfFresh;     /* EKF received ToF (valid or ground near-field) within 400 ms */
-  float    tofHeightM;      /* downward ToF range in meters (0.0 m valid on ground) */
-  int16_t  tofRawMm;        /* signed raw VL53L1X RangeMilliMeter */
-  uint8_t  tofRawStatus;    /* raw VL53L1X RangeStatus */
-  bool     flowAlive;       /* PMW3901 SPI polling alive within 400 ms */
-  bool     flowMotionFresh; /* PMW3901 motion==0xB0 within 500 ms (diagnostic) */
-  uint8_t  flowSqual;       /* PMW3901 surface quality (0 = unknown/legacy caller) */
-  bool     thrustDeficitTouchdown; /* collective dropped <=80% hover thrust near floor */
+  bool     tofAlive;            /* VL53L1X I2C polling alive within 400 ms */
+  bool     tofValidFresh;       /* VL53L1X RANGE_VALID within 400 ms (used airborne) */
+  bool     tofEkfFresh;         /* Estimator received ToF (valid or ground near-field) within 400 ms */
+  float    tofHeightM;          /* downward ToF range in meters (0.0 m valid on ground) */
+  int16_t  tofRawMm;            /* signed raw VL53L1X RangeMilliMeter */
+  uint8_t  tofRawStatus;        /* raw VL53L1X RangeStatus */
+  bool     flowAlive;           /* PMW3901 SPI polling alive within 400 ms */
+  bool     flowMotionFresh;     /* PMW3901 motion==0xB0 within 500 ms (diagnostic) */
+  uint8_t  flowSqual;           /* PMW3901 surface quality (0 = unknown/legacy caller) */
+  bool     thrustDeficitTouchdown; /* collective dropped <=78-80% hover thrust near floor */
   bool     highThrustNoLift;       /* collective >=118% hover thrust during takeoff */
-  uint32_t linkAgeMs;       /* elapsed ms since last valid control packet */
+  uint32_t linkAgeMs;           /* elapsed ms since last valid control packet */
 } poshold_input_t;
 
 typedef struct {
@@ -78,6 +89,7 @@ typedef struct {
   uint32_t         lastUpdateMs;
   uint32_t         touchdownStartMs;
   uint32_t         nearGroundDescendStartMs;
+  uint32_t         tofOorStartMs;
   uint32_t         xyBrakeStartMs;
   uint32_t         xyBrakeCalmStartMs;
   uint32_t         xyLockStartMs;
@@ -164,7 +176,7 @@ void posholdStateStep(poshold_state_t *ctx,
 const char *posholdPhaseName(poshold_phase_t phase);
 const char *posholdReasonName(poshold_reason_t reason);
 
-/* Global POSHOLD runtime hooks used only when flight_mode == POSHOLD_MODE. */
+/* Global assisted-flight runtime hooks active in POSHOLD_MODE and ALTHOLD_MODE. */
 void posholdRuntimeReset(void);
 bool posholdRuntimeRequestCommand(poshold_cmd_t cmd);
 bool posholdRuntimeIsSpinupActive(void);
@@ -185,7 +197,7 @@ void posholdRuntimeGetLatestSample(poshold_log_sample_t *out);
 uint32_t posholdRuntimeGetRingLogCount(void);
 bool posholdRuntimeGetRingLogEntry(uint32_t indexFromOldest, poshold_log_sample_t *out);
 
-/* Cross-module POSHOLD estimator & adaptive trim hooks (active in POSHOLD_MODE only). */
+/* Cross-module estimator & adaptive trim hooks. */
 bool posholdEstimatorIsStationaryForZeroFlow(void);
 bool posholdEstimatorAllowSubpixelZeroFlow(uint8_t zeroStreak);
 float posholdControllerGetHoverThrustEstimate(void);
@@ -199,6 +211,13 @@ void posholdAttitudeSetHoverTorqueTrim(float rollCmd, float pitchCmd, float yawC
 void posholdAttitudeRescaleHoverRef(float oldHoverRef, float newHoverRef);
 void posholdEstimatorGetHoverAccBias(float *bx, float *by);
 void posholdEstimatorSetHoverAccBias(float bx, float by);
+
+/* Dedicated ALTHOLD_MODE-only calibration & trim hooks (strictly isolated from POSHOLD PDCA). */
+void altholdEstimatorGetGndGyroBias(float *bxDegS, float *byDegS, float *bzDegS);
+void altholdControllerSetHoverNorm(float hoverNorm);
+float altholdControllerGetHoverNorm(void);
+void altholdAttitudeSetHoverTorqueTrim(float rollCmd, float pitchCmd, float yawCmd);
+void altholdAttitudeGetHoverTorqueTrim(float *rollCmd, float *pitchCmd, float *yawCmd);
 
 /* Persistent NVS PDCA (Plan -> Do -> Check -> Act) self-learning lifecycle. */
 void posholdCalibEnsureLoaded(void);

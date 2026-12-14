@@ -117,7 +117,12 @@ static bool posholdLandingApplied = false;
 static bool posholdTouchdownSpoolApplied = false;
 static float posholdLastAirborneThrust = 0.0f;
 #define POSHOLD_DEFAULT_HOVER_NORM 35600.0f
+#define ALTHOLD_BARO_DEFAULT_HOVER_NORM 36600.0f
 static float posholdHoverThrustNorm = POSHOLD_DEFAULT_HOVER_NORM;
+static float altholdHoverThrustNorm = ALTHOLD_BARO_DEFAULT_HOVER_NORM;
+static float altholdLandingBaseNorm = ALTHOLD_BARO_DEFAULT_HOVER_NORM;
+static uint16_t altholdLandingSteps = 0U;
+static bool altholdFloorStallLatched = false;
 static float posholdLearnedHoverThrust = 0.0f;
 static float posholdVbatFilt = 3.65f;
 static bool posholdVbatFiltInited = false;
@@ -310,12 +315,27 @@ float posholdControllerGetVbatScale(void)
 static float posholdEstimateHoverThrustSeed(void)
 {
   /* Continuous physics-based voltage normalization:
-   * T_hover(Vbat) = posholdHoverThrustNorm * (3.65V / Vbat_filt), where
-   * posholdHoverThrustNorm adapts online to exact airframe mass & prop efficiency. */
+   * T_hover(Vbat) = activeHoverNorm * (3.65V / Vbat_filt)^1.75, keeping
+   * POSHOLD_MODE and ALTHOLD_MODE hover baselines strictly decoupled. */
   const float vScale = posholdControllerGetVbatScale();
-  const float est = constrain(posholdHoverThrustNorm * vScale, 28500.0f, 55500.0f);
+  const float activeNorm = (get_flight_mode() == ALTHOLD_MODE)
+                               ? altholdHoverThrustNorm
+                               : posholdHoverThrustNorm;
+  const float est = constrain(activeNorm * vScale, 28500.0f, 55500.0f);
   posholdLearnedHoverThrust = est;
   return est;
+}
+
+void altholdControllerSetHoverNorm(float hoverNorm)
+{
+  if (isfinite(hoverNorm) && hoverNorm >= 28000.0f && hoverNorm <= 49000.0f) {
+    altholdHoverThrustNorm = hoverNorm;
+  }
+}
+
+float altholdControllerGetHoverNorm(void)
+{
+  return altholdHoverThrustNorm;
 }
 
 float posholdControllerGetHoverThrustEstimate(void)
@@ -924,6 +944,267 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     return;
   }
 
+  /* Unified voltage-compensated vertical Z controller for ALTHOLD_MODE
+   * (Baro-only, ToF-only, and height-domain Baro+ToF fusion). Leaves attitude->roll
+   * and attitude->pitch untouched for pilot right-stick + trim attitude control. */
+  if (get_flight_mode() == ALTHOLD_MODE) {
+    posholdGainsActive = true;
+    const bool tofActive = positionEstimatorAltitudeIsTofActive();
+    const float vScaleNow = posholdControllerGetVbatScale();
+
+    if (posholdLandingActive && !posholdLandingApplied) {
+      pidReset(&this.pidZ.pid);
+      const float baseHover = (posholdLastAirborneThrust >= 28000.0f)
+                                  ? posholdLastAirborneThrust
+                                  : posholdEstimateHoverThrustSeed();
+      altholdLandingBaseNorm =
+          constrain(baseHover / fmaxf(vScaleNow, 0.76f), 30000.0f, 48000.0f);
+      posholdLandingCeiling = constrain(altholdLandingBaseNorm * vScaleNow + 2400.0f,
+                                        29000.0f, 60000.0f);
+      altholdLandingSteps = 0U;
+      altholdFloorStallLatched = false;
+      posholdLandingApplied = true;
+      posholdTouchdownSpoolApplied = false;
+    } else if (!posholdLandingActive) {
+      altholdLandingSteps = 0U;
+      altholdFloorStallLatched = false;
+      posholdLandingApplied = false;
+      posholdTouchdownSpoolApplied = false;
+    }
+
+    if (setpoint->mode.z == modeDisable) {
+      posholdTakeoffProbeActive = false;
+      posholdTakeoffProbeTicks = 0U;
+      *thrust = setpoint->thrust;
+      return;
+    }
+
+    float setpointVz = setpoint->velocity.z;
+    if (setpoint->mode.z == modeAbs) {
+      this.pidZ.pid.kp = tofActive ? 1.55f : 1.15f;
+      this.pidZ.pid.ki = 0.0f;
+      this.pidZ.pid.integ = 0.0f;
+      const float zLimit = fmaxf(zVelMax, 0.5f) * velMaxOverhead;
+      setpointVz = constrain(
+          this.pidZ.pid.kp * (setpoint->position.z - state->position.z) + setpoint->velocity.z,
+          -zLimit, zLimit);
+    } else {
+      setpointVz = constrain(setpoint->velocity.z, -0.60f, 0.60f);
+    }
+
+    const float vScale = posholdControllerGetVbatScale();
+    const float hoverThrustCenter = posholdEstimateHoverThrustSeed();
+
+    /* Smooth ~0.24s liftoff unweighting ramp before closed-loop pidVZ engagement. */
+    if (posholdRuntimeIsTakeoffActive() && !posholdLandingActive &&
+        !posholdRuntimeIsTakeoffUnweighted()) {
+      if (!posholdTakeoffProbeActive) {
+        posholdTakeoffProbeActive = true;
+        posholdTakeoffProbeTicks = 0U;
+        posholdTakeoffProbeThrust =
+            constrain(0.72f * hoverThrustCenter, POSHOLD_PROBE_START_THRUST, 44000.0f);
+      }
+      posholdTakeoffProbeTicks++;
+      const float probeCeil =
+          constrain(1.02f * hoverThrustCenter, 30500.0f, POSHOLD_PROBE_MAX_THRUST);
+      const float probeRate = 0.88f * hoverThrustCenter;
+      posholdTakeoffProbeThrust = constrain(
+          posholdTakeoffProbeThrust + probeRate * DT,
+          POSHOLD_PROBE_START_THRUST, probeCeil);
+      this.pidVZ.pid.integ = 0.0f;
+      *thrust = posholdTakeoffProbeThrust;
+      posholdLastAirborneThrust = posholdTakeoffProbeThrust;
+      return;
+    }
+
+    if (posholdTakeoffProbeActive && !posholdLandingActive) {
+      this.pidVZ.pid.integ = 0.0f;
+      posholdTakeoffRampSteps = 0U;
+      posholdTakeoffProbeActive = false;
+      posholdTakeoffProbeTicks = 0U;
+    }
+
+    this.pidVZ.pid.outputLimit = (UINT16_MAX / 2 / thrustScale);
+    float thrustRaw = 0.0f;
+    bool baroSurfaceContactNow = false;
+    if (posholdLandingActive) {
+      if (altholdLandingSteps < 60000U) {
+        altholdLandingSteps++;
+      }
+      this.pidVZ.pid.kp = 23.0f;
+      this.pidVZ.pid.ki = POSHOLD_TAKEOFF_VZ_KI;
+      if (tofActive) {
+        if (state->position.z <= 0.095f &&
+            state->velocity.z > -0.095f && !posholdTouchdownSpoolActive) {
+          this.pidVZ.pid.integ = constrain(this.pidVZ.pid.integ - 0.55f * DT,
+                                           -this.pidVZ.pid.iLimit,
+                                           this.pidVZ.pid.iLimit);
+        }
+      } else if (!posholdTouchdownSpoolActive && altholdLandingSteps >= 55U) {
+        const bool vzStalled =
+            (fabsf(state->velocity.z) <= 0.068f) &&
+            ((setpointVz - state->velocity.z) < -0.040f);
+        const bool floorNormalImpact =
+            (state->position.z <= 0.16f) &&
+            isfinite(state->acc.z) && (state->acc.z >= 0.14f) &&
+            (state->velocity.z > -0.20f);
+        baroSurfaceContactNow = vzStalled || floorNormalImpact;
+        if (baroSurfaceContactNow) {
+          /* Baro-only / ToF-fallback floor-contact unload: shed collective smoothly
+           * through ground-effect cushion without allowing a floor-bounce thrust spike. */
+          this.pidVZ.pid.integ = constrain(this.pidVZ.pid.integ - 1.25f * DT,
+                                           -this.pidVZ.pid.iLimit,
+                                           this.pidVZ.pid.iLimit);
+        }
+      }
+      const float savedVzInteg = this.pidVZ.pid.integ;
+      (void)runPid(state->velocity.z, &this.pidVZ, setpointVz, DT);
+      const float rawDelta = this.pidVZ.pid.integ - savedVzInteg;
+      /* Allow full descent rate tracking in free air while blocking upward bounce windup
+       * once near-ground / floor contact begins. */
+      float kiScale = POSHOLD_LANDING_VZ_KI_SCALE;
+      if (!tofActive) {
+        if (baroSurfaceContactNow || altholdFloorStallLatched || state->position.z <= 0.18f) {
+          kiScale = (rawDelta < 0.0f) ? 0.90f : 0.0f;
+        } else {
+          kiScale = (rawDelta < 0.0f) ? 0.65f : 0.35f;
+        }
+      }
+      this.pidVZ.pid.integ = constrain(savedVzInteg + kiScale * rawDelta,
+                                       -this.pidVZ.pid.iLimit,
+                                       this.pidVZ.pid.iLimit);
+      this.pidVZ.pid.outP = 23.0f * this.pidVZ.pid.error;
+      this.pidVZ.pid.outI = this.pidVZ.pid.ki * this.pidVZ.pid.integ;
+      thrustRaw = constrain(this.pidVZ.pid.outP + this.pidVZ.pid.outI,
+                            -this.pidVZ.pid.outputLimit,
+                            this.pidVZ.pid.outputLimit);
+    } else {
+      this.pidVZ.pid.kp = tofActive ? POSHOLD_TAKEOFF_VZ_KP : 19.0f;
+      this.pidVZ.pid.ki = tofActive ? POSHOLD_TAKEOFF_VZ_KI : 12.0f;
+      thrustRaw = runPid(state->velocity.z, &this.pidVZ, setpointVz, DT);
+      if (tofActive && posholdRuntimeIsTakeoffActive() &&
+          state->position.z < 0.012f && state->velocity.z < 0.04f &&
+          this.pidVZ.pid.integ > 0.16f) {
+        this.pidVZ.pid.integ = 0.16f;
+        this.pidVZ.pid.outI = this.pidVZ.pid.ki * this.pidVZ.pid.integ;
+        thrustRaw = constrain(this.pidVZ.pid.outP + this.pidVZ.pid.outI + this.pidVZ.pid.outD,
+                              -this.pidVZ.pid.outputLimit,
+                              this.pidVZ.pid.outputLimit);
+      }
+    }
+
+    float commandedThrust = hoverThrustCenter + thrustRaw * thrustScale * vScale;
+    /* Apply height-indexed IGE ground-effect relief ONLY when ToF provides true mm floor distance. */
+    if (tofActive && state->position.z < 0.145f) {
+      const float baseHover = (posholdLandingActive && posholdLastAirborneThrust >= 28000.0f)
+                                  ? posholdLastAirborneThrust
+                                  : hoverThrustCenter;
+      const float geZ = fmaxf(0.0f, state->position.z);
+      const float geFrac = constrain((0.145f - geZ) / (0.145f - 0.030f), 0.0f, 1.0f);
+      const float geComp = (0.065f * geFrac + 0.085f * geFrac * geFrac) * baseHover;
+      if (posholdLandingActive) {
+        commandedThrust -= geComp;
+      } else if (posholdRuntimeIsTakeoffActive() &&
+                 posholdRuntimeIsTakeoffUnweighted() &&
+                 (state->velocity.z >= 0.045f || state->position.z >= 0.012f)) {
+        commandedThrust -= 0.78f * geComp;
+      }
+    }
+
+    if (commandedThrust < (float)this.thrustMin) {
+      commandedThrust = (float)this.thrustMin;
+    }
+    if (commandedThrust > (float)UINT16_MAX) {
+      commandedThrust = (float)UINT16_MAX;
+    }
+    *thrust = commandedThrust;
+
+    if (posholdTakeoffRampSteps > 0U && !posholdLandingActive) {
+      const float progress =
+          (float)(POSHOLD_TAKEOFF_RAMP_STEPS + 1U - posholdTakeoffRampSteps) /
+          (float)POSHOLD_TAKEOFF_RAMP_STEPS;
+      const float rampStart = constrain(0.84f * hoverThrustCenter, 24000.0f, 44000.0f);
+      const float rampTop = constrain(1.06f * hoverThrustCenter, 33000.0f, 57000.0f);
+      const float rampCeiling = rampStart + progress * (rampTop - rampStart);
+      if (*thrust > rampCeiling) {
+        *thrust = rampCeiling;
+      }
+      posholdTakeoffRampSteps--;
+    }
+
+    if (posholdLandingActive) {
+      const float dynLandingHover =
+          constrain(altholdLandingBaseNorm * vScale, 28500.0f, 56500.0f);
+      if (!posholdTouchdownSpoolActive) {
+        if (!tofActive && altholdFloorStallLatched && state->velocity.z < -0.15f) {
+          /* Re-enable full braking ceiling if descending off an elevated obstacle/step. */
+          altholdFloorStallLatched = false;
+        }
+        if (!altholdFloorStallLatched) {
+          /* Dynamically track Vbat sag during mid-air descent so braking never starves. */
+          posholdLandingCeiling =
+              constrain(dynLandingHover + 2400.0f, 29000.0f, 60000.0f);
+        }
+        if (tofActive && state->position.z <= 0.065f && state->position.z >= 0.0f) {
+          const float minFloorCap = 0.58f * hoverThrustCenter;
+          const float nearFloorCap = *thrust + 200.0f;
+          if (nearFloorCap < posholdLandingCeiling && nearFloorCap >= minFloorCap) {
+            posholdLandingCeiling = nearFloorCap;
+          }
+        } else if (!tofActive && (baroSurfaceContactNow || altholdFloorStallLatched)) {
+          const float minBaroFloorCap = 0.52f * dynLandingHover;
+          const float contactCap = fmaxf(*thrust + 120.0f, minBaroFloorCap);
+          if (*thrust <= 0.90f * dynLandingHover) {
+            altholdFloorStallLatched = true;
+          }
+          if (altholdFloorStallLatched && contactCap < posholdLandingCeiling) {
+            posholdLandingCeiling = contactCap;
+          }
+        }
+      }
+      if (posholdTouchdownSpoolActive) {
+        if (!posholdTouchdownSpoolApplied) {
+          if (posholdLandingCeiling > *thrust) {
+            posholdLandingCeiling = *thrust;
+          }
+          posholdTouchdownSpoolApplied = true;
+        }
+        posholdLandingCeiling -= POSHOLD_SPOOL_DOWN_RATE_PER_S * DT;
+        if (posholdLandingCeiling < (float)this.thrustMin) {
+          posholdLandingCeiling = (float)this.thrustMin;
+        }
+      } else {
+        posholdTouchdownSpoolApplied = false;
+      }
+      if (*thrust > posholdLandingCeiling) {
+        *thrust = posholdLandingCeiling;
+      }
+    } else if (setpoint->mode.z != modeDisable) {
+      if (posholdLastAirborneThrust <= 0.0f) {
+        posholdLastAirborneThrust = *thrust;
+      } else {
+        posholdLastAirborneThrust += 0.10f * (*thrust - posholdLastAirborneThrust);
+      }
+      if (setpoint->mode.z == modeAbs && state->position.z > 0.24f &&
+          fabsf(setpoint->velocity.z) < 0.02f &&
+          fabsf(state->velocity.z) < 0.08f &&
+          fabsf(state->attitude.roll) < 3.5f && fabsf(state->attitude.pitch) < 3.5f) {
+        const float normSample = constrain(*thrust / vScale, 28000.0f, 49000.0f);
+        const float boundedDiff =
+            constrain(normSample - altholdHoverThrustNorm, -3200.0f, 3200.0f);
+        const float deltaNorm = 0.06f * boundedDiff;
+        altholdHoverThrustNorm += deltaNorm;
+        if (this.pidVZ.pid.ki > 0.1f) {
+          this.pidVZ.pid.integ = constrain(
+              this.pidVZ.pid.integ - deltaNorm / (this.pidVZ.pid.ki * thrustScale),
+              -this.pidVZ.pid.iLimit, this.pidVZ.pid.iLimit);
+        }
+        posholdLearnedHoverThrust = constrain(altholdHoverThrustNorm * vScale, 28500.0f, 55500.0f);
+      }
+    }
+    return;
+  }
+
   if (posholdGainsActive) {
     this.pidX.pid.kp = this.pidX.init.kp;
     this.pidX.pid.ki = this.pidX.init.ki;
@@ -1150,11 +1431,13 @@ void positionControllerResetZPID(void)
 {
   pidReset(&this.pidZ.pid);
   pidReset(&this.pidVZ.pid);
+  altholdLandingSteps = 0U;
+  altholdFloorStallLatched = false;
   posholdLandingApplied = false;
   posholdTouchdownSpoolApplied = false;
   posholdLastAirborneThrust = 0.0f;
   posholdLandingCeiling = 0.0f;
-  if (get_flight_mode() == POSHOLD_MODE) {
+  if (get_flight_mode() == POSHOLD_MODE || get_flight_mode() == ALTHOLD_MODE) {
     posholdTakeoffRampSteps = POSHOLD_TAKEOFF_RAMP_STEPS;
     posholdTakeoffProbeActive = false;
     posholdTakeoffProbeTicks = 0U;
@@ -1192,6 +1475,8 @@ void positionControllerResetAllPID()
   posholdTakeoffProbeThrust = POSHOLD_PROBE_START_THRUST;
   posholdLandingActive = false;
   posholdTouchdownSpoolActive = false;
+  altholdLandingSteps = 0U;
+  altholdFloorStallLatched = false;
   posholdLandingApplied = false;
   posholdTouchdownSpoolApplied = false;
   posholdLastAirborneThrust = 0.0f;

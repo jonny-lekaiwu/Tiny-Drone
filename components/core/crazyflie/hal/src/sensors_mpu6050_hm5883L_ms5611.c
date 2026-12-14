@@ -361,12 +361,16 @@ void processBarometerMeasurements(const uint8_t *buffer)
         {
             float pressurePa = 0.0f;
             float temperatureC = 0.0f;
-            nextBarometerRead = now + M2T(80);
+            const bool fastAltBaro = (get_flight_mode() == ALTHOLD_MODE);
+            nextBarometerRead = now + (fastAltBaro ? M2T(15) : M2T(80));
 
             if (barometerRead(&barometer, &pressurePa, &temperatureC)) 
             {
                 const float asl = 44330.0f * (1.0f - powf(pressurePa / 101325.0f, 0.19029495f));
                 if (isfinite(asl)) {
+                    if (fastAltBaro) {
+                        nextBarometerRead = now + M2T(58);
+                    }
                     sensorData.baro.pressure = pressurePa * 0.01f;
                     sensorData.baro.temperature = temperatureC;
                     sensorData.baro.asl = asl;
@@ -476,7 +480,7 @@ static void sensorsDeviceInit(void)
 {
     isMagnetometerPresent = false;
     isBarometerPresent = false;
-    positionEstimatorAltitudeEnableRobustFusion(false);
+    positionEstimatorAltitudeConfigureSensors(false, false);
 
     // Wait for sensors to startup
     while (xTaskGetTickCount() < 2000){
@@ -667,14 +671,24 @@ static void sensorsDeviceInit(void)
     }
 #endif
 
+    {
+        bool hasTofSensor = false;
+#ifdef SENSORS_ENABLE_RANGE_VL53L1X
+        hasTofSensor = hasTofSensor || isVl53l1xPresent;
+#endif
+#ifdef SENSORS_ENABLE_RANGE_VL53L0X
+        hasTofSensor = hasTofSensor || isVl53l0xPresent;
+#endif
+        positionEstimatorAltitudeConfigureSensors(isBarometerPresent, hasTofSensor);
+    }
+
     if (isVl53l1xPresent) {
         setCommandermode(isPmw3901Present ? POSHOLD_MODE : ALTHOLD_MODE);
     }
 #ifdef SENSORS_ENABLE_PRESSURE_BAROMETER
     else if (isBarometerPresent) {
-        /* The existing altitude estimator fuses barometer height with the
-         * gravity-compensated accelerometer vertical velocity. The existing
-         * position PID then supplies altitude and vertical-speed cascades. */
+        /* The altitude estimator fuses barometer height (and ToF when present)
+         * with gravity-compensated accelerometer vertical velocity. */
         setCommandermode(ALTHOLD_MODE);
     }
 #endif

@@ -170,15 +170,16 @@ void zRanger2Task(void* arg)
 
     // Publish and enqueue only valid measurements. Invalid samples must not
     // overwrite the last usable height exposed through rangeGet().
+    const uint8_t fmNow = get_flight_mode();
     if (strictValid) {
       rangeSet(rangeDown, range_last / 1000.0f);
       float distance = (float)range_last * 0.001f; // Scale from [mm] to [m]
       float stdDev = expStdA * (1.0f  + expf( expCoeff * (distance - expPointA)));
       rangeEnqueueDownRangeInEstimator(distance, stdDev, nowTick);
-    } else if (get_flight_mode() == POSHOLD_MODE &&
+    } else if ((fmNow == POSHOLD_MODE || fmNow == ALTHOLD_MODE) &&
                measurementOk &&
                rawMm >= -60 && rawMm <= 60) {
-      /* POSHOLD-only near-field ground anchor (matches Crazyflie zranger2). */
+      /* Near-field ground anchor (0..60 mm) for POSHOLD and ALTHOLD (ToF-only / Baro+ToF). */
       float distance = (float)range_last * 0.001f;
       rangeSet(rangeDown, distance);
       rangeEnqueueDownRangeInEstimator(distance, 0.03f, nowTick);
