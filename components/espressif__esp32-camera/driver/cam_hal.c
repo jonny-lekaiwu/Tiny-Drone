@@ -588,10 +588,12 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
 #ifdef CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO
         cam_obj->recv_size = cam_obj->width * cam_obj->height / 5;
         if (!cam_obj->psram_mode && cam_obj->width == 320 &&
-            cam_obj->height == 240 && cam_obj->recv_size > 11264) {
-            /* Right-size non-PSRAM QVGA JPEG framebuffer to 11 KB (SVGA->QVGA
-             * GAINCEILING_2X QS=12 JPEG is ~4.5-6.5 KB), saving 8 KB DRAM. */
-            cam_obj->recv_size = 11264;
+            cam_obj->height == 240) {
+            /* Size non-PSRAM JPEG framebuffer to 16 KB (16,384 B; 15,360 B max
+             * JPEG payload) so runtime dual-profile switching between 320x240
+             * (UDP controller) and 480x272 16:9 widescreen (Web Remote) never
+             * triggers FB-OVF or requires camera deinit/reinit heap churn. */
+            cam_obj->recv_size = 16384;
         }
 #else
         cam_obj->recv_size = CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE;

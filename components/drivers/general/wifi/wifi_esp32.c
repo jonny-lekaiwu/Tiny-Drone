@@ -96,7 +96,7 @@ static TaskHandle_t s_udpVideoTaskHandle = NULL;
 #endif
 
 #define WEB_HTML_SEND_CHUNK_SIZE      2048U
-#define WEB_FRAME_FIXED_CAP           11264U
+#define WEB_FRAME_FIXED_CAP           15360U
 #define WIFI_UDP_RX_STACK_OPT         2816U
 #define WIFI_UDP_TX_STACK_OPT         2048U
 #define WIFI_WEB_VIDEO_WS_STACK_OPT   3072U
@@ -321,7 +321,7 @@ typedef struct __attribute__((packed))
  * ============================================================================ */
 #define RAW_VIDEO_WS_PORT           81U
 #define RAW_VIDEO_WS_LANES          3U
-#define RAW_VIDEO_WS_SO_SNDBUF      8640
+#define RAW_VIDEO_WS_SO_SNDBUF      11520
 #define RAW_VIDEO_WS_TAIL_STALL_MS  240U
 #define RAW_VIDEO_WS_IDLE_STALL_MS  260U
 #define RAW_VIDEO_WS_FRAME_HDR      4U
@@ -1171,30 +1171,43 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
 }
 
 /* ============================================================================
- * Switchable Closed-Loop Adaptive JPEG Quality Controller (Default: ON)
+ * Dual-Profile Auto-Resolution Engine + Switchable Closed-Loop Adaptive QS
  *
- * Refined from v02.00.16 hardware telemetry:
- *   - Only counts a lane as congested if its TCP send buffer has remained
- *     stalled >= 90 ms (3+ VSYNC intervals), NEVER on normal 15-35 ms TCP ACK
- *     pipelining across the 3 striped lanes (eliminating false QS=12->22 jumps
- *     when rcy=0, sup=0, pend=0B!).
- *   - Enabled (default, "qs=10..18:auto"):
- *       * Stays at peak clarity QS=10 during normal 35-39 FPS streaming.
- *       * Steps up gently (max QS=18) ONLY on real congestion (sup/rcy/udpDrop
- *         or >=90 ms lane stall) or >7,900 B oversize frames, and recovers
- *         all the way back to QS=10 whenever frames are <6,800 B.
- *   - Disabled via Web UI Settings switch "自适应图传画质" ("qs=10:fix"):
- *       * Permanently locks OV2640 to fixed high-clarity QS=10 with zero
- *         dynamic compression changes.
+ * 1. Dual-Profile Resolution Switching (Executed strictly on Core 0 video task):
+ *    - Physical UDP Controller / App (current_client.valid == true):
+ *        Automatically switches OV2640 back to standard 320x240 (FRAMESIZE_QVGA)
+ *        before sending a single UDP port-5000 packet -> 100% hardware controller
+ *        compatibility with zero side effects.
+ *    - Web Remote (hasWebConsumer && !current_client.valid):
+ *        Automatically switches OV2640 to 480x272 (16:9 widescreen) cropped &
+ *        hardware-scaled inside OV2640 DSP from OV2640_MODE_SVGA (800x456 ->
+ *        480x272 at 16 MHz clk_2x=1, pclk_div=8, ~35-38 FPS) when Web Widescreen
+ *        is enabled (default: ON), or 320x240 when toggled OFF in Settings.
+ *    - CRITICAL OV2640 Register Re-Latch:
+ *        ov2640.c:set_window() re-runs set_pixformat(), resetting QS & GAINCEILING.
+ *        Every profile switch immediately re-applies GAINCEILING_4X + active QS
+ *        and flushes 1 transition frame from frame_buffer_queue.
+ *
+ * 2. Switchable Closed-Loop Adaptive JPEG Quality (Default: ON):
+ *    - Only counts a lane as congested after >= 90 ms continuous TCP block
+ *      (never on normal 15-35 ms 3-lane ACK rotation).
+ *    - 320x240 profile: QS 10..18 (fixed HQ = 10).
+ *    - 480x272 profile: QS 11..20 (fixed HQ = 11, with >13.6 KB FB-OVF guard).
  * ============================================================================ */
-#define ADAPTIVE_QS_FIXED_HQ     10U
-#define ADAPTIVE_QS_MIN          10U
-#define ADAPTIVE_QS_INIT         10U
-#define ADAPTIVE_QS_MAX          18U
-#define ADAPTIVE_LANE_STALL_MS   90U
+#define OV2640_RAW_MODE_SVGA        1
+#define ADAPTIVE_QS_QVGA_MIN        10U
+#define ADAPTIVE_QS_QVGA_INIT       10U
+#define ADAPTIVE_QS_QVGA_MAX        18U
+#define ADAPTIVE_QS_WIDE_MIN        11U
+#define ADAPTIVE_QS_WIDE_INIT       11U
+#define ADAPTIVE_QS_WIDE_MAX        20U
+#define ADAPTIVE_QS_WIDE_FB_GUARD   15U
+#define ADAPTIVE_LANE_STALL_MS      90U
 
 static volatile bool s_adaptiveQsEnabled = true;
-static volatile uint8_t s_adaptiveJpegQs = ADAPTIVE_QS_INIT;
+static volatile bool s_webWidescreenEnabled = true;
+static volatile bool s_activeCamWidescreen = false;
+static volatile uint8_t s_adaptiveJpegQs = ADAPTIVE_QS_QVGA_INIT;
 static TickType_t s_adaptiveLastStepTick = 0;
 static uint8_t s_adaptiveHighStreak = 0U;
 static uint8_t s_adaptiveClearStreak = 0U;
@@ -1212,18 +1225,115 @@ static bool adaptive_video_quality_is_enabled(void)
     return __atomic_load_n(&s_adaptiveQsEnabled, __ATOMIC_ACQUIRE);
 }
 
+static void camera_web_widescreen_set_enabled(bool enable)
+{
+    __atomic_store_n(&s_webWidescreenEnabled, enable, __ATOMIC_RELEASE);
+}
+
+static bool camera_web_widescreen_is_enabled(void)
+{
+    return __atomic_load_n(&s_webWidescreenEnabled, __ATOMIC_ACQUIRE);
+}
+
+static inline uint8_t adaptive_profile_min_qs(bool widescreen)
+{
+    return widescreen ? ADAPTIVE_QS_WIDE_MIN : ADAPTIVE_QS_QVGA_MIN;
+}
+
+static inline uint8_t adaptive_profile_max_qs(bool widescreen)
+{
+    return widescreen ? ADAPTIVE_QS_WIDE_MAX : ADAPTIVE_QS_QVGA_MAX;
+}
+
+static bool camera_sync_resolution_profile(bool wantWidescreen)
+{
+    const bool curWide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
+    if (curWide == wantWidescreen)
+    {
+        return false;
+    }
+
+    sensor_t *s = esp_camera_sensor_get();
+    if (s == NULL)
+    {
+        return false;
+    }
+
+    int res = -1;
+    if (wantWidescreen)
+    {
+        if (s->set_res_raw != NULL)
+        {
+            /* 16:9 optical center crop from SVGA (800x600 -> 800x456 at Y offset 72)
+             * hardware-scaled in OV2640 DSP down to 480x272 at full ~35-38 FPS. */
+            res = s->set_res_raw(s, OV2640_RAW_MODE_SVGA,
+                                 0, 0, 0,
+                                 0, 72,
+                                 800, 456,
+                                 480, 272,
+                                 false, false);
+        }
+    }
+    else
+    {
+        if (s->set_framesize != NULL)
+        {
+            res = s->set_framesize(s, FRAMESIZE_QVGA);
+        }
+    }
+
+    if (res != 0)
+    {
+        return false;
+    }
+
+    __atomic_store_n(&s_activeCamWidescreen, wantWidescreen, __ATOMIC_RELEASE);
+    const uint8_t baseQs = adaptive_profile_min_qs(wantWidescreen);
+    s_adaptiveJpegQs = baseQs;
+    s_adaptiveHighStreak = 0U;
+    s_adaptiveClearStreak = 0U;
+    s_adaptiveLastStepTick = xTaskGetTickCount();
+
+    /* Mandatory re-latch: ov2640 set_window() invokes set_pixformat(), which
+     * resets GAINCEILING and DSP QS registers to table defaults. */
+    if (s->set_gainceiling != NULL)
+    {
+        (void)s->set_gainceiling(s, GAINCEILING_4X);
+    }
+    if (s->set_quality != NULL)
+    {
+        (void)s->set_quality(s, (int)baseQs);
+    }
+
+    /* Drain 1 pre-transition framebuffer if already queued in cam_hal so the
+     * consumer immediately receives clean new-profile dimensions. */
+    camera_fb_t *staleFb = esp_camera_fb_get();
+    if (staleFb != NULL)
+    {
+        esp_camera_fb_return(staleFb);
+    }
+
+    ESP_LOGI(TAG, "Camera profile switched -> %s (qs=%u:%s)",
+             wantWidescreen ? "480x272(16:9)" : "320x240(4:3)",
+             (unsigned)s_adaptiveJpegQs,
+             adaptive_video_quality_is_enabled() ? "auto" : "fix");
+    return true;
+}
+
 static void adaptive_video_quality_sync_idle(void)
 {
-    if (!adaptive_video_quality_is_enabled() && s_adaptiveJpegQs != ADAPTIVE_QS_FIXED_HQ)
+    const bool wide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
+    const uint8_t fixedHq = adaptive_profile_min_qs(wide);
+    if (!adaptive_video_quality_is_enabled() && s_adaptiveJpegQs != fixedHq)
     {
-        s_adaptiveJpegQs = ADAPTIVE_QS_FIXED_HQ;
+        s_adaptiveJpegQs = fixedHq;
         s_adaptiveHighStreak = 0U;
         s_adaptiveClearStreak = 0U;
         s_adaptiveLastStepTick = xTaskGetTickCount();
         sensor_t *s = esp_camera_sensor_get();
         if (s != NULL && s->set_quality)
         {
-            (void)s->set_quality(s, (int)ADAPTIVE_QS_FIXED_HQ);
+            (void)s->set_quality(s, (int)fixedHq);
         }
     }
 }
@@ -1258,40 +1368,59 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
     s_adaptivePrevSup = curSup;
     s_adaptivePrevUdpDrop = curUdpDrop;
 
+    const bool wide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
+    const uint8_t minQs = adaptive_profile_min_qs(wide);
+    const uint8_t maxQs = adaptive_profile_max_qs(wide);
     const uint8_t curQs = s_adaptiveJpegQs;
 
     if (!adaptive_video_quality_is_enabled())
     {
         s_adaptiveHighStreak = 0U;
         s_adaptiveClearStreak = 0U;
-        if (curQs != ADAPTIVE_QS_FIXED_HQ)
+        uint8_t targetFixedQs = minQs;
+        /* Non-PSRAM 16 KB FB-OVF safety guard on ultra-dense 480x272 textures */
+        if (wide && frameBytes > 13600U)
         {
-            s_adaptiveJpegQs = ADAPTIVE_QS_FIXED_HQ;
+            const unsigned guarded = (unsigned)curQs + 2U;
+            targetFixedQs = (uint8_t)((guarded > ADAPTIVE_QS_WIDE_FB_GUARD) ? ADAPTIVE_QS_WIDE_FB_GUARD : guarded);
+        }
+        else if (wide && curQs > minQs && frameBytes >= 10500U)
+        {
+            targetFixedQs = curQs;
+        }
+        if (curQs != targetFixedQs)
+        {
+            s_adaptiveJpegQs = targetFixedQs;
             s_adaptiveLastStepTick = now;
             sensor_t *s = esp_camera_sensor_get();
             if (s != NULL && s->set_quality)
             {
-                (void)s->set_quality(s, (int)ADAPTIVE_QS_FIXED_HQ);
+                (void)s->set_quality(s, (int)targetFixedQs);
             }
         }
         return;
     }
 
+    const size_t fastBytes = wide ? 11400U : 8600U;
+    const size_t burstBytes = wide ? 12800U : 9600U;
+    const size_t gentleBytes = wide ? 10400U : 7900U;
+    const size_t clearBytes = wide ? 8800U : 6800U;
+
     const unsigned stalledLanes = raw_video_ws_stalled_lanes(now);
     uint8_t nextQs = curQs;
 
-    if (udpCongested || hadDropOrRecycle || stalledLanes >= 2U || frameBytes > 8600U)
+    if (udpCongested || hadDropOrRecycle || stalledLanes >= 2U || frameBytes > fastBytes)
     {
         s_adaptiveHighStreak = 0U;
         s_adaptiveClearStreak = 0U;
         if (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(80))
         {
-            const uint8_t step = (hadDropOrRecycle || frameBytes > 9600U) ? 3U : 2U;
+            const uint8_t step = (hadDropOrRecycle || frameBytes > burstBytes) ? 3U : 2U;
             const unsigned cand = (unsigned)curQs + (unsigned)step;
-            nextQs = (uint8_t)((cand > ADAPTIVE_QS_MAX) ? ADAPTIVE_QS_MAX : cand);
+            nextQs = (uint8_t)((cand > maxQs) ? maxQs : cand);
         }
     }
-    else if (stalledLanes == 1U || frameBytes > 7900U)
+    else if (stalledLanes == 1U || frameBytes > gentleBytes)
     {
         s_adaptiveClearStreak = 0U;
         if (s_adaptiveHighStreak < 250U)
@@ -1302,11 +1431,11 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
             (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(140)))
         {
             const unsigned cand = (unsigned)curQs + 1U;
-            nextQs = (uint8_t)((cand > ADAPTIVE_QS_MAX) ? ADAPTIVE_QS_MAX : cand);
+            nextQs = (uint8_t)((cand > maxQs) ? maxQs : cand);
             s_adaptiveHighStreak = 0U;
         }
     }
-    else if (stalledLanes == 0U && frameBytes < 6800U && curQs > ADAPTIVE_QS_MIN)
+    else if (stalledLanes == 0U && frameBytes < clearBytes && curQs > minQs)
     {
         s_adaptiveHighStreak = 0U;
         if (s_adaptiveClearStreak < 250U)
@@ -1323,6 +1452,11 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
     else
     {
         s_adaptiveHighStreak = 0U;
+    }
+
+    if (nextQs < minQs)
+    {
+        nextQs = minQs;
     }
 
     if (nextQs != curQs)
@@ -1423,13 +1557,15 @@ static esp_err_t web_camera_status_handler(httpd_req_t *req)
 static esp_err_t web_features_handler(httpd_req_t *req)
 {
     web_ensure_stream_server();
-    char response[256];
+    char response[320];
 #if CONFIG_USING_CAMERA
     const char *camera = "true";
     const char *adaptive_qs = adaptive_video_quality_is_enabled() ? "true" : "false";
+    const char *web_widescreen = camera_web_widescreen_is_enabled() ? "true" : "false";
 #else
     const char *camera = "false";
     const char *adaptive_qs = "false";
+    const char *web_widescreen = "false";
 #endif
 #if CONFIG_USING_CAMERA && (WIFI_WEB_COMBINED_WS_ENABLE || WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE)
     const char *ws_video = "true";
@@ -1438,13 +1574,14 @@ static esp_err_t web_features_handler(httpd_req_t *req)
 #endif
     snprintf(response, sizeof(response),
              "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\",\"flightMode\":%u,"
-             "\"altSensorCfg\":%u,\"pdcaLearning\":%s,\"pdcaHasNvs\":%s,\"adaptiveQs\":%s}",
+             "\"altSensorCfg\":%u,\"pdcaLearning\":%s,\"pdcaHasNvs\":%s,"
+             "\"adaptiveQs\":%s,\"webWidescreen\":%s}",
              camera, ws_video, CONFIG_FIRMWARE_VERSION,
              (unsigned int)get_flight_mode(),
              (unsigned int)positionEstimatorAltitudeGetSensorConfig(),
              posholdPdcaIsLearningEnabled() ? "true" : "false",
              posholdPdcaHasStoredNvsCalib() ? "true" : "false",
-             adaptive_qs);
+             adaptive_qs, web_widescreen);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
@@ -1693,9 +1830,17 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
             return result;
         }
 #if CONFIG_USING_CAMERA
-        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' && cmdBuf[2] == 1U)
+        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' && (cmdBuf[2] == 1U || cmdBuf[2] == 2U))
         {
-            adaptive_video_quality_set_enabled(cmdBuf[3] != 0U);
+            if (cmdBuf[2] == 1U)
+            {
+                adaptive_video_quality_set_enabled(cmdBuf[3] != 0U);
+            }
+            else
+            {
+                adaptive_video_quality_set_enabled((cmdBuf[3] & 0x01U) != 0U);
+                camera_web_widescreen_set_enabled((cmdBuf[3] & 0x02U) != 0U);
+            }
             return ESP_OK;
         }
 #endif
@@ -1945,15 +2090,24 @@ static esp_err_t web_control_handler(httpd_req_t *req)
             got += (size_t)len;
         }
 #if CONFIG_USING_CAMERA
-        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' && cmdBuf[2] == 1U)
+        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' && (cmdBuf[2] == 1U || cmdBuf[2] == 2U))
         {
-            adaptive_video_quality_set_enabled(cmdBuf[3] != 0U);
+            if (cmdBuf[2] == 1U)
+            {
+                adaptive_video_quality_set_enabled(cmdBuf[3] != 0U);
+            }
+            else
+            {
+                adaptive_video_quality_set_enabled((cmdBuf[3] & 0x01U) != 0U);
+                camera_web_widescreen_set_enabled((cmdBuf[3] & 0x02U) != 0U);
+            }
+            char vqResp[96];
+            snprintf(vqResp, sizeof(vqResp),
+                     "{\"ok\":true,\"adaptiveQs\":%s,\"webWidescreen\":%s}",
+                     adaptive_video_quality_is_enabled() ? "true" : "false",
+                     camera_web_widescreen_is_enabled() ? "true" : "false");
             httpd_resp_set_type(req, "application/json");
-            httpd_resp_send(req,
-                            adaptive_video_quality_is_enabled()
-                                ? "{\"ok\":true,\"adaptiveQs\":true}"
-                                : "{\"ok\":true,\"adaptiveQs\":false}",
-                            HTTPD_RESP_USE_STRLEN);
+            httpd_resp_send(req, vqResp, HTTPD_RESP_USE_STRLEN);
             return ESP_OK;
         }
 #endif
@@ -2360,7 +2514,7 @@ static camera_config_t camera_config = {
     .ledc_channel = LEDC_CHANNEL_1,
     .pixel_format = PIXFORMAT_JPEG,
     .frame_size = FRAMESIZE_QVGA,
-    .jpeg_quality = ADAPTIVE_QS_INIT,
+    .jpeg_quality = ADAPTIVE_QS_QVGA_INIT,
     .fb_count = 2,
     .fb_location = CAMERA_FB_IN_DRAM,
     .grab_mode = CAMERA_GRAB_LATEST,
@@ -2383,7 +2537,8 @@ esp_err_t camera_init(void)
          * untouched) so indoor dim scenes keep shutter <=27 ms (>=36 FPS). */
         s->set_gainceiling(s, GAINCEILING_4X);
     }
-    s_adaptiveJpegQs = adaptive_video_quality_is_enabled() ? ADAPTIVE_QS_INIT : ADAPTIVE_QS_FIXED_HQ;
+    __atomic_store_n(&s_activeCamWidescreen, false, __ATOMIC_RELEASE);
+    s_adaptiveJpegQs = ADAPTIVE_QS_QVGA_INIT;
     if (s != NULL && s->set_quality)
     {
         (void)s->set_quality(s, (int)s_adaptiveJpegQs);
@@ -2503,7 +2658,7 @@ static void ram_diag_periodic_log(TickType_t *lastLogTick)
     ESP_LOGI(TAG,
              "[RAM_DIAG] up=%us sta=%u html=%u srv=%u/%u lanes=%u(fd=%d) | "
              "dram=%u(min=%u,blk=%u,tot=%u,used=%u,frag=%u%%) dma=%u | "
-             "cap=%u.%ufps(max=%ums,>40ms=%u,jpg=%uB,qs=%u:%s) "
+             "cap=%u.%ufps(max=%ums,>40ms=%u,jpg=%uB,res=%s,qs=%u:%s) "
              "web=%u.%ufps(pend=%uB,rcy=%u,sup=%u,err=%u) "
              "udp=%u.%ufps(drop=%u,err=%u) | "
              "web_buf=%uB stk=%u/%u/%u",
@@ -2518,6 +2673,7 @@ static void ram_diag_periodic_log(TickType_t *lastLogTick)
              (unsigned)dramTot, dramUsed, fragPct,
              (unsigned)dmaFree,
              capFps10 / 10U, capFps10 % 10U, (unsigned)capMaxDt, (unsigned)capOver40, avgJpg,
+             __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE) ? "480x272" : "320x240",
              (unsigned)s_adaptiveJpegQs, adaptive_video_quality_is_enabled() ? "auto" : "fix",
              webFps10 / 10U, webFps10 % 10U, webPendBytes, (unsigned)webRcy, (unsigned)webSup, (unsigned)webErr,
              udpFps10 / 10U, udpFps10 % 10U, (unsigned)udpDrop, (unsigned)udpErr,
@@ -2679,10 +2835,24 @@ static void udp_send_camera_fb_task(void *pvParameters)
         const bool hasUdpConsumer = current_client.valid && (sock >= 0);
         if (!hasUdpConsumer && !hasWebConsumer)
         {
+            if (!wantRawWs)
+            {
+                (void)camera_sync_resolution_profile(false);
+            }
             adaptive_video_quality_sync_idle();
             s_prevCapTick = 0;
             vTaskDelay(pdMS_TO_TICKS(wantRawWs ? 8 : 30));
             continue;
+        }
+
+        /* Dual-Profile Auto-Switch: UDP controller ALWAYS forces 320x240 QVGA;
+         * Web Remote uses 480x272 (16:9) when Web Widescreen is enabled. */
+        const bool targetWidescreen = (!current_client.valid &&
+                                       hasWebConsumer &&
+                                       camera_web_widescreen_is_enabled());
+        if (camera_sync_resolution_profile(targetWidescreen))
+        {
+            s_prevCapTick = 0;
         }
 
         camera_fb_t *fb = esp_camera_fb_get();
