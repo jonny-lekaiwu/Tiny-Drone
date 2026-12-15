@@ -594,7 +594,12 @@
           <span class="switch-text">显示详细数据</span>
           <span class="track"></span>
         </label>
-        <label id="pdcaLearningRow" class="switch setting-row setting-row-full" hidden>
+        <label id="adaptiveQsRow" class="switch setting-row setting-row-full">
+          <input id="adaptiveQsSetting" type="checkbox" checked>
+          <span class="switch-text">自适应图传画质</span>
+          <span class="track"></span>
+        </label>
+        <label id="pdcaLearningRow" class="switch setting-row" hidden>
           <input id="pdcaLearningSetting" type="checkbox">
           <span class="switch-text">自学习</span>
           <span class="track"></span>
@@ -698,6 +703,8 @@
     const rotationLockSetting = document.getElementById('rotationLockSetting');
     const autoSaveLogSetting = document.getElementById('autoSaveLogSetting');
     const showDetailDiagSetting = document.getElementById('showDetailDiagSetting');
+    const adaptiveQsRow = document.getElementById('adaptiveQsRow');
+    const adaptiveQsSetting = document.getElementById('adaptiveQsSetting');
     const pdcaLearningRow = document.getElementById('pdcaLearningRow');
     const pdcaLearningSetting = document.getElementById('pdcaLearningSetting');
     const orientationToggle = document.getElementById('orientationToggle');
@@ -729,6 +736,7 @@
       rotationLocked: true,
       autoSaveLog: true,
       showDetailDiag: true,
+      adaptiveQs: true,
       pdcaLearning: false
     });
     const WS_VIDEO_MAGIC = 0x44575654;
@@ -1019,11 +1027,15 @@
       if (pdcaLearningRow) {
         pdcaLearningRow.hidden = !isPosHold;
       }
+      if (adaptiveQsRow) {
+        adaptiveQsRow.classList.toggle('setting-row-full', !isPosHold);
+      }
       posholdLeftDock.hidden = !isAssisted;
       posholdRightDock.hidden = !isAssisted;
       posholdDiag.hidden = !(isAssisted && desiredConnected && showDetailDiagSetting.checked);
       const idleActive = isAssisted && posholdPhase === 0 && posholdArmedIdleMs > 0;
-      settingsButton.disabled = desiredConnected && !(isAssisted && posholdPhase === 0 && !idleActive);
+      const groundStandby = isAssisted ? (posholdPhase === 0 && !idleActive) : !enabled;
+      settingsButton.disabled = desiredConnected && !groundStandby;
       if (desiredConnected && isAssisted && (posholdPhase !== 0 || idleActive) &&
           settingsPanel.classList.contains('open')) {
         settingsPanel.classList.remove('open');
@@ -1085,6 +1097,25 @@
       }
       try {
         const body = new Uint8Array([0x50, 0x48, 0x01, cmdByte]);
+        const resp = await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body
+        });
+        return resp.ok;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function syncAdaptiveQsToDrone() {
+      const enableByte = adaptiveQsSetting.checked ? 1 : 0;
+      if (controlConnected && controlWorker) {
+        controlWorker.postMessage({ type: 'vqcmd', enable: enableByte });
+        return true;
+      }
+      try {
+        const body = new Uint8Array([0x56, 0x51, 0x01, enableByte]);
         const resp = await fetch('/api/control', {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
@@ -1334,6 +1365,7 @@
           if (typeof features.version === 'string' && features.version.length > 0) {
             firmwareVersion.textContent = features.version;
           }
+          syncAdaptiveQsToDrone();
           const cfg = Number(features.altSensorCfg);
           if (cfg >= 1 && cfg <= 3) {
             currentAltSensorCfg = cfg;
@@ -1477,6 +1509,7 @@
       rotationLockSetting.checked = settings.rotationLocked !== false;
       autoSaveLogSetting.checked = settings.autoSaveLog !== false;
       showDetailDiagSetting.checked = settings.showDetailDiag !== false;
+      adaptiveQsSetting.checked = settings.adaptiveQs !== false;
       pdcaLearningSetting.checked = settings.pdcaLearning === true;
       updateTrimLabels();
       applyCameraFlip();
@@ -1495,6 +1528,7 @@
         rotationLocked: rotationLockSetting.checked,
         autoSaveLog: autoSaveLogSetting.checked,
         showDetailDiag: showDetailDiagSetting.checked,
+        adaptiveQs: adaptiveQsSetting.checked,
         pdcaLearning: pdcaLearningSetting.checked
       };
       try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings)); }
@@ -2010,6 +2044,10 @@
             if (socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= 1024) {
               socket.send(new Uint8Array([0x50, 0x48, 0x01, message.cmd & 0xff]));
             }
+          } else if (message.type === 'vqcmd') {
+            if (socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= 1024) {
+              socket.send(new Uint8Array([0x56, 0x51, 0x01, message.enable ? 1 : 0]));
+            }
           }
         };
         setInterval(sendLatest, 50);
@@ -2026,6 +2064,7 @@
           if (enabled && message.outage > 1000) enabled = false;
           syncPosHoldButtons();
           syncPdcaLearningToDrone();
+          syncAdaptiveQsToDrone();
           if (currentFlightMode === 0x02) {
             status.textContent = enabled
               ? '定点控制中'
@@ -2170,7 +2209,6 @@
 
             const diff = seqDiff(seqId, nextExpectedSeq);
             if (diff < 0) {
-              /* Arrived after the 20 ms micro-reorder deadline already advanced past seqId. */
               if (bitmap && bitmap.close) bitmap.close();
               return;
             }
@@ -2182,9 +2220,6 @@
               return;
             }
 
-            /* Out-of-order early frame from a parallel sibling TCP lane: hold up to 20 ms
-             * so the slightly-behind frame on the adjacent lane renders in sequence instead
-             * of being falsely discarded! */
             const entry = { seq: seqId, bitmap, buffer, readyAt: performance.now() };
             let inserted = false;
             for (let i = 0; i < reorderBuf.length; i++) {
@@ -2853,6 +2888,13 @@
       saveSettings();
       syncPosHoldButtons();
     });
+    adaptiveQsSetting.addEventListener('change', () => {
+      saveSettings();
+      syncAdaptiveQsToDrone();
+      status.textContent = adaptiveQsSetting.checked
+        ? '已开启自适应图传画质：信道通畅保持高清(QS=10)，干扰时自动稳帧'
+        : '已关闭自适应图传画质：已锁定最高清晰度(QS=10)';
+    });
     pdcaLearningSetting.addEventListener('change', () => {
       saveSettings();
       syncPdcaLearningToDrone();
@@ -2894,6 +2936,7 @@
       syncPosHoldButtons();
       saveSettings();
       syncPdcaLearningToDrone();
+      syncAdaptiveQsToDrone();
       state.yaw = 0;
       status.textContent = '设置已恢复默认值';
     });
