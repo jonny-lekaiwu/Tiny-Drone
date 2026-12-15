@@ -116,7 +116,7 @@ static volatile bool posholdTouchdownSpoolActive = false;
 static bool posholdLandingApplied = false;
 static bool posholdTouchdownSpoolApplied = false;
 static float posholdLastAirborneThrust = 0.0f;
-#define POSHOLD_DEFAULT_HOVER_NORM 36900.0f
+#define POSHOLD_DEFAULT_HOVER_NORM 35600.0f
 #define ALTHOLD_BARO_DEFAULT_HOVER_NORM 36600.0f
 static float posholdHoverThrustNorm = POSHOLD_DEFAULT_HOVER_NORM;
 static float altholdHoverThrustNorm = ALTHOLD_BARO_DEFAULT_HOVER_NORM;
@@ -138,6 +138,12 @@ static float posholdDobRollFilt = 0.0f;
 static bool posholdDobFilterValid = false;
 static float posholdTrimPitchDeg = 0.0f;
 static float posholdTrimRollDeg = 0.0f;
+static float posholdPlumbVxFilt = 0.0f;
+static float posholdPlumbVyFilt = 0.0f;
+static float posholdPlumbPitchFilt = 0.0f;
+static float posholdPlumbRollFilt = 0.0f;
+static float posholdPlumbTrimPitchDeg = 0.0f;
+static float posholdPlumbTrimRollDeg = 0.0f;
 static float posholdLandingCeiling = 0.0f;
 static bool posholdGainsActive = false;
 
@@ -148,8 +154,8 @@ static bool posholdGainsActive = false;
 #define POSHOLD_TAKEOFF_RAMP_STEPS 16U
 #define POSHOLD_SPOOL_DOWN_RATE_PER_S    50000.0f
 #define POSHOLD_LANDING_MAX_MARGIN       2200.0f
-#define POSHOLD_LANDING_VZ_KP            13.5f
-#define POSHOLD_LANDING_VZ_KI_SCALE      0.35f
+#define POSHOLD_LANDING_VZ_KP            19.5f
+#define POSHOLD_LANDING_VZ_KI_SCALE      0.45f
 #define POSHOLD_TAKEOFF_VZ_KP            21.0f
 #define POSHOLD_TAKEOFF_VZ_KI            14.0f
 #define POSHOLD_PROBE_START_THRUST       18000.0f
@@ -159,7 +165,11 @@ static bool posholdGainsActive = false;
 #define POSHOLD_DOB_MATCH_TAU_S          0.110f
 #define POSHOLD_DOB_TAU_HOLD_S           0.85f
 #define POSHOLD_DOB_TAU_MOVE_S           1.80f
+#define POSHOLD_DOB_TAU_TAKEOFF_S        0.42f
 #define POSHOLD_DOB_TRIM_MAX_DEG         3.5f
+#define POSHOLD_PLUMB_MATCH_TAU_S        0.065f
+#define POSHOLD_PLUMB_TAU_S              0.14f
+#define POSHOLD_PLUMB_TRIM_MAX_DEG       2.8f
 
 #define VERTICAL_TAKEOVER_BLEND_STEPS 60U
 
@@ -405,6 +415,8 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
                                   : posholdEstimateHoverThrustSeed();
       posholdLandingCeiling = constrain(baseHover + POSHOLD_LANDING_MAX_MARGIN,
                                         29000.0f, 60000.0f);
+      posholdPlumbTrimPitchDeg = 0.0f;
+      posholdPlumbTrimRollDeg = 0.0f;
       posholdLandingApplied = true;
       posholdTouchdownSpoolApplied = false;
     } else if (!posholdLandingActive) {
@@ -426,13 +438,37 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       lpf2pInit(&posholdVelDerivFilterY, POSITION_RATE, POSHOLD_VEL_DERIV_LPF_HZ);
       posholdVelDerivFilterInited = true;
     }
-    if (posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP) {
+    const poshold_phase_t phPhaseNow = posholdRuntimeGetPhase();
+    if (phPhaseNow == POSHOLD_PHASE_ESTOP) {
       posholdTrimPitchDeg = 0.0f;
       posholdTrimRollDeg = 0.0f;
+      posholdPlumbTrimPitchDeg = 0.0f;
+      posholdPlumbTrimRollDeg = 0.0f;
       posholdDobFilterValid = false;
+    } else if (phPhaseNow == POSHOLD_PHASE_GROUND || phPhaseNow == POSHOLD_PHASE_SPINUP) {
+      posholdPlumbTrimPitchDeg = 0.0f;
+      posholdPlumbTrimRollDeg = 0.0f;
+    } else if (phPhaseNow == POSHOLD_PHASE_HOVER) {
+      const float plumbDecay = 0.40f / (0.40f + DT);
+      posholdPlumbTrimPitchDeg *= plumbDecay;
+      posholdPlumbTrimRollDeg *= plumbDecay;
+      if (fabsf(posholdPlumbTrimPitchDeg) < 1e-4f) posholdPlumbTrimPitchDeg = 0.0f;
+      if (fabsf(posholdPlumbTrimRollDeg) < 1e-4f) posholdPlumbTrimRollDeg = 0.0f;
+    }
+    float plumbGainWeight = 0.0f;
+    float plumbDobWeight = 0.0f;
+    if (phPhaseNow == POSHOLD_PHASE_TAKEOFF) {
+      plumbGainWeight = 1.0f - constrain((state->position.z - 0.32f) / 0.16f, 0.0f, 1.0f);
+      plumbDobWeight = 1.0f;
+    } else if (posholdLandingActive || phPhaseNow == POSHOLD_PHASE_LANDING) {
+      plumbGainWeight = 1.0f - constrain((state->position.z - 0.24f) / 0.16f, 0.0f, 1.0f);
+      plumbDobWeight = plumbGainWeight;
+    } else if (phPhaseNow == POSHOLD_PHASE_HOVER) {
+      plumbDobWeight = 1.0f;
     }
     /* Unified horizontal position/velocity gains across TAKEOFF, HOVER, and LANDING
-     * with strict single-scale separation (delay-matched DOB tau=0.85s + fine ki=0.35). */
+     * with strict single-scale separation (delay-matched DOB tau=0.85s + fine ki=0.35),
+     * augmented ONLY in near-ground TAKEOFF/LANDING by altitude-scheduled Plumb-Line stiffness. */
     this.pidX.pid.kp = 1.35f;
     this.pidX.pid.ki = 0.0f;
     this.pidY.pid.kp = 1.35f;
@@ -445,6 +481,12 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     this.pidVY.pid.ki = 0.35f;
     this.pidVY.pid.kd = 0.0f;
     this.pidVY.pid.iLimit = 1.4f;
+    if (plumbGainWeight > 0.0f) {
+      this.pidX.pid.kp += 0.65f * plumbGainWeight;
+      this.pidY.pid.kp += 0.65f * plumbGainWeight;
+      this.pidVX.pid.kp += 8.8f * plumbGainWeight;
+      this.pidVY.pid.kp += 8.8f * plumbGainWeight;
+    }
 
     this.pidX.pid.outputLimit = xyVelMax * velMaxOverhead;
     this.pidY.pid.outputLimit = xyVelMax * velMaxOverhead;
@@ -491,8 +533,12 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       /* Proportional outer Z tracking + continuous trajectory velocity feedforward:
        * eliminates mid-climb mode switches and double-integrator altitude rebound. */
       this.pidZ.pid.integ = 0.0f;
+      float zPosCorr = this.pidZ.pid.kp * (setpoint->position.z - state->position.z);
+      if (phPhaseNow == POSHOLD_PHASE_TAKEOFF && zPosCorr < -0.09f) {
+        zPosCorr = -0.09f;
+      }
       setpoint_velocity.z = constrain(
-          this.pidZ.pid.kp * (setpoint->position.z - state->position.z) + setpoint->velocity.z,
+          zPosCorr + setpoint->velocity.z,
           -this.pidZ.pid.outputLimit, this.pidZ.pid.outputLimit);
     }
 
@@ -551,10 +597,11 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
      * as state_body_vx so 0.78 Hz outer maneuvers cancel with 0 ms phase mismatch, and freezes
      * updates across optical-flow gaps (>20ms) so skips never kick equilibrium hover trim. */
     if (setpoint->mode.z != modeDisable && !posholdTouchdownSpoolActive &&
-        state->position.z >= 0.038f &&
+        state->position.z >= 0.026f &&
         isfinite(state->attitude.pitch) && isfinite(state->attitude.roll) &&
         fabsf(state->attitude.pitch) < 9.5f && fabsf(state->attitude.roll) < 9.5f) {
       const float dobAlpha = DT / (POSHOLD_DOB_MATCH_TAU_S + DT);
+      const float plumbAlpha = DT / (POSHOLD_PLUMB_MATCH_TAU_S + DT);
       const float flowLagAlpha = DT / (0.030f + DT);
       if (!posholdDobFilterValid) {
         lpf2pInit(&posholdDobAttLpfP, POSITION_RATE, POSHOLD_VEL_LPF_HZ);
@@ -571,6 +618,10 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
         posholdDobVyFilt = state_body_vy;
         posholdDobPitchFilt = pLpf;
         posholdDobRollFilt = rLpf;
+        posholdPlumbVxFilt = state_body_vx;
+        posholdPlumbVyFilt = state_body_vy;
+        posholdPlumbPitchFilt = pLpf;
+        posholdPlumbRollFilt = rLpf;
         posholdDobFilterValid = true;
       } else {
         const float pLpf = lpf2pApply(&posholdDobAttLpfP, state->attitude.pitch);
@@ -585,22 +636,42 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
         posholdDobRollFilt += dobAlpha * (posholdDobRollLag - posholdDobRollFilt);
         const float rawDvxDob = (posholdDobVxFilt - prevDobVx) / DT;
         const float rawDvyDob = (posholdDobVyFilt - prevDobVy) / DT;
+
+        const float prevPlumbVx = posholdPlumbVxFilt;
+        const float prevPlumbVy = posholdPlumbVyFilt;
+        posholdPlumbVxFilt += plumbAlpha * (state_body_vx - posholdPlumbVxFilt);
+        posholdPlumbVyFilt += plumbAlpha * (state_body_vy - posholdPlumbVyFilt);
+        posholdPlumbPitchFilt += plumbAlpha * (posholdDobPitchLag - posholdPlumbPitchFilt);
+        posholdPlumbRollFilt += plumbAlpha * (posholdDobRollLag - posholdPlumbRollFilt);
+        const float rawDvxPlumb = (posholdPlumbVxFilt - prevPlumbVx) / DT;
+        const float rawDvyPlumb = (posholdPlumbVyFilt - prevPlumbVy) / DT;
+
         const uint32_t lastFlowTick = estimatorKalmanGetLastFlowTick();
         const bool flowFreshForDob =
             (lastFlowTick != 0U) &&
             ((uint32_t)(xTaskGetTickCount() - lastFlowTick) <= (uint32_t)pdMS_TO_TICKS(20));
-        if (flowFreshForDob && fabsf(rawDvxDob) <= 1.8f && fabsf(rawDvyDob) <= 1.8f) {
-          const float gDeg = 0.171217f; /* 9.81 * pi / 180 */
+        const float gDeg = 0.171217f; /* 9.81 * pi / 180 */
+        const bool stickMoving = (posholdRuntimeIsXYMovingOrBraking() ||
+                                  fabsf(ff_body_vx) > 0.02f || fabsf(ff_body_vy) > 0.02f ||
+                                  setpoint->mode.x != modeAbs || setpoint->mode.y != modeAbs);
+        const bool allowPermDob =
+            (phPhaseNow == POSHOLD_PHASE_HOVER && state->position.z >= 0.18f) ||
+            (phPhaseNow == POSHOLD_PHASE_TAKEOFF && state->position.z >= 0.22f &&
+             fabsf(state->velocity.z) <= 0.28f && !stickMoving) ||
+            ((posholdLandingActive || phPhaseNow == POSHOLD_PHASE_LANDING) &&
+             state->position.z >= 0.24f && fabsf(state->velocity.z) <= 0.20f && !stickMoving);
+        if (flowFreshForDob && allowPermDob &&
+            fabsf(rawDvxDob) <= 1.8f && fabsf(rawDvyDob) <= 1.8f) {
           const float instPitchEq = constrain(
               posholdDobPitchFilt + (rawDvxDob + 0.12f * posholdDobVxFilt) / gDeg,
               -POSHOLD_DOB_TRIM_MAX_DEG, POSHOLD_DOB_TRIM_MAX_DEG);
           const float instRollEq = constrain(
               posholdDobRollFilt + (rawDvyDob + 0.12f * posholdDobVyFilt) / gDeg,
               -POSHOLD_DOB_TRIM_MAX_DEG, POSHOLD_DOB_TRIM_MAX_DEG);
-          const bool stickMoving = (posholdRuntimeIsXYMovingOrBraking() ||
-                                    fabsf(ff_body_vx) > 0.02f || fabsf(ff_body_vy) > 0.02f ||
-                                    setpoint->mode.x != modeAbs || setpoint->mode.y != modeAbs);
-          const float tauDob = stickMoving ? POSHOLD_DOB_TAU_MOVE_S : POSHOLD_DOB_TAU_HOLD_S;
+          const float tauDob =
+              (phPhaseNow == POSHOLD_PHASE_TAKEOFF && !stickMoving)
+                  ? POSHOLD_DOB_TAU_TAKEOFF_S
+                  : (stickMoving ? POSHOLD_DOB_TAU_MOVE_S : POSHOLD_DOB_TAU_HOLD_S);
           const float trimStep = DT / (tauDob + DT);
           posholdTrimPitchDeg = constrain(
               posholdTrimPitchDeg + trimStep * (instPitchEq - posholdTrimPitchDeg),
@@ -609,24 +680,54 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
               posholdTrimRollDeg + trimStep * (instRollEq - posholdTrimRollDeg),
               -POSHOLD_DOB_TRIM_MAX_DEG, POSHOLD_DOB_TRIM_MAX_DEG);
         }
+
+        const bool allowPlumbDob =
+            (phPhaseNow == POSHOLD_PHASE_TAKEOFF && state->position.z <= 0.50f) ||
+            ((posholdLandingActive || phPhaseNow == POSHOLD_PHASE_LANDING) &&
+             state->position.z >= 0.042f && state->position.z <= 0.36f);
+        if (flowFreshForDob && allowPlumbDob && !stickMoving &&
+            fabsf(rawDvxPlumb) <= 2.6f && fabsf(rawDvyPlumb) <= 2.6f) {
+          const float plumbPitchEq = constrain(
+              posholdPlumbPitchFilt + (rawDvxPlumb + 0.12f * posholdPlumbVxFilt) / gDeg,
+              -POSHOLD_DOB_TRIM_MAX_DEG, POSHOLD_DOB_TRIM_MAX_DEG);
+          const float plumbRollEq = constrain(
+              posholdPlumbRollFilt + (rawDvyPlumb + 0.12f * posholdPlumbVyFilt) / gDeg,
+              -POSHOLD_DOB_TRIM_MAX_DEG, POSHOLD_DOB_TRIM_MAX_DEG);
+          const float resPitch = constrain(plumbPitchEq - posholdTrimPitchDeg,
+                                           -POSHOLD_PLUMB_TRIM_MAX_DEG, POSHOLD_PLUMB_TRIM_MAX_DEG);
+          const float resRoll = constrain(plumbRollEq - posholdTrimRollDeg,
+                                          -POSHOLD_PLUMB_TRIM_MAX_DEG, POSHOLD_PLUMB_TRIM_MAX_DEG);
+          const float plumbStep = DT / (POSHOLD_PLUMB_TAU_S + DT);
+          posholdPlumbTrimPitchDeg = constrain(
+              posholdPlumbTrimPitchDeg + plumbStep * (resPitch - posholdPlumbTrimPitchDeg),
+              -POSHOLD_PLUMB_TRIM_MAX_DEG, POSHOLD_PLUMB_TRIM_MAX_DEG);
+          posholdPlumbTrimRollDeg = constrain(
+              posholdPlumbTrimRollDeg + plumbStep * (resRoll - posholdPlumbTrimRollDeg),
+              -POSHOLD_PLUMB_TRIM_MAX_DEG, POSHOLD_PLUMB_TRIM_MAX_DEG);
+        }
       }
     } else if (setpoint->mode.z == modeDisable) {
       posholdDobFilterValid = false;
+      posholdPlumbTrimPitchDeg = 0.0f;
+      posholdPlumbTrimRollDeg = 0.0f;
     }
 
     const float savedIntegVX = this.pidVX.pid.integ;
     const float savedIntegVY = this.pidVY.pid.integ;
-    const float velMeasKd = POSHOLD_VEL_MEAS_KD;
+    const float velMeasKd = POSHOLD_VEL_MEAS_KD + 0.32f * plumbGainWeight;
     float vxFeedback = runPid(state_body_vx, &this.pidVX, setpoint_velocity.x, DT) -
                        velMeasKd * dvxFilt;
     float vyFeedback = runPid(state_body_vy, &this.pidVY, setpoint_velocity.y, DT) -
                        velMeasKd * dvyFilt;
-    /* Freeze fine residual integrator during active stick velocity / braking / near-floor latch;
+    const bool nearGroundTransFreeze =
+        (phPhaseNow == POSHOLD_PHASE_TAKEOFF && state->position.z < 0.22f) ||
+        ((posholdLandingActive || phPhaseNow == POSHOLD_PHASE_LANDING) && state->position.z < 0.24f);
+    /* Freeze fine residual integrator during active stick velocity / braking / near-ground fountain;
      * persistent DOB trim (posholdTrimPitchDeg/RollDeg) already provides maneuver-invariant trim. */
-    if (setpoint->mode.x != modeAbs || posholdRuntimeIsXYMovingOrBraking() || fabsf(ff_body_vx) > 0.02f) {
+    if (nearGroundTransFreeze || setpoint->mode.x != modeAbs || posholdRuntimeIsXYMovingOrBraking() || fabsf(ff_body_vx) > 0.02f) {
       this.pidVX.pid.integ = savedIntegVX;
     }
-    if (setpoint->mode.y != modeAbs || posholdRuntimeIsXYMovingOrBraking() || fabsf(ff_body_vy) > 0.02f) {
+    if (nearGroundTransFreeze || setpoint->mode.y != modeAbs || posholdRuntimeIsXYMovingOrBraking() || fabsf(ff_body_vy) > 0.02f) {
       this.pidVY.pid.integ = savedIntegVY;
     }
 
@@ -643,14 +744,14 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       }
       rpLimitNow = 6.5f;
     } else if (posholdRuntimeIsTakeoffActive() && state->position.z < 0.08f) {
-      zScale = constrain(0.65f + 0.35f * (state->position.z / 0.08f), 0.65f, 1.0f);
-      rpLimitNow = 8.0f;
+      zScale = constrain(0.82f + 0.18f * (state->position.z / 0.08f), 0.82f, 1.0f);
+      rpLimitNow = 8.5f;
     }
 
     const float vxFineTrim = this.pidVX.pid.integ * this.pidVX.pid.ki;
     const float vyFineTrim = this.pidVY.pid.integ * this.pidVY.pid.ki;
-    const float vxDynamic = (vxFeedback - vxFineTrim) * zScale;
-    const float vyDynamic = (vyFeedback - vyFineTrim) * zScale;
+    const float vxDynamic = (vxFeedback - vxFineTrim - plumbDobWeight * posholdPlumbTrimPitchDeg) * zScale;
+    const float vyDynamic = (vyFeedback - vyFineTrim - plumbDobWeight * posholdPlumbTrimRollDeg) * zScale;
 
     attitude->pitch = posholdTrimPitchDeg - (vxFineTrim + vxDynamic);
     attitude->roll  = posholdTrimRollDeg  - (vyFineTrim + vyDynamic);
@@ -670,7 +771,7 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
         posholdTakeoffProbeActive = true;
         posholdTakeoffProbeTicks = 0U;
         posholdTakeoffProbeThrust =
-            constrain(0.74f * hoverThrustCenter, POSHOLD_PROBE_START_THRUST, 44000.0f);
+            constrain(0.72f * hoverThrustCenter, POSHOLD_PROBE_START_THRUST, 44000.0f);
         posholdProbeGndRollDeg = isfinite(state->attitude.roll)
                                      ? constrain(state->attitude.roll, -1.5f, 1.5f)
                                      : 0.0f;
@@ -680,8 +781,8 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       }
       posholdTakeoffProbeTicks++;
       const float probeCeil =
-          constrain(1.12f * hoverThrustCenter, 32000.0f, POSHOLD_PROBE_MAX_THRUST);
-      const float probeRate = 1.30f * hoverThrustCenter;
+          constrain(1.00f * hoverThrustCenter, 30500.0f, POSHOLD_PROBE_MAX_THRUST);
+      const float probeRate = 0.85f * hoverThrustCenter;
       posholdTakeoffProbeThrust = constrain(
           posholdTakeoffProbeThrust + probeRate * DT,
           POSHOLD_PROBE_START_THRUST, probeCeil);
@@ -711,9 +812,6 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
       const float savedVzInteg = this.pidVZ.pid.integ;
       (void)runPid(state->velocity.z, &this.pidVZ, setpoint_velocity.z, DT);
       float integDelta = POSHOLD_LANDING_VZ_KI_SCALE * (this.pidVZ.pid.integ - savedVzInteg);
-      if (state->position.z > 0.14f && integDelta < -0.035f * DT) {
-        integDelta = -0.035f * DT;
-      }
       this.pidVZ.pid.integ = constrain(savedVzInteg + integDelta,
                                        -this.pidVZ.pid.iLimit,
                                        this.pidVZ.pid.iLimit);
@@ -754,7 +852,7 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
         /* Symmetric in-ground-effect (IGE) cushion relief from exact breakaway (0..14.5cm):
          * matches measured breakaway IGE lift so handoff is bumpless even when breakaway
          * latches at z=4..11mm and climb velocity never pops to +0.50 m/s. */
-        commandedThrust -= 0.68f * geComp;
+        commandedThrust -= 0.78f * geComp;
       }
     }
     if (commandedThrust < (float)this.thrustMin) {
@@ -1348,6 +1446,8 @@ void positionControllerResetZPID(void)
      * so pidVZ integral starts cleanly at 0.0 across all 4.2V..3.0V battery states. */
     this.pidVZ.pid.integ = 0.0f;
     posholdDobFilterValid = false;
+    posholdPlumbTrimPitchDeg = 0.0f;
+    posholdPlumbTrimRollDeg = 0.0f;
   }
 }
 
@@ -1367,6 +1467,8 @@ void positionControllerResetAllPID()
   posholdVelDerivValid = false;
   posholdPrevXYClosedLoop = false;
   posholdDobFilterValid = false;
+  posholdPlumbTrimPitchDeg = 0.0f;
+  posholdPlumbTrimRollDeg = 0.0f;
   posholdTakeoffRampSteps = 0U;
   posholdTakeoffProbeActive = false;
   posholdTakeoffProbeTicks = 0U;

@@ -119,7 +119,7 @@
       );
     }
 
-    /* Top Frosted-Glass HUD Bar */
+    /* Top Frosted-Glass HUD Bar (2-row layout: top action row never pushed off-screen by diag bar) */
     .topbar {
       position: absolute;
       z-index: 4;
@@ -127,17 +127,27 @@
       left: max(16px, env(safe-area-inset-left));
       right: max(16px, env(safe-area-inset-right));
       display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
       pointer-events: none;
     }
-    .hud-top-left {
+    .topbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      width: 100%;
+      pointer-events: none;
+    }
+    .hud-top-sub {
       display: flex;
       flex-direction: column;
       align-items: flex-start;
-      gap: 6px;
-      max-width: min(56vw, 460px);
+      gap: 5px;
+      max-width: min(88vw, 560px);
+      min-width: 0;
       pointer-events: none;
     }
     .hud-pill {
@@ -213,7 +223,7 @@
       color: rgba(214, 238, 255, 0.92);
       font: 500 10px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace;
       white-space: nowrap;
-      max-width: min(54vw, 460px);
+      max-width: 100%;
       overflow: hidden;
       text-overflow: ellipsis;
       backdrop-filter: blur(10px);
@@ -222,11 +232,15 @@
       pointer-events: none;
     }
 
-    /* Top-Right Pill Cluster: [Link Connected] [Battery 3.82 V] [Gear] */
+    /* Top-Right Pill Cluster: [Link Connected] [Battery 3.82 V] [YAW] [Orientation] [Gear] */
     .hud-top-right {
       display: flex;
       align-items: center;
-      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-left: auto;
+      max-width: 100%;
       pointer-events: auto;
     }
     #connectToggle {
@@ -701,9 +715,10 @@
         left: max(14px, env(safe-area-inset-left));
         right: max(14px, env(safe-area-inset-right));
       }
-      .hud-pill { min-height: 32px; padding: 0 13px; font-size: 12px; }
-      #orientationQuickBtn { padding: 0 10px; font-size: 11.5px; gap: 5px; }
-      #orientationQuickBtn svg { width: 14px; height: 14px; }
+      .hud-pill { min-height: 32px; padding: 0 11px; font-size: 12px; gap: 6px; }
+      .hud-top-right { gap: 7px; }
+      #yawQuickBtn, #orientationQuickBtn { padding: 0 10px; font-size: 11.5px; gap: 5px; }
+      #yawQuickBtn svg, #orientationQuickBtn svg { width: 14px; height: 14px; }
       #settings { width: 32px; height: 32px; min-height: 32px; }
       #settings svg { width: 16px; height: 16px; }
       #videoStatsRow { font-size: 11px; }
@@ -755,20 +770,16 @@
         left: max(12px, env(safe-area-inset-left));
         right: max(12px, env(safe-area-inset-right));
       }
-      .hud-top-left { max-width: 48vw; }
-      .hud-top-right { gap: 6px; }
-      .hud-pill { min-height: 31px; padding: 0 10px; font-size: 11.5px; gap: 5px; }
-      #yawQuickBtn { padding: 0 9px; }
+      .topbar-row { gap: 6px; }
+      .hud-top-sub { max-width: calc(100vw - 24px); }
+      .hud-top-right { gap: 5px; }
+      .hud-pill { min-height: 30px; padding: 0 9px; font-size: 11.5px; gap: 4px; }
+      #battery { padding: 0 8px; gap: 5px; }
+      .bat-svg { width: 19px; height: 11px; }
+      #yawQuickBtn, #orientationQuickBtn { padding: 0 8px; font-size: 11.5px; gap: 4px; }
       #yawQuickIcon { display: none; }
-      #orientationQuickBtn {
-        width: 31px;
-        height: 31px;
-        min-height: 31px;
-        padding: 0;
-        justify-content: center;
-      }
-      #orientationQuickLabel { display: none; }
-      #settings { width: 31px; height: 31px; min-height: 31px; }
+      #orientationQuickBtn svg { width: 13px; height: 13px; }
+      #settings { width: 30px; height: 30px; min-height: 30px; }
       #posholdDiag { max-width: calc(100vw - 24px); font-size: 9px; }
       .settings-switches-grid { grid-template-columns: 1fr; }
       .stick { --size: clamp(124px, 37vw, 162px); }
@@ -902,59 +913,61 @@
     <div id="video"><span id="videoText">点击右上角连接开启全屏图传</span></div>
     <div class="shade"></div>
     <header class="topbar">
-      <div class="hud-top-left">
+      <div class="topbar-row">
         <div id="hudModePill" class="hud-pill">
           <span id="hudModeLabel">待命</span>
           <span id="hudHeightSep" hidden>·</span>
           <span id="relativeHeight" hidden>--m</span>
         </div>
+        <div class="hud-top-right">
+          <button id="connectToggle" class="hud-pill" type="button">
+            <svg class="link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+            </svg>
+            <span id="connectLabel">连接</span>
+          </button>
+          <div id="battery" class="hud-pill">
+            <svg class="bat-svg" viewBox="0 0 26 14" aria-hidden="true">
+              <rect class="bat-outline" x="1" y="1.5" width="21" height="11" rx="2.5"/>
+              <rect id="batteryFill" x="3" y="3.5" width="0" height="7" rx="1.2"/>
+              <rect class="bat-cap" x="23" y="4.5" width="2" height="5" rx="1"/>
+            </svg>
+            <span id="batteryValue">-- V</span>
+          </div>
+          <button id="yawQuickBtn" class="hud-pill" type="button" aria-label="切换YAW转向" title="切换YAW锁定/使能">
+            <svg id="yawQuickIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 12a8.5 8.5 0 0 1 14.3-6.2"/>
+              <polyline points="14.5 5.6 18.2 5.8 18 9.5"/>
+              <path d="M20.5 12a8.5 8.5 0 0 1-14.3 6.2"/>
+              <polyline points="9.5 18.4 5.8 18.2 6 14.5"/>
+            </svg>
+            <span id="yawQuickLabel">YAW锁</span>
+          </button>
+          <button id="orientationQuickBtn" class="hud-pill" type="button" aria-label="切换竖屏" title="切换横屏/竖屏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="6" y="3" width="12" height="18" rx="2.4"/>
+              <path d="M2.5 12a9.5 9.5 0 0 1 3-6.9"/>
+              <polyline points="2.5 5 5.6 5 5.6 8.1"/>
+              <path d="M21.5 12a9.5 9.5 0 0 1-3 6.9"/>
+              <polyline points="21.5 19 18.4 19 18.4 15.9"/>
+            </svg>
+            <span id="orientationQuickLabel">竖屏</span>
+          </button>
+          <button id="settings" type="button" aria-label="设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3.2"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="hud-top-sub">
         <div id="videoStatsRow">
           <span id="liveDot"></span>
           <span id="videoStats">LIVE · -- FPS</span>
         </div>
         <div id="posholdDiag" hidden>ToF:-- | Flow:-- | M:--</div>
-      </div>
-      <div class="hud-top-right">
-        <button id="connectToggle" class="hud-pill" type="button">
-          <svg class="link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
-            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
-          </svg>
-          <span id="connectLabel">连接</span>
-        </button>
-        <div id="battery" class="hud-pill">
-          <svg class="bat-svg" viewBox="0 0 26 14" aria-hidden="true">
-            <rect class="bat-outline" x="1" y="1.5" width="21" height="11" rx="2.5"/>
-            <rect id="batteryFill" x="3" y="3.5" width="0" height="7" rx="1.2"/>
-            <rect class="bat-cap" x="23" y="4.5" width="2" height="5" rx="1"/>
-          </svg>
-          <span id="batteryValue">-- V</span>
-        </div>
-        <button id="yawQuickBtn" class="hud-pill" type="button" aria-label="切换YAW转向" title="切换YAW锁定/使能">
-          <svg id="yawQuickIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3.5 12a8.5 8.5 0 0 1 14.3-6.2"/>
-            <polyline points="14.5 5.6 18.2 5.8 18 9.5"/>
-            <path d="M20.5 12a8.5 8.5 0 0 1-14.3 6.2"/>
-            <polyline points="9.5 18.4 5.8 18.2 6 14.5"/>
-          </svg>
-          <span id="yawQuickLabel">YAW锁</span>
-        </button>
-        <button id="orientationQuickBtn" class="hud-pill" type="button" aria-label="切换竖屏" title="切换横屏/竖屏">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="6" y="3" width="12" height="18" rx="2.4"/>
-            <path d="M2.5 12a9.5 9.5 0 0 1 3-6.9"/>
-            <polyline points="2.5 5 5.6 5 5.6 8.1"/>
-            <path d="M21.5 12a9.5 9.5 0 0 1-3 6.9"/>
-            <polyline points="21.5 19 18.4 19 18.4 15.9"/>
-          </svg>
-          <span id="orientationQuickLabel">竖屏</span>
-        </button>
-        <button id="settings" type="button" aria-label="设置">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3.2"/>
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-          </svg>
-        </button>
       </div>
     </header>
     <div id="flightTelemetry" hidden>
@@ -3450,6 +3463,7 @@ let wsVideoGlState = null;
       ridAirborneObserved = false;
       lastRidOperationState = 0;
       syncPosHoldButtons();
+      syncOrientationUi();
       resetDisplayedFps(true);
       connectControl();
       startBatteryPolling();
@@ -3854,6 +3868,8 @@ let wsVideoGlState = null;
     landscapeHint.textContent = landscapeQuery.matches
       ? '已进入横屏控制'
       : '请将手机横放，页面会自动切换';
+    window.addEventListener('resize', syncOrientationUi);
+    document.addEventListener('fullscreenchange', syncOrientationUi);
     syncOrientationUi();
     let statusToastTimer = null;
     function refreshStatusToastVisibility() {

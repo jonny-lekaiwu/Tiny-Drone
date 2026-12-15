@@ -3470,8 +3470,13 @@ void wifiInit(void)
   
     const uint32_t udpRxStack = (UDP_RX_TASK_STACKSIZE > WIFI_UDP_RX_STACK_OPT) ? WIFI_UDP_RX_STACK_OPT : UDP_RX_TASK_STACKSIZE;
     const uint32_t udpTxStack = (UDP_TX_TASK_STACKSIZE > WIFI_UDP_TX_STACK_OPT) ? WIFI_UDP_TX_STACK_OPT : UDP_TX_TASK_STACKSIZE;
+#if !CONFIG_FREERTOS_UNICORE
+    xTaskCreatePinnedToCore(udp_server_rx_task, UDP_RX_TASK_NAME, udpRxStack, NULL, UDP_RX_TASK_PRI, &s_udpRxTaskHandle, 0);
+    xTaskCreatePinnedToCore(udp_server_tx_task, UDP_TX_TASK_NAME, udpTxStack, NULL, UDP_TX_TASK_PRI, &s_udpTxTaskHandle, 0);
+#else
     xTaskCreate(udp_server_rx_task, UDP_RX_TASK_NAME, udpRxStack, NULL, UDP_RX_TASK_PRI, &s_udpRxTaskHandle);
     xTaskCreate(udp_server_tx_task, UDP_TX_TASK_NAME, udpTxStack, NULL, UDP_TX_TASK_PRI, &s_udpTxTaskHandle);
+#endif
     ram_log_boot_stage("2_post_wifi");
        
     #if CONFIG_USING_CAMERA

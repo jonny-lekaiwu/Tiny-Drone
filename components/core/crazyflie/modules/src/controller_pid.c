@@ -16,6 +16,7 @@
 #include "param.h"
 #include "math3d.h"
 #include "num.h"
+#include "usec_time.h"
 
 #define ATTITUDE_UPDATE_DT    (float)(1.0f/ATTITUDE_RATE)
 #define POSHOLD_UNIFIED_ROLL_KP       5.40f
@@ -461,6 +462,18 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
   }
 
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, tick)) {
+    static uint64_t prevAttitudeRateUs = 0ULL;
+    const uint64_t nowAttitudeRateUs = usecTimestamp();
+    float realAttDt = ATTITUDE_UPDATE_DT;
+    if (prevAttitudeRateUs != 0ULL && nowAttitudeRateUs > prevAttitudeRateUs) {
+      realAttDt = constrain((float)(nowAttitudeRateUs - prevAttitudeRateUs) * 1.0e-6f,
+                            0.0012f, 0.0060f);
+    }
+    prevAttitudeRateUs = nowAttitudeRateUs;
+    pidSetDt(&pidRollRate, realAttDt);
+    pidSetDt(&pidPitchRate, realAttDt);
+    pidSetDt(&pidYawRate, realAttDt);
+
     // Switch between manual and automatic position control
     if (setpoint->mode.z == modeDisable) {
       actuatorThrust = setpoint->thrust;
@@ -694,9 +707,9 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         altholdGyroFilterValid = true;
       } else {
         const float dGyroRoll =
-            -(rateGyroRoll - altholdPrevGyroRoll) / ATTITUDE_UPDATE_DT;
+            -(rateGyroRoll - altholdPrevGyroRoll) / realAttDt;
         const float dGyroPitch =
-            -(rateGyroPitch - altholdPrevGyroPitch) / ATTITUDE_UPDATE_DT;
+            -(rateGyroPitch - altholdPrevGyroPitch) / realAttDt;
         altholdPrevGyroRoll = rateGyroRoll;
         altholdPrevGyroPitch = rateGyroPitch;
         altholdMeasOutDRoll =
@@ -790,10 +803,10 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
       } else {
         const float rpFactor = (!isAltHold && liftoffCaptureZone) ? 1.35f : 1.0f;
         pidRollRate.integ = constrain(
-            savedPosholdRollInteg + pidRollRate.error * (rpFactor / posholdThrRatio) * ATTITUDE_UPDATE_DT,
+            savedPosholdRollInteg + pidRollRate.error * (rpFactor / posholdThrRatio) * realAttDt,
             -pidRollRate.iLimit, pidRollRate.iLimit);
         pidPitchRate.integ = constrain(
-            savedPosholdPitchInteg + pidPitchRate.error * (rpFactor / posholdThrRatio) * ATTITUDE_UPDATE_DT,
+            savedPosholdPitchInteg + pidPitchRate.error * (rpFactor / posholdThrRatio) * realAttDt,
             -pidPitchRate.iLimit, pidPitchRate.iLimit);
 
         if (posholdYawStickActiveNow || yawClampWinding ||
@@ -802,7 +815,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         } else {
           const float yFactor = posholdRuntimeIsTakeoffActive() ? 2.5f : 1.0f;
           pidYawRate.integ = constrain(
-              savedPosholdYawInteg + pidYawRate.error * (yFactor / posholdThrRatio) * ATTITUDE_UPDATE_DT,
+              savedPosholdYawInteg + pidYawRate.error * (yFactor / posholdThrRatio) * realAttDt,
               -pidYawRate.iLimit, pidYawRate.iLimit);
         }
       }

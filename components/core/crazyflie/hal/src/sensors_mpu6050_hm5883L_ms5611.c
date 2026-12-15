@@ -156,6 +156,8 @@ STATIC_MEM_QUEUE_ALLOC(barometerDataQueue, 1, sizeof(baro_t));
 
 static xSemaphoreHandle sensorsDataReady;
 static xSemaphoreHandle dataReady;
+static StaticSemaphore_t dataReadyStaticBuffer;
+static volatile bool sensorsLoopActive = false;
 
 static bool isInit = false;
 static sensorData_t sensorData;
@@ -284,9 +286,17 @@ static void sensorsTask(void *param)
     sensorsSetupSlaveRead(); //
     DEBUG_PRINTD("xTaskCreate sensorsTask SetupSlave done");
 
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    sensorsLoopActive = true;
+
     while (1) {
         #if !CONFIG_USING_DATA_READY_CHECK
-        vTaskDelay(M2T(1));
+        const TickType_t nowTick = xTaskGetTickCount();
+        if ((TickType_t)(nowTick - lastWakeTime) >= M2T(3)) {
+            lastWakeTime = nowTick;
+        }
+        vTaskDelayUntil(&lastWakeTime, M2T(1));
+        imuIntTimestamp = usecTimestamp();
         #else
         /* mpu6050 interrupt trigger: data is ready to be read */
         if (pdTRUE == xSemaphoreTake(sensorsDataReady, portMAX_DELAY)) 
@@ -327,10 +337,10 @@ static void sensorsTask(void *param)
                 xQueueOverwrite(barometerDataQueue, &sensorData.baro);
             }
 
-            #if CONFIG_USING_DATA_READY_CHECK
-            /* sensors step 4- Unlock stabilizer task */
-            xSemaphoreGive(dataReady);
-            #endif
+            /* sensors step 4- Unlock stabilizer task in deterministic 1.000 kHz lockstep */
+            if (dataReady != NULL) {
+                xSemaphoreGive(dataReady);
+            }
 #ifdef DEBUG_EP2
             DEBUG_PRINT_LOCAL("ax = %f,  ay = %f,  az = %f,  gx = %f,  gy = %f,  gz = %f , hx = %f , hy = %f, hz =%f \n", sensorData.acc.x, sensorData.acc.y, sensorData.acc.z, sensorData.gyro.x, sensorData.gyro.y, sensorData.gyro.z, sensorData.mag.x, sensorData.mag.y, sensorData.mag.z);
 #endif
@@ -343,7 +353,11 @@ void sensorsMpu6050Hmc5883lMs5611WaitDataReady(void)
     #if CONFIG_USING_DATA_READY_CHECK
     xSemaphoreTake(dataReady, portMAX_DELAY);
     #else
-    vTaskDelay(M2T(1));
+    if (sensorsLoopActive && dataReady != NULL) {
+        xSemaphoreTake(dataReady, M2T(2));
+    } else {
+        vTaskDelay(M2T(1));
+    }
     #endif
 }
 
@@ -781,7 +795,11 @@ static void sensorsTaskInit(void)
   magnetometerDataQueue = STATIC_MEM_QUEUE_CREATE(magnetometerDataQueue);
   barometerDataQueue = STATIC_MEM_QUEUE_CREATE(barometerDataQueue);
 
-  STATIC_MEM_TASK_CREATE(sensorsTask, sensorsTask, SENSORS_TASK_NAME, NULL, SENSORS_TASK_PRI);
+  if (dataReady == NULL) {
+    dataReady = xSemaphoreCreateBinaryStatic(&dataReadyStaticBuffer);
+  }
+
+  STATIC_MEM_TASK_CREATE_PINNED(sensorsTask, sensorsTask, SENSORS_TASK_NAME, NULL, SENSORS_TASK_PRI, 1);
   DEBUG_PRINTD("xTaskCreate sensorsTask \n");
 }
 
@@ -822,7 +840,9 @@ static void sensorsInterruptInit(void)
     };
 
     sensorsDataReady = xSemaphoreCreateBinary();
-    dataReady = xSemaphoreCreateBinary();
+    if (dataReady == NULL) {
+        dataReady = xSemaphoreCreateBinaryStatic(&dataReadyStaticBuffer);
+    }
     gpio_config(&io_conf);
     //install gpio isr service
     //portDISABLE_INTERRUPTS();
@@ -840,6 +860,16 @@ static void sensorsInterruptInit(void)
 
 }
 
+#if !CONFIG_FREERTOS_UNICORE
+static void sensors_init_core1_task(void *arg)
+{
+    SemaphoreHandle_t doneSem = (SemaphoreHandle_t)arg;
+    sensorsDeviceInit();
+    xSemaphoreGive(doneSem);
+    vTaskDelete(NULL);
+}
+#endif
+
 void sensorsMpu6050Hmc5883lMs5611Init(void)
 {
     if (isInit) {
@@ -847,7 +877,29 @@ void sensorsMpu6050Hmc5883lMs5611Init(void)
     }
 
     sensorsBiasObjInit(&gyroBiasRunning);
+#if !CONFIG_FREERTOS_UNICORE
+    /* Execute sensorsDeviceInit() on Core 1 so I2C0 (MPU6050 400 kHz), I2C1 (VL53L1X),
+     * and SPI (PMW3901) hardware interrupts are allocated strictly on Core 1,
+     * completely isolated from Core 0 Wi-Fi MAC, lwIP, and OV2640 Camera DMA ISRs. */
+    if (xPortGetCoreID() != 1) {
+        SemaphoreHandle_t initSem = xSemaphoreCreateBinary();
+        if (initSem != NULL &&
+            xTaskCreatePinnedToCore(sensors_init_core1_task, "sens_init1", 4096U,
+                                    initSem, 6, NULL, 1) == pdPASS) {
+            xSemaphoreTake(initSem, portMAX_DELAY);
+            vSemaphoreDelete(initSem);
+        } else {
+            if (initSem != NULL) {
+                vSemaphoreDelete(initSem);
+            }
+            sensorsDeviceInit();
+        }
+    } else {
+        sensorsDeviceInit();
+    }
+#else
     sensorsDeviceInit();
+#endif
     sensorsInterruptInit();
     sensorsTaskInit();
     isInit = true;

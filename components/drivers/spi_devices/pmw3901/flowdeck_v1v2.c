@@ -329,7 +329,11 @@ void flowdeck2Init()
 
     for (int attempt = 0; attempt < 3; attempt++) {
         if (pmw3901Init(NCS_PIN)) {
+#if !CONFIG_FREERTOS_UNICORE
+            xTaskCreatePinnedToCore(flowdeckTask, FLOW_TASK_NAME, FLOW_TASK_STACKSIZE, NULL, FLOW_TASK_PRI, NULL, 1);
+#else
             xTaskCreate(flowdeckTask, FLOW_TASK_NAME, FLOW_TASK_STACKSIZE, NULL, FLOW_TASK_PRI, NULL);
+#endif
             isInit2 = true;
             break;
         }

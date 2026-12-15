@@ -13,8 +13,8 @@
 #define ALTHOLD_BARO_SLOWDOWN_M           3.10f
 #define POSHOLD_GROUND_TOF_MIN_M          0.00f
 #define POSHOLD_GROUND_TOF_MAX_M          0.45f
-#define POSHOLD_CLEAR_FLOOR_Z_M           0.026f
-#define POSHOLD_CLEAR_FLOOR_RAW_MM        26
+#define POSHOLD_CLEAR_FLOOR_Z_M           0.020f
+#define POSHOLD_CLEAR_FLOOR_RAW_MM        20
 #define POSHOLD_AIRBORNE_DELTA_Z_M        0.08f
 #define POSHOLD_NEAR_GROUND_Z_M           0.18f
 #define ALTHOLD_BARO_NEAR_GROUND_Z_M      0.38f
@@ -57,10 +57,10 @@
 #define ALTHOLD_HIGH_LAND_SPEED_MS        0.22f
 #define ALTHOLD_BARO_LAND_SPEED_MS        0.14f
 #define ALTHOLD_BARO_FLARE_SPEED_MS       0.095f
-#define POSHOLD_LAND_FLARE_START_Z_M      0.18f
+#define POSHOLD_LAND_FLARE_START_Z_M      0.22f
 #define POSHOLD_LAND_FLARE_END_Z_M        0.08f
-#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.11f
-#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.13f
+#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.095f
+#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.105f
 #define POSHOLD_LAND_XY_ABS_MIN_Z_M       0.036f
 #define POSHOLD_LAND_XY_VEL_MIN_Z_M       0.024f
 #define POSHOLD_LAND_XY_VEL_MIN_RAW_MM    24
@@ -705,11 +705,9 @@ void posholdStateStep(poshold_state_t *ctx,
           input->tofAlive &&
           (input->tofRawMm >= POSHOLD_CLEAR_FLOOR_RAW_MM ||
            input->tofHeightM >= POSHOLD_CLEAR_FLOOR_Z_M);
-      const bool clearOfFloor = !isAltHold
-          ? (tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.022f))
-          : (hasTofInMode
-              ? (tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.018f))
-              : (relZ >= 0.045f));
+      const bool clearOfFloor = hasTofInMode
+          ? (tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.018f))
+          : (relZ >= 0.045f);
       const bool airborne = (state->position.z >= ctx->groundZ + POSHOLD_AIRBORNE_DELTA_Z_M);
 
       if (!isAltHold) {
@@ -787,24 +785,14 @@ void posholdStateStep(poshold_state_t *ctx,
       }
 
       if (!ctx->takeoffUnweighted) {
-        if (!isAltHold) {
-          const bool tofBreakaway =
-              input->tofAlive && (input->tofRawMm >= 24) && (curVz >= 0.045f);
-          if (relZ >= 0.016f || (curVz >= 0.060f && relZ >= 0.008f) ||
-              tofBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
-            ctx->takeoffUnweighted = true;
-            ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
-          }
-        } else {
-          const bool tofBreakaway =
-              hasTofInMode && input->tofAlive && (input->tofRawMm >= 18) && (curVz >= 0.035f);
-          const bool baroBreakaway =
-              !hasTofInMode && (relZ >= 0.018f || (curVz >= 0.050f && elapsed >= 140U));
-          if (relZ >= 0.012f || (curVz >= 0.045f && relZ >= 0.005f) ||
-              tofBreakaway || baroBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
-            ctx->takeoffUnweighted = true;
-            ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
-          }
+        const bool tofBreakaway =
+            hasTofInMode && input->tofAlive && (input->tofRawMm >= 18) && (curVz >= 0.035f);
+        const bool baroBreakaway =
+            !hasTofInMode && (relZ >= 0.018f || (curVz >= 0.050f && elapsed >= 140U));
+        if (relZ >= 0.012f || (curVz >= 0.045f && relZ >= 0.005f) ||
+            tofBreakaway || baroBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
+          ctx->takeoffUnweighted = true;
+          ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
         }
       }
       float climbVel = 0.14f;
@@ -828,10 +816,6 @@ void posholdStateStep(poshold_state_t *ctx,
               : (0.035f + 0.035f * clampf((relZ - 0.016f) / 0.050f, 0.0f, 1.0f));
           if (ctx->targetZ > curZ + zLeash) {
             ctx->targetZ = clampf(curZ + zLeash, ctx->groundZ, ctx->takeoffTargetZ);
-          } else if (!isAltHold && curZ > ctx->targetZ + 0.018f &&
-                     curZ < ctx->takeoffTargetZ - 0.035f) {
-            /* Bidirectional climb leash: prevents curZ from outrunning targetZ mid-climb. */
-            ctx->targetZ = clampf(curZ - 0.010f, ctx->groundZ, ctx->takeoffTargetZ);
           }
           if (isAltHold && curZ > ctx->targetZ) {
             /* Never drag an already-climbed ALTHOLD aircraft back down to a lagging ramp. */

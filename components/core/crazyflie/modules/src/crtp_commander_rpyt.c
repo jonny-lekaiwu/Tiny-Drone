@@ -256,12 +256,12 @@ static const float posholdPdcaMaxStep[POSHOLD_PDCA_DIM] = {
  * (tiny-drone-20261211-154253..155216.csv, N=1332 calm locked-hover samples across
  * 3.39V..3.71V and bright/shutter=8191 lighting). Used immediately when NVS has no
  * user-learned PDCA record or when PDCA learning is disabled on a freshly flashed board. */
-#define POSHOLD_OPT_BASE_HOVER_THRUST_NORM   36920.0f
-#define POSHOLD_OPT_BASE_ROLL_TORQUE_TRIM    2500.0f
-#define POSHOLD_OPT_BASE_PITCH_TORQUE_TRIM  -8600.0f
-#define POSHOLD_OPT_BASE_YAW_TORQUE_TRIM     7150.0f
-#define POSHOLD_OPT_BASE_ROLL_TILT_TRIM_DEG  0.06f
-#define POSHOLD_OPT_BASE_PITCH_TILT_TRIM_DEG -0.09f
+#define POSHOLD_OPT_BASE_HOVER_THRUST_NORM   35600.0f
+#define POSHOLD_OPT_BASE_ROLL_TORQUE_TRIM    3600.0f
+#define POSHOLD_OPT_BASE_PITCH_TORQUE_TRIM  -8550.0f
+#define POSHOLD_OPT_BASE_YAW_TORQUE_TRIM     8600.0f
+#define POSHOLD_OPT_BASE_ROLL_TILT_TRIM_DEG  0.02f
+#define POSHOLD_OPT_BASE_PITCH_TILT_TRIM_DEG -0.08f
 #define POSHOLD_OPT_BASE_ACC_BIAS_X          -0.015f
 #define POSHOLD_OPT_BASE_ACC_BIAS_Y          0.085f
 
