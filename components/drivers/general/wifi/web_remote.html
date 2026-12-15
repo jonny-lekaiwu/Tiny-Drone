@@ -283,22 +283,30 @@
     }
     #battery.critical #batteryFill { fill: #ff6961; }
 
-    #orientationQuickBtn {
-      padding: 0 12px;
-      gap: 6px;
+    #yawQuickBtn, #orientationQuickBtn {
+      padding: 0 11px;
+      gap: 5px;
       cursor: pointer;
-      font: 600 12.5px system-ui, -apple-system, "PingFang SC", sans-serif;
-      transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+      font: 650 12px system-ui, -apple-system, "PingFang SC", sans-serif;
+      transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.12s ease;
     }
-    #orientationQuickBtn:active {
+    #yawQuickBtn:active, #orientationQuickBtn:active {
       transform: scale(0.95);
       background: rgba(56, 60, 68, 0.66);
     }
-    #orientationQuickBtn svg {
+    #yawQuickBtn svg, #orientationQuickBtn svg {
       width: 15px;
       height: 15px;
       flex: 0 0 auto;
-      color: rgba(255, 255, 255, 0.92);
+      color: rgba(255, 255, 255, 0.88);
+    }
+    #yawQuickBtn.enabled {
+      border-color: rgba(94, 230, 181, 0.72);
+      background: rgba(24, 68, 54, 0.62);
+      color: #7ef2c4;
+    }
+    #yawQuickBtn.enabled svg {
+      color: #5ee6b5;
     }
     #settings {
       width: 36px;
@@ -750,6 +758,8 @@
       .hud-top-left { max-width: 48vw; }
       .hud-top-right { gap: 6px; }
       .hud-pill { min-height: 31px; padding: 0 10px; font-size: 11.5px; gap: 5px; }
+      #yawQuickBtn { padding: 0 9px; }
+      #yawQuickIcon { display: none; }
       #orientationQuickBtn {
         width: 31px;
         height: 31px;
@@ -920,6 +930,15 @@
           </svg>
           <span id="batteryValue">-- V</span>
         </div>
+        <button id="yawQuickBtn" class="hud-pill" type="button" aria-label="切换YAW转向" title="切换YAW锁定/使能">
+          <svg id="yawQuickIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 12a8.5 8.5 0 0 1 14.3-6.2"/>
+            <polyline points="14.5 5.6 18.2 5.8 18 9.5"/>
+            <path d="M20.5 12a8.5 8.5 0 0 1-14.3 6.2"/>
+            <polyline points="9.5 18.4 5.8 18.2 6 14.5"/>
+          </svg>
+          <span id="yawQuickLabel">YAW锁</span>
+        </button>
         <button id="orientationQuickBtn" class="hud-pill" type="button" aria-label="切换竖屏" title="切换横屏/竖屏">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="6" y="3" width="12" height="18" rx="2.4"/>
@@ -953,7 +972,7 @@
       </div>
     </section>
     <div id="actionDock" hidden>
-      <button id="phIdleBtn" type="button" disabled>怠速</button>
+      <button id="phIdleBtn" type="button" disabled>体检</button>
       <button id="phTakeoffBtn" type="button" disabled>起飞</button>
       <button id="phLandBtn" type="button" disabled>降落</button>
       <button id="phEstopBtn" type="button" disabled>急停</button>
@@ -964,6 +983,8 @@
     const state = { throttle: 0, yaw: 0, roll: 0, pitch: 0 };
     const carefree = document.getElementById('carefree');
     const yawLocked = document.getElementById('yawLocked');
+    const yawQuickBtn = document.getElementById('yawQuickBtn');
+    const yawQuickLabel = document.getElementById('yawQuickLabel');
     const status = document.getElementById('status');
     const battery = document.getElementById('battery');
     const batteryValue = document.getElementById('batteryValue');
@@ -1094,7 +1115,8 @@
       'tof_mm,tof_raw_mm,tof_status,tof_ok,tof_poll_ms,tof_valid_ms,tof_ekf_ms,' +
       'flow_mot,flow_squal,flow_shutter,flow_dx,flow_dy,flow_poll_ms,flow_mot_ms,' +
       'battery_v,link_age_ms,stick_thr,stick_roll,stick_pitch,stick_yaw,' +
-      'xy_intent,err_x,err_y,err_xy';
+      'xy_intent,err_x,err_y,err_xy,' +
+      'mc_state,mc_flags,mc_vib1,mc_vib2,mc_vib3,mc_vib4,mc_sag1,mc_sag2,mc_sag3,mc_sag4';
 
     const POSHOLD_PHASE_LABELS = ['待命', '怠速', '起飞中', '定点悬停', '降落中', '急停锁定'];
     const ALTHOLD_PHASE_LABELS = ['待命', '怠速', '起飞中', '定高悬停', '降落中', '急停锁定'];
@@ -1260,7 +1282,14 @@
       const errX = hasXY ? (exNum - txNum) : NaN;
       const errY = hasXY ? (eyNum - tyNum) : NaN;
       const errXY = hasXY ? Math.hypot(errX, errY) : NaN;
-      vals.push(xyIntent, fmtNum(errX, 3), fmtNum(errY, 3), fmtNum(errXY, 3));
+      const mcVib = Array.isArray(data.mcVib) ? data.mcVib : ['', '', '', ''];
+      const mcSag = Array.isArray(data.mcSag) ? data.mcSag : ['', '', '', ''];
+      vals.push(
+        xyIntent, fmtNum(errX, 3), fmtNum(errY, 3), fmtNum(errXY, 3),
+        data.mcState ?? '', data.mcFlags ?? '',
+        mcVib[0] ?? '', mcVib[1] ?? '', mcVib[2] ?? '', mcVib[3] ?? '',
+        mcSag[0] ?? '', mcSag[1] ?? '', mcSag[2] ?? '', mcSag[3] ?? ''
+      );
       phLogRows.push(vals.join(','));
       if (phLogRows.length > 12000) {
         phLogRows.splice(1, 1);
@@ -1320,13 +1349,17 @@
         pdcaLearningSetting.disabled = !isPosHold;
         pdcaLearningRow.classList.toggle('disabled', !isPosHold);
       }
-      appRoot.classList.toggle('manual-mode', !isAssisted);
-      actionDock.hidden = !isAssisted;
+      appRoot.classList.toggle('manual-mode', false);
+      actionDock.hidden = false;
+      phTakeoffBtn.hidden = !isAssisted;
+      phLandBtn.hidden = !isAssisted;
       posholdDiag.hidden = !(isAssisted && desiredConnected && showDetailDiagSetting.checked);
-      const idleActive = isAssisted && posholdPhase === 0 && posholdArmedIdleMs > 0;
-      const groundStandby = isAssisted ? (posholdPhase === 0 && !idleActive) : !enabled;
+      const idleActive = posholdPhase === 0 && posholdArmedIdleMs > 0;
+      const groundStandby = isAssisted
+        ? (posholdPhase === 0 && !idleActive)
+        : (posholdPhase === 0 && !idleActive && state.throttle < 1000);
       settingsButton.disabled = desiredConnected && !groundStandby;
-      if (desiredConnected && isAssisted && (posholdPhase !== 0 || idleActive) &&
+      if (desiredConnected && (posholdPhase !== 0 || idleActive || (!isAssisted && state.throttle >= 1000)) &&
           settingsPanel.classList.contains('open')) {
         settingsPanel.classList.remove('open');
       }
@@ -1341,19 +1374,19 @@
         carefree.disabled = false;
         if (carefreeWrap) carefreeWrap.classList.remove('disabled');
       }
-      if (!isAssisted) return;
+      syncYawQuickButtonState();
       const ready = desiredConnected && controlConnected;
       phIdleBtn.hidden = (posholdPhase !== 0);
-      phIdleBtn.disabled = !ready || (posholdPhase !== 0);
+      phIdleBtn.disabled = !ready || (posholdPhase !== 0) || (!isAssisted && state.throttle >= 1000 && !idleActive);
       phIdleBtn.classList.toggle('active', idleActive);
       if (idleActive) {
-        const remainSec = Math.max(1, Math.min(5, Math.ceil(posholdArmedIdleMs / 1000)));
+        const remainSec = Math.max(1, Math.min(7, Math.ceil(posholdArmedIdleMs / 1000)));
         phIdleBtn.textContent = `停桨(${remainSec}s)`;
       } else {
-        phIdleBtn.textContent = '怠速';
+        phIdleBtn.textContent = '体检';
       }
-      phTakeoffBtn.disabled = !ready || (posholdPhase !== 0);
-      phLandBtn.disabled = !ready || (posholdPhase === 5);
+      phTakeoffBtn.disabled = !isAssisted || !ready || (posholdPhase !== 0);
+      phLandBtn.disabled = !isAssisted || !ready || (posholdPhase === 5);
       phEstopBtn.disabled = !ready;
       if (!posholdEstopArmed) {
         phEstopBtn.textContent = posholdPhase === 5 ? '解除急停' : '急停';
@@ -1361,7 +1394,8 @@
     }
 
     async function sendPosHoldCmd(cmdByte) {
-      if (!desiredConnected || !isAssistedMode()) return false;
+      if (!desiredConnected) return false;
+      if (!isAssistedMode() && cmdByte !== 7 && cmdByte !== 3 && cmdByte !== 4) return false;
       if (controlConnected && controlWorker) {
         controlWorker.postMessage({ type: 'phcmd', cmd: cmdByte });
         return true;
@@ -1547,7 +1581,23 @@
       altitudeHoldStatus.hidden = !altitudeMode;
       if (!altitudeMode) {
         altitudeHoldUnlocked = false;
-        hudModeLabel.textContent = desiredConnected ? '手动控制' : '手动待命';
+        const prevManIdle = posholdArmedIdleMs;
+        posholdPhase = Number(data.posholdPhase) || 0;
+        posholdReason = Number(data.posholdReason) || 0;
+        posholdArmedIdleMs = (posholdPhase === 0) ? Math.max(0, Number(data.armedIdleMs) || 0) : 0;
+        handleMotorCheckTelemetryWeb(data, prevManIdle, posholdArmedIdleMs);
+        syncPosHoldButtons();
+        if (posholdPhase === 5) {
+          hudModeLabel.textContent = '急停锁定';
+        } else if (posholdArmedIdleMs > 0) {
+          const idleSec = (posholdArmedIdleMs / 1000).toFixed(1);
+          hudModeLabel.textContent = `${posholdArmedIdleMs > 4940 ? '自稳体检' : '自稳怠速'} ${idleSec}s`;
+        } else {
+          if (prevManIdle > 0 && posholdPhase === 0 && Date.now() >= webMildHintHoldUntilMs) {
+            status.textContent = '电机体检怠速已结束，当前处于自稳待命';
+          }
+          hudModeLabel.textContent = desiredConnected ? (state.throttle >= 1000 ? '自稳手动' : '自稳待命') : '手动待命';
+        }
         const showManH = desiredConnected && hasValidHeight && (height > 0.05 || showDetailDiagSetting.checked);
         hudHeightSep.hidden = !showManH;
         relativeHeight.hidden = !showManH;
@@ -1564,8 +1614,9 @@
       const modePrefix = isPosHold ? '定点' : `定高(${altSensorShortTag()})`;
       if (posholdPhase === 0 && posholdArmedIdleMs > 0) {
         const idleSec = (posholdArmedIdleMs / 1000).toFixed(1);
-        altitudeHoldStatus.textContent = `${modePrefix}-怠速 ${idleSec}s`;
-        hudModeLabel.textContent = `${isPosHold ? '定点怠速' : '定高怠速'} ${idleSec}s`;
+        const subTag = posholdArmedIdleMs > 4940 ? '体检' : '怠速';
+        altitudeHoldStatus.textContent = `${modePrefix}-${subTag} ${idleSec}s`;
+        hudModeLabel.textContent = `${isPosHold ? '定点' : '定高'}${subTag} ${idleSec}s`;
       } else {
         const labels = isPosHold ? POSHOLD_PHASE_LABELS : ALTHOLD_PHASE_LABELS;
         let phaseLabel = labels[posholdPhase] || '未知';
@@ -1623,15 +1674,22 @@
           (phAutoLogging ? ` [REC:${phLogRows.length - 1}]` : '');
       }
       syncPosHoldButtons();
+      handleMotorCheckTelemetryWeb(data, prevIdleMs, posholdArmedIdleMs);
+      analyzeYawHealthWeb(data, prevPhase, posholdPhase);
       const reasonText = POSHOLD_REASON_LABELS[posholdReason] || '';
       const shortName = isPosHold ? '定点' : '定高';
-      if (prevIdleMs > 0 && posholdArmedIdleMs === 0 && posholdPhase === 0 && !reasonText) {
-        status.textContent = `解锁怠速已停桨，当前处于${shortName}待命`;
+      if (prevIdleMs > 0 && posholdArmedIdleMs === 0 && posholdPhase === 0 && !reasonText &&
+          Date.now() >= webMildHintHoldUntilMs) {
+        status.textContent = `电机体检怠速已停桨，当前处于${shortName}待命`;
       }
-      if (!phSavedCurrentSession || prevPhase !== posholdPhase || (isAltHold && posholdReason === 17)) {
+      if ((!phSavedCurrentSession || prevPhase !== posholdPhase || (isAltHold && posholdReason === 17)) &&
+          Date.now() >= webMildHintHoldUntilMs) {
         if (posholdPhase === 0 && reasonText) {
           if (posholdReason !== 12 || prevPhase !== 0) {
-            status.textContent = posholdReason === 12 ? reasonText : `${shortName}阻断：${reasonText}`;
+            status.textContent = posholdReason === 12
+              ? (webPostLandYawNote ? `${reasonText}（${webPostLandYawNote}）` : reasonText)
+              : `${shortName}阻断：${reasonText}`;
+            if (posholdReason === 12) webPostLandYawNote = '';
           }
         } else if (posholdPhase === 5) {
           status.textContent = '急停已锁定：请确认安全后点击解除急停';
@@ -1648,6 +1706,152 @@
             ? '正在平稳垂直降落：确认落地后自动停桨并保存日志'
             : '正在平稳垂直降落：确认落地后将自动停桨';
         }
+      }
+    }
+
+    const MOTOR_POS_NAMES = ['右前M1(B桨)', '右后M2(A桨)', '左后M3(B桨)', '左前M4(A桨)'];
+    let lastWebMcSeq = 0;
+    let lastWebMcFlags = 0;
+    let webMcFetchTimer = null;
+    let webMildHintHoldUntilMs = 0;
+    let webYawPrevDeg = NaN;
+    let webYawPrevMs = 0;
+    let webYawStrainMs = 0;
+    let webFlightHintShown = false;
+    let webPostLandYawNote = '';
+
+    function showWebMildHint(msg, holdMs) {
+      webMildHintHoldUntilMs = Date.now() + (holdMs || 4200);
+      status.textContent = msg;
+    }
+
+    async function fetchMotorCheckResultOnce() {
+      if (!desiredConnected) return;
+      try {
+        const resp = await fetch('/api/telemetry', { cache: 'no-store' });
+        if (!resp.ok) return;
+        const t = await resp.json();
+        handleMotorCheckTelemetryWeb(t, 0, posholdArmedIdleMs);
+      } catch (_) {}
+    }
+
+    function handleMotorCheckTelemetryWeb(data, prevIdleMs, curIdleMs) {
+      if (prevIdleMs >= 4940 && curIdleMs > 0 && curIdleMs < 4940) {
+        clearTimeout(webMcFetchTimer);
+        webMcFetchTimer = setTimeout(fetchMotorCheckResultOnce, 80);
+      }
+      const seq = Number(data.mcSeq) || 0;
+      const st = Number(data.mcState) || 0;
+      if (st !== 2 || seq <= 0 || seq === lastWebMcSeq) return;
+      lastWebMcSeq = seq;
+      const flags = Number(data.mcFlags) || 0;
+      lastWebMcFlags = flags;
+      const vib = Array.isArray(data.mcVib) ? data.mcVib : [0, 0, 0, 0];
+      const sag = Array.isArray(data.mcSag) ? data.mcSag : [0, 0, 0, 0];
+      if (flags === 0) {
+        showWebMildHint(`体检正常：四电机良好 (振动 ${vib[0]}/${vib[1]}/${vib[2]}/${vib[3]}mg)`, 4200);
+        return;
+      }
+      const parts = [];
+      let hasHardNoSpin = false;
+      for (let i = 0; i < 4; i++) {
+        const f = (flags >> (2 * i)) & 0x03;
+        if (f === 3) {
+          hasHardNoSpin = true;
+          parts.push(`${MOTOR_POS_NAMES[i]}未转或卡滞(查插头/焊点/异物)`);
+        } else if (f === 2) {
+          parts.push(`${MOTOR_POS_NAMES[i]}负载偏重(压降${sag[i]}mV，查桨底间隙/缠绕)`);
+        } else if (f === 1) {
+          parts.push(`${MOTOR_POS_NAMES[i]}振动偏大(${vib[i]}mg，查胶圈/脚座锁扣/桨叶)`);
+        }
+      }
+      showWebMildHint(`${hasHardNoSpin ? '体检异常：' : '体检提示：'}${parts.join('；')}`, 5200);
+    }
+
+    function buildYawMotorAdvice(cmdYaw, cmdRoll, cmdPitch, mcFlags, detailed) {
+      const ccwSpin = cmdYaw > 0;
+      const m1Flag = mcFlags & 0x03;
+      const m2Flag = (mcFlags >> 2) & 0x03;
+      const m3Flag = (mcFlags >> 4) & 0x03;
+      const m4Flag = (mcFlags >> 6) & 0x03;
+      if (ccwSpin) {
+        const m3Weak = (cmdRoll > 6500 && cmdPitch < -11500) || (m3Flag !== 0);
+        const m1Weak = (cmdRoll < -1500 && cmdPitch > -3500) || (m1Flag !== 0);
+        if (m3Weak) {
+          return detailed
+            ? '机头逆时针偏转诊断：重点检查 左后M3(B桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机顺时针轻掰扶正垂直'
+            : '偏航提示：机头逆时针偏转，疑 左后M3(B桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+        }
+        if (m1Weak) {
+          return detailed
+            ? '机头逆时针偏转诊断：重点检查 右前M1(B桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机顺时针轻掰扶正垂直'
+            : '偏航提示：机头逆时针偏转，疑 右前M1(B桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+        }
+        return detailed
+          ? '机头逆时针转向调整：①查 左后M3/右前M1(B桨) 桨距留2mm、底勿顶脚座；②四电机顺时针轻掰扶正垂直，或把 左前M4(A桨) 略微调高'
+          : '偏航提示：机头逆时针力矩偏大(右前M1/左后M3高负载)，落地后查看具体电机调整步骤';
+      }
+      const m2Weak = (cmdRoll < -1500 && cmdPitch < -11500) || (m2Flag !== 0);
+      const m4Weak = (cmdRoll > 6500 && cmdPitch > -3500) || (m4Flag !== 0);
+      if (m2Weak) {
+        return detailed
+          ? '机头顺时针偏转诊断：重点检查 右后M2(A桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机逆时针轻掰扶正垂直'
+          : '偏航提示：机头顺时针偏转，疑 右后M2(A桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+      }
+      if (m4Weak) {
+        return detailed
+          ? '机头顺时针偏转诊断：重点检查 左前M4(A桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机逆时针轻掰扶正垂直'
+          : '偏航提示：机头顺时针偏转，疑 左前M4(A桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+      }
+      return detailed
+        ? '机头顺时针转向调整：①查 右后M2/左前M4(A桨) 桨距留2mm、底勿顶脚座；②四电机逆时针轻掰扶正垂直，或把 右前M1(B桨) 略微调高'
+        : '偏航提示：机头顺时针力矩偏大(右后M2/左前M4高负载)，落地后查看具体电机调整步骤';
+    }
+
+    function analyzeYawHealthWeb(data, prevPhase, curPhase) {
+      if (prevPhase === 0 && (curPhase === 1 || curPhase === 2)) {
+        webYawPrevDeg = NaN;
+        webYawPrevMs = 0;
+        webYawStrainMs = 0;
+        webFlightHintShown = false;
+        webPostLandYawNote = '';
+      }
+      const yawNow = Number(data.yaw);
+      const tMs = Number(data.uptimeMs) || 0;
+      let yawRate = 0;
+      if (Number.isFinite(yawNow) && Number.isFinite(webYawPrevDeg) && tMs > webYawPrevMs) {
+        const dtS = (tMs - webYawPrevMs) / 1000;
+        if (dtS >= 0.02 && dtS <= 0.5) {
+          let dy = yawNow - webYawPrevDeg;
+          if (dy > 180) dy -= 360;
+          if (dy < -180) dy += 360;
+          yawRate = dy / dtS;
+        }
+      }
+      if (Number.isFinite(yawNow) && tMs > 0) {
+        webYawPrevDeg = yawNow;
+        webYawPrevMs = tMs;
+      }
+      if (curPhase !== 3) return;
+      if (Math.abs(state.yaw) > 2.5) {
+        webYawStrainMs = Math.max(0, webYawStrainMs - 80);
+        return;
+      }
+      const cmdYaw = Number(data.cmdYaw) || 0;
+      const cmdRoll = Number(data.cmdRoll) || 0;
+      const cmdPitch = Number(data.cmdPitch) || 0;
+      const strained = Math.abs(cmdYaw) >= 14500 || (Math.abs(cmdYaw) >= 13200 && Math.abs(yawRate) >= 14);
+      if (strained) {
+        webYawStrainMs += 60;
+        if (webYawStrainMs >= 1300) {
+          webPostLandYawNote = buildYawMotorAdvice(cmdYaw, cmdRoll, cmdPitch, lastWebMcFlags, true);
+          if (!webFlightHintShown) {
+            webFlightHintShown = true;
+            showWebMildHint(buildYawMotorAdvice(cmdYaw, cmdRoll, cmdPitch, lastWebMcFlags, false), 4200);
+          }
+        }
+      } else {
+        webYawStrainMs = Math.max(0, webYawStrainMs - 40);
       }
     }
 
@@ -1852,6 +2056,34 @@
       applyCameraFlip();
       applyVideoFitMode();
       applyRotationLock(false);
+      syncYawQuickButtonState();
+    }
+
+    function isYawCurrentlyLocked() {
+      return !carefree.checked && yawLocked.checked;
+    }
+
+    function syncYawQuickButtonState() {
+      if (!yawQuickBtn || !yawQuickLabel) return;
+      const yawEnabled = !isYawCurrentlyLocked();
+      yawQuickBtn.classList.toggle('enabled', yawEnabled);
+      yawQuickLabel.textContent = yawEnabled ? 'YAW开' : 'YAW锁';
+    }
+
+    function toggleYawQuickFromHud() {
+      const nextLocked = !isYawCurrentlyLocked();
+      yawLocked.checked = nextLocked;
+      if (nextLocked) {
+        carefree.checked = false;
+        state.yaw = 0;
+      }
+      syncYawQuickButtonState();
+      saveSettings();
+      if (!nextLocked) {
+        showWebMildHint(isAssistedMode() ? '已使能 YAW（悬停后摇杆左右可转向）' : '已使能 YAW 转向', 2600);
+      } else {
+        showWebMildHint('已锁定 YAW 转向', 2400);
+      }
     }
 
     function saveSettings() {
@@ -3301,7 +3533,7 @@ let wsVideoGlState = null;
     });
 
     phIdleBtn.addEventListener('click', async () => {
-      if (!desiredConnected || !controlConnected || !isAssistedMode()) return;
+      if (!desiredConnected || !controlConnected) return;
       if (posholdPhase !== 0) return;
       clearPosHoldEstopConfirm();
       if (rotationLockSetting.checked && !landscapeLockRequested) {
@@ -3310,21 +3542,26 @@ let wsVideoGlState = null;
         });
       }
       const wasIdle = posholdArmedIdleMs > 0;
-      state.throttle = ALT_HOLD_CENTER;
+      const assisted = isAssistedMode();
+      state.throttle = assisted ? ALT_HOLD_CENTER : 0;
       state.roll = 0;
       state.pitch = 0;
       state.yaw = 0;
-      enabled = true;
-      document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+      enabled = assisted;
+      document.getElementById('leftKnob').style.transform = assisted ? 'translate(0,0)' : 'translate(0,88%)';
       document.getElementById('rightKnob').style.transform = 'translate(0,0)';
       sendControl(true);
       if (phAutoLogging && phLastTelemetry) {
         appendPhLogRow(phLastTelemetry, wasIdle ? 'cmd_idle_stop' : 'cmd_arm_idle');
       }
       const ok = await sendPosHoldCmd(7);
+      if (ok && !wasIdle) {
+        clearTimeout(webMcFetchTimer);
+        webMcFetchTimer = setTimeout(fetchMotorCheckResultOnce, 1750);
+      }
       status.textContent = ok
-        ? (wasIdle ? '已发送停桨指令' : '已开启5秒限时怠速测桨：可随时点一键起飞或再次点击停桨')
-        : '解锁怠速指令发送失败';
+        ? (wasIdle ? '已发送停桨指令' : '已开启电机轮流体检与怠速：M1~M4依次测振后进入四桨怠速')
+        : '电机体检指令发送失败';
     });
 
     phTakeoffBtn.addEventListener('click', async () => {
@@ -3397,7 +3634,7 @@ let wsVideoGlState = null;
     });
 
     phEstopBtn.addEventListener('click', async () => {
-      if (!desiredConnected || !isAssistedMode()) return;
+      if (!desiredConnected) return;
       clearTimeout(phTakeoffRetryTimer);
       phTakeoffRetryTimer = null;
       if (posholdPhase === 5) {
@@ -3548,12 +3785,17 @@ let wsVideoGlState = null;
         return;
       }
       if (carefree.checked) yawLocked.checked = false;
+      syncYawQuickButtonState();
       saveSettings();
     });
     yawLocked.addEventListener('change', () => {
       if (yawLocked.checked) carefree.checked = false;
+      syncYawQuickButtonState();
       saveSettings();
     });
+    if (yawQuickBtn) {
+      yawQuickBtn.addEventListener('click', toggleYawQuickFromHud);
+    }
     document.getElementById('resetSettings').addEventListener('click', () => {
       applySettings(DEFAULT_SETTINGS);
       syncPosHoldButtons();

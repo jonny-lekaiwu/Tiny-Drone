@@ -226,7 +226,7 @@ static void web_fill_poshold_ws_telemetry(web_poshold_ws_telemetry_t *pkt,
         const uint32_t armedIdleRemMs = posholdRuntimeGetArmedIdleRemainMs();
         if (armedIdleRemMs > 0U)
         {
-            const uint32_t clampedRem = (armedIdleRemMs > 5000U) ? 5000U : armedIdleRemMs;
+            const uint32_t clampedRem = (armedIdleRemMs > 6500U) ? 6500U : armedIdleRemMs;
             pkt->altitudeHolding = (uint8_t)(100U + ((clampedRem + 99U) / 100U));
         }
         else
@@ -1870,7 +1870,9 @@ static esp_err_t web_telemetry_handler(httpd_req_t *req)
     const uint8_t altSensorCfg = (uint8_t)positionEstimatorAltitudeGetSensorConfig();
     poshold_log_sample_t s = {0};
     posholdRuntimeGetLatestSample(&s);
-    char telemetry[736];
+    motor_check_result_t mc = {0};
+    posholdRuntimeGetMotorCheckResult(&mc);
+    char telemetry[928];
     snprintf(telemetry, sizeof(telemetry),
              "{\"battery\":%.3f,\"relativeHeight\":%.3f,"
              "\"flightMode\":%u,\"altSensorCfg\":%u,\"altitudeHolding\":%s,\"armedIdleMs\":%lu,\"ridState\":%u,"
@@ -1885,7 +1887,9 @@ static esp_err_t web_telemetry_handler(httpd_req_t *req)
              "\"tofPollAgeMs\":%u,\"tofValidAgeMs\":%u,\"tofEkfAgeMs\":%u,"
              "\"flowMotion\":%u,\"flowSqual\":%u,\"flowShutter\":%u,"
              "\"flowDx\":%d,\"flowDy\":%d,\"flowPollAgeMs\":%u,\"flowMotionAgeMs\":%u,"
-             "\"linkAgeMs\":%u}",
+             "\"linkAgeMs\":%u,"
+             "\"mcSeq\":%u,\"mcState\":%u,\"mcActive\":%u,\"mcFlags\":%u,"
+             "\"mcVib\":[%u,%u,%u,%u],\"mcSag\":[%u,%u,%u,%u]}",
              (double)finite_or_zero(pmGetBatteryVoltage()), (double)finite_or_zero(relativeHeightM),
              (unsigned int)flightMode, (unsigned int)altSensorCfg, altitudeHolding ? "true" : "false",
              (unsigned long)armedIdleMs, (unsigned int)ridState,
@@ -1901,7 +1905,10 @@ static esp_err_t web_telemetry_handler(httpd_req_t *req)
              (unsigned)s.tofPollAgeMs, (unsigned)s.tofValidAgeMs, (unsigned)s.tofEkfAgeMs,
              (unsigned)s.flowMotion, (unsigned)s.flowSqual, (unsigned)s.flowShutter,
              (int)s.flowDx, (int)s.flowDy, (unsigned)s.flowPollAgeMs, (unsigned)s.flowMotionAgeMs,
-             (unsigned)s.linkAgeMs);
+             (unsigned)s.linkAgeMs,
+             (unsigned)mc.seq, (unsigned)mc.state, (unsigned)mc.activeMotor, (unsigned)mc.flags,
+             (unsigned)mc.vibMg[0], (unsigned)mc.vibMg[1], (unsigned)mc.vibMg[2], (unsigned)mc.vibMg[3],
+             (unsigned)mc.sagMv[0], (unsigned)mc.sagMv[1], (unsigned)mc.sagMv[2], (unsigned)mc.sagMv[3]);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, telemetry, HTTPD_RESP_USE_STRLEN);

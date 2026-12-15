@@ -255,8 +255,6 @@ static float posholdFiltFlowRateX = 0.0f;
 static float posholdFiltFlowRateY = 0.0f;
 static Axis3f posholdFiltFlowGyroDegS;
 static bool posholdFlowRateFilterValid = false;
-static int8_t posholdFlowOutlierStreakX = 0;
-static int8_t posholdFlowOutlierStreakY = 0;
 static float posholdPredQ[4] = {1.0f, 0.0f, 0.0f, 0.0f};
 static bool posholdPredQuatValid = false;
 static Axis3f posholdGndAccFilt = {.x = 0.0f, .y = 0.0f, .z = GRAVITY_MAGNITUDE};
@@ -975,8 +973,6 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
         skipNearGroundFlow = true;
         posholdFlowRateFilterValid = false;
         posholdPrevFlowWinValid = false;
-        posholdFlowOutlierStreakX = 0;
-        posholdFlowOutlierStreakY = 0;
       } else {
         /* Shutter-proportional PMW3901 exposure-midpoint gyro alignment:
          * bright scenes (~1500us shutter) align directly to [t-10ms, t] (prevW=0),
@@ -1007,9 +1003,6 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
          * from smearing a 4-frame ungated tail into KC_STATE_PX/PY while preserving 100%
          * linear tracking (w=1.0) across normal hover, gusts, and 0.60 m/s stick maneuvers. */
         const float zFlow = (coreData.S[KC_STATE_Z] < 0.042f) ? 0.042f : coreData.S[KC_STATE_Z];
-        const poshold_phase_t flowPhase = posholdRuntimeGetPhase();
-        const bool lowAltOrVertTrans = (flowPhase != POSHOLD_PHASE_HOVER) || (zFlow < 0.32f);
-        const float minVelPriorStd = lowAltOrVertTrans ? 0.28f : 0.09f;
         const float r22Flow = (coreData.R[2][2] > 0.25f) ? coreData.R[2][2] : 0.25f;
         const float kPx = safeDt * (35.0f / (0.7950f * 0.10f));
         const float hPx = kPx * (r22Flow / zFlow);
@@ -1020,9 +1013,9 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
         const float innovPxX = flow.dpixelx - predPxX;
         const float innovPxY = flow.dpixely - predPxY;
         const float velPriorStdX =
-            fmaxf(sqrtf(fmaxf(coreData.P[KC_STATE_PX][KC_STATE_PX], 0.0f)), minVelPriorStd);
+            fmaxf(sqrtf(fmaxf(coreData.P[KC_STATE_PX][KC_STATE_PX], 0.0f)), 0.09f);
         const float velPriorStdY =
-            fmaxf(sqrtf(fmaxf(coreData.P[KC_STATE_PY][KC_STATE_PY], 0.0f)), minVelPriorStd);
+            fmaxf(sqrtf(fmaxf(coreData.P[KC_STATE_PY][KC_STATE_PY], 0.0f)), 0.09f);
         const float rotPxX = 0.20f * fabsf(kPx * omegayRad);
         const float rotPxY = 0.20f * fabsf(kPx * omegaxRad);
         const float sigmaInnovX = sqrtf(flow.stdDevX * flow.stdDevX + rotPxX * rotPxX +
@@ -1030,57 +1023,21 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
         const float sigmaInnovY = sqrtf(flow.stdDevY * flow.stdDevY + rotPxY * rotPxY +
                                         (hPx * velPriorStdY) * (hPx * velPriorStdY));
         float wCauchyX = 1.0f;
-        bool inflateStdX = false;
         const float coreGateX = 2.2f * sigmaInnovX;
         if (fabsf(innovPxX) > coreGateX) {
-          const int8_t signX = (innovPxX >= 0.0f) ? 1 : -1;
-          if (posholdFlowOutlierStreakX * signX > 0) {
-            if (posholdFlowOutlierStreakX < 20 && posholdFlowOutlierStreakX > -20) {
-              posholdFlowOutlierStreakX += signX;
-            }
-          } else {
-            posholdFlowOutlierStreakX = signX;
-          }
-          if (lowAltOrVertTrans || posholdFlowOutlierStreakX >= 3 || posholdFlowOutlierStreakX <= -3) {
-            wCauchyX = coreGateX / fabsf(innovPxX);
-          } else {
-            const float uX = (fabsf(innovPxX) - coreGateX) / fmaxf(0.85f * sigmaInnovX, 0.5f);
-            wCauchyX = 1.0f / (1.0f + uX * uX);
-            inflateStdX = true;
-          }
-        } else {
-          posholdFlowOutlierStreakX = 0;
+          const float uX = (fabsf(innovPxX) - coreGateX) / fmaxf(0.85f * sigmaInnovX, 0.5f);
+          wCauchyX = 1.0f / (1.0f + uX * uX);
         }
         float wCauchyY = 1.0f;
-        bool inflateStdY = false;
         const float coreGateY = 2.2f * sigmaInnovY;
         if (fabsf(innovPxY) > coreGateY) {
-          const int8_t signY = (innovPxY >= 0.0f) ? 1 : -1;
-          if (posholdFlowOutlierStreakY * signY > 0) {
-            if (posholdFlowOutlierStreakY < 20 && posholdFlowOutlierStreakY > -20) {
-              posholdFlowOutlierStreakY += signY;
-            }
-          } else {
-            posholdFlowOutlierStreakY = signY;
-          }
-          if (lowAltOrVertTrans || posholdFlowOutlierStreakY >= 3 || posholdFlowOutlierStreakY <= -3) {
-            wCauchyY = coreGateY / fabsf(innovPxY);
-          } else {
-            const float uY = (fabsf(innovPxY) - coreGateY) / fmaxf(0.85f * sigmaInnovY, 0.5f);
-            wCauchyY = 1.0f / (1.0f + uY * uY);
-            inflateStdY = true;
-          }
-        } else {
-          posholdFlowOutlierStreakY = 0;
+          const float uY = (fabsf(innovPxY) - coreGateY) / fmaxf(0.85f * sigmaInnovY, 0.5f);
+          wCauchyY = 1.0f / (1.0f + uY * uY);
         }
         const float cleanPxX = predPxX + wCauchyX * innovPxX;
         const float cleanPxY = predPxY + wCauchyY * innovPxY;
-        if (inflateStdX) {
-          flow.stdDevX /= sqrtf(fmaxf(wCauchyX, 0.0025f));
-        }
-        if (inflateStdY) {
-          flow.stdDevY /= sqrtf(fmaxf(wCauchyY, 0.0025f));
-        }
+        flow.stdDevX /= sqrtf(fmaxf(wCauchyX, 0.0025f));
+        flow.stdDevY /= sqrtf(fmaxf(wCauchyY, 0.0025f));
 
         const float rawRateX = cleanPxX / safeDt;
         const float rawRateY = cleanPxY / safeDt;

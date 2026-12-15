@@ -463,6 +463,7 @@ void processAccGyroMeasurements(const uint8_t *buffer)
 
     sensorData.gyro.y = (gyroRaw.y - gyroBias.y) * SENSORS_DEG_PER_LSB_CFG;
     sensorData.gyro.z = (gyroRaw.z - gyroBias.z) * SENSORS_DEG_PER_LSB_CFG;
+    const Axis3f preLpfGyro = sensorData.gyro;
     /* sensors step 2.5 low pass filter */
     applyAxis3fLpf((lpf2pData *)(&gyroLpf), &sensorData.gyro);
  
@@ -473,6 +474,7 @@ void processAccGyroMeasurements(const uint8_t *buffer)
 
     /* sensors step 2.6 Compensate for a miss-aligned accelerometer. */
     sensorsAccAlignToGravity(&accScaled, &sensorData.acc);
+    sensorsPublishPreLpfSample(&sensorData.acc, &preLpfGyro);
     applyAxis3fLpf((lpf2pData *)(&accLpf), &sensorData.acc);
 }
 

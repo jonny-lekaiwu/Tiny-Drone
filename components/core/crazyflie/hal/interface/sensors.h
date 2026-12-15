@@ -58,4 +58,11 @@ bool sensorsReadBaro(baro_t *baro);
  */
 void sensorsSetAccMode(accModes accMode);
 
+/**
+ * Lock-free 1 kHz pre-software-LPF scaled accelerometer (g) & gyro (deg/s)
+ * snapshot for single-motor vibration self-check (150..400 Hz band).
+ */
+void sensorsPublishPreLpfSample(const Axis3f *accG, const Axis3f *gyroDegS);
+bool sensorsGetLatestPreLpfSample(Axis3f *accG, Axis3f *gyroDegS, uint32_t *seqOut);
+
 #endif //__SENSORS_H__

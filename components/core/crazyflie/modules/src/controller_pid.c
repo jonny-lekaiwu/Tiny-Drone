@@ -32,7 +32,7 @@
 #define POSHOLD_YAW_RATE_KI           28.0f
 #define POSHOLD_YAW_RATE_KD           4.20f
 #define POSHOLD_YAW_RATE_D_LPF_HZ     20.0f
-#define POSHOLD_YAW_RATE_ILIMIT       (15200.0f / POSHOLD_YAW_RATE_KI)
+#define POSHOLD_YAW_RATE_ILIMIT       (22000.0f / POSHOLD_YAW_RATE_KI)
 
 /* Dedicated ALTHOLD_MODE attitude & rate gains:
  * - Zero extra gyro LPF in series with sensorsTask's hardware 42 Hz DLPF + 80 Hz 2-pole LPF
@@ -781,14 +781,14 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                !posholdRuntimeIsSpinupActive()) {
       const bool liftoffCaptureZone =
           posholdRuntimeIsTakeoffActive() &&
-          (state->position.z < 0.22f) &&
-          (actuatorThrust >= 0.75f * posholdHoverThrNow || !onSkidsLowNow);
+          (state->position.z < 0.14f) &&
+          (actuatorThrust >= 0.76f * posholdHoverThrNow || !onSkidsLowNow);
       if (posholdNearFloorLandGuard) {
         pidRollRate.integ = savedPosholdRollInteg;
         pidPitchRate.integ = savedPosholdPitchInteg;
         pidYawRate.integ = savedPosholdYawInteg;
       } else {
-        const float rpFactor = (!isAltHold && liftoffCaptureZone) ? 2.10f : 1.0f;
+        const float rpFactor = (!isAltHold && liftoffCaptureZone) ? 1.35f : 1.0f;
         pidRollRate.integ = constrain(
             savedPosholdRollInteg + pidRollRate.error * (rpFactor / posholdThrRatio) * ATTITUDE_UPDATE_DT,
             -pidRollRate.iLimit, pidRollRate.iLimit);
@@ -818,7 +818,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     control->yaw = -control->yaw;
 
     if (isAssisted) {
-      float baseYawCap = posholdRuntimeIsTakeoffActive() ? 15000.0f : 16000.0f;
+      float baseYawCap = posholdRuntimeIsTakeoffActive() ? 21000.0f : 22500.0f;
       float yawCap = baseYawCap;
       if (setpoint->mode.z != modeDisable) {
         const float rotScale = constrain(sqrtf(posholdControllerGetVbatScale()), 0.84f, 1.20f);
@@ -844,19 +844,23 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         control->pitch = (int16_t)constrain(scaledPitch, -maxRP, maxRP);
 
         /* Exact directional low-frequency X-mixer headroom for yaw (power_distribution_stock.c):
-         * +yaw loads M1(T-r+p+yaw) & M3(T+r-p+yaw) -> peak is T + 0.5*|r_lf - p_lf|;
-         * -yaw loads M2(T-r-p-yaw) & M4(T+r+p-yaw) -> peak is T + 0.5*|r_lf + p_lf|.
-         * Anti-windup freezes pidYawRate.integ ONLY when outIY itself reaches yawCap (never when
-         * transient outP+outD touches yawCap), eliminating low-battery yaw spinout lockup. */
+         * +yaw loads M1(T-r+p+yaw) & M3(T+r-p+yaw) -> peak is T + 0.5*|r_lf - p_lf|, low side is T - 0.5*|r_lf + p_lf|;
+         * -yaw loads M2(T-r-p-yaw) & M4(T+r+p-yaw) -> peak is T + 0.5*|r_lf + p_lf|, low side is T - 0.5*|r_lf - p_lf|.
+         * Preserves full Roll/Pitch saturation & anti-stall priority while unlocking up to 22500 yaw authority. */
         const float rpLfRoll = constrain(pidRollRate.outP * rotScale + outIR, -maxRP, maxRP);
         const float rpLfPitch = constrain(pidPitchRate.outP * rotScale + outIP, -maxRP, maxRP);
         float outIY = -pidYawRate.outI;
         const float rawYawPre = -(pidYawRate.outP + pidYawRate.outD) * rotScale + outIY;
-        const float peakDirRP = posholdEffectiveThrust +
-                                0.5f * ((rawYawPre >= 0.0f) ? fabsf(rpLfRoll - rpLfPitch)
-                                                            : fabsf(rpLfRoll + rpLfPitch));
-        float yawHeadroom = 65000.0f - peakDirRP;
-        if (yawHeadroom < 5000.0f) yawHeadroom = 5000.0f;
+        const float highSideSpan = (rawYawPre >= 0.0f) ? fabsf(rpLfRoll - rpLfPitch)
+                                                       : fabsf(rpLfRoll + rpLfPitch);
+        const float lowSideSpan  = (rawYawPre >= 0.0f) ? fabsf(rpLfRoll + rpLfPitch)
+                                                       : fabsf(rpLfRoll - rpLfPitch);
+        const float peakDirRP = posholdEffectiveThrust + 0.5f * highSideSpan;
+        const float lowDirRP  = posholdEffectiveThrust - 0.5f * lowSideSpan;
+        const float topHeadroom = 65000.0f - peakDirRP;
+        const float botHeadroom = lowDirRP - 8500.0f;
+        float yawHeadroom = (topHeadroom < botHeadroom) ? topHeadroom : botHeadroom;
+        if (yawHeadroom < 6000.0f) yawHeadroom = 6000.0f;
         yawCap = (yawHeadroom < baseYawCap) ? yawHeadroom : baseYawCap;
         if (outIY > yawCap && pidYawRate.error < 0.0f) {
           pidYawRate.integ = savedPosholdYawInteg;
@@ -1027,14 +1031,13 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
 
   cmd_thrust = control->thrust;
 
-  if (isAssisted &&
-      posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP)
+  if (posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP)
   {
     actuatorThrust = 0.0f;
     control->thrust = 0;
   }
 
-  if (isAssisted && posholdRuntimeIsSpinupActive() &&
+  if (posholdRuntimeIsSpinupActive() &&
       control->thrust > 0)
   {
     int16_t spinYawCmd = 0;

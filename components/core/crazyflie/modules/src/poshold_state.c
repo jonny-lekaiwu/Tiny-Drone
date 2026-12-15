@@ -13,8 +13,8 @@
 #define ALTHOLD_BARO_SLOWDOWN_M           3.10f
 #define POSHOLD_GROUND_TOF_MIN_M          0.00f
 #define POSHOLD_GROUND_TOF_MAX_M          0.45f
-#define POSHOLD_CLEAR_FLOOR_Z_M           0.020f
-#define POSHOLD_CLEAR_FLOOR_RAW_MM        20
+#define POSHOLD_CLEAR_FLOOR_Z_M           0.026f
+#define POSHOLD_CLEAR_FLOOR_RAW_MM        26
 #define POSHOLD_AIRBORNE_DELTA_Z_M        0.08f
 #define POSHOLD_NEAR_GROUND_Z_M           0.18f
 #define ALTHOLD_BARO_NEAR_GROUND_Z_M      0.38f
@@ -28,7 +28,8 @@
 #define POSHOLD_SPINUP_THRUST_START       6000.0f
 #define POSHOLD_SPINUP_THRUST_END         18000.0f
 
-#define POSHOLD_ARM_IDLE_DURATION_MS      5000U
+#define POSHOLD_MOTOR_CHECK_TOTAL_MS      1560U
+#define POSHOLD_ARM_IDLE_DURATION_MS      6500U
 #define POSHOLD_ARM_IDLE_PULSE_MS         45U
 #define POSHOLD_ARM_IDLE_PULSE_THRUST     14500.0f
 #define POSHOLD_ARM_IDLE_THRUST           7800.0f
@@ -56,10 +57,10 @@
 #define ALTHOLD_HIGH_LAND_SPEED_MS        0.22f
 #define ALTHOLD_BARO_LAND_SPEED_MS        0.14f
 #define ALTHOLD_BARO_FLARE_SPEED_MS       0.095f
-#define POSHOLD_LAND_FLARE_START_Z_M      0.22f
+#define POSHOLD_LAND_FLARE_START_Z_M      0.18f
 #define POSHOLD_LAND_FLARE_END_Z_M        0.08f
-#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.095f
-#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.105f
+#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.11f
+#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.13f
 #define POSHOLD_LAND_XY_ABS_MIN_Z_M       0.036f
 #define POSHOLD_LAND_XY_VEL_MIN_Z_M       0.024f
 #define POSHOLD_LAND_XY_VEL_MIN_RAW_MM    24
@@ -316,7 +317,8 @@ void posholdStateStep(poshold_state_t *ctx,
   }
 
   const bool isAltHold = (!input->inPosHoldMode && input->inAltHoldMode);
-  if (!input->inPosHoldMode && !input->inAltHoldMode) {
+  const bool isStabilize = (!input->inPosHoldMode && !input->inAltHoldMode && input->inStabilizeMode);
+  if (!input->inPosHoldMode && !input->inAltHoldMode && !input->inStabilizeMode) {
     enterPhase(ctx, POSHOLD_PHASE_GROUND, POSHOLD_REASON_WRONG_MODE, nowMs);
     return;
   }
@@ -470,6 +472,7 @@ void posholdStateStep(poshold_state_t *ctx,
         const uint32_t idleElapsed =
             (nowMs >= ctx->armedIdleStartMs) ? (nowMs - ctx->armedIdleStartMs) : 0U;
         ctx->propTestSpinMs = idleElapsed;
+        ctx->propTestActive = (idleElapsed < POSHOLD_MOTOR_CHECK_TOTAL_MS);
         if (idleElapsed >= POSHOLD_ARM_IDLE_DURATION_MS &&
             cmd != POSHOLD_CMD_TAKEOFF && ctx->pendingTakeoffUntilMs == 0U) {
           clearGroundIdle(ctx);
@@ -481,7 +484,7 @@ void posholdStateStep(poshold_state_t *ctx,
                 : 0U;
       }
 
-      if (cmd == POSHOLD_CMD_TAKEOFF) {
+      if (cmd == POSHOLD_CMD_TAKEOFF && !isStabilize) {
         ctx->pendingArmIdleUntilMs = 0U;
         ctx->pendingTakeoffUntilMs = nowMs + POSHOLD_TAKEOFF_RETRY_WINDOW_MS;
         if (ctx->pendingTakeoffUntilMs == 0U) {
@@ -517,7 +520,7 @@ void posholdStateStep(poshold_state_t *ctx,
         } else {
           const bool warmIdleTakeoff =
               ctx->armedIdleActive &&
-              (ctx->propTestSpinMs >= POSHOLD_ARM_IDLE_WARM_TAKEOFF_MS);
+              (ctx->propTestSpinMs >= (POSHOLD_MOTOR_CHECK_TOTAL_MS + POSHOLD_ARM_IDLE_WARM_TAKEOFF_MS));
           ctx->pendingTakeoffUntilMs = 0U;
           ctx->groundZ = isfinite(state->position.z) ? fmaxf(0.0f, state->position.z) : 0.0f;
           ctx->takeoffTargetZ = clampf(ctx->groundZ + takeoffDeltaM,
@@ -563,6 +566,7 @@ void posholdStateStep(poshold_state_t *ctx,
       if (ctx->armedIdleActive) {
         const uint32_t idleElapsed =
             (nowMs >= ctx->armedIdleStartMs) ? (nowMs - ctx->armedIdleStartMs) : 0U;
+        ctx->propTestActive = (idleElapsed < POSHOLD_MOTOR_CHECK_TOTAL_MS);
         setpoint->mode.z = modeDisable;
         setpoint->mode.x = modeDisable;
         setpoint->mode.y = modeDisable;
@@ -570,9 +574,14 @@ void posholdStateStep(poshold_state_t *ctx,
         setpoint->mode.pitch = modeAbs;
         setpoint->mode.yaw = modeVelocity;
         setpoint->attitudeRate.yaw = 0.0f;
-        setpoint->thrust = (idleElapsed < POSHOLD_ARM_IDLE_PULSE_MS)
-                               ? POSHOLD_ARM_IDLE_PULSE_THRUST
-                               : POSHOLD_ARM_IDLE_THRUST;
+        if (idleElapsed < POSHOLD_MOTOR_CHECK_TOTAL_MS) {
+          setpoint->thrust = POSHOLD_ARM_IDLE_THRUST;
+        } else {
+          const uint32_t syncIdleMs = idleElapsed - POSHOLD_MOTOR_CHECK_TOTAL_MS;
+          setpoint->thrust = (syncIdleMs < POSHOLD_ARM_IDLE_PULSE_MS)
+                                 ? POSHOLD_ARM_IDLE_PULSE_THRUST
+                                 : POSHOLD_ARM_IDLE_THRUST;
+        }
       }
       return;
     }
@@ -696,9 +705,11 @@ void posholdStateStep(poshold_state_t *ctx,
           input->tofAlive &&
           (input->tofRawMm >= POSHOLD_CLEAR_FLOOR_RAW_MM ||
            input->tofHeightM >= POSHOLD_CLEAR_FLOOR_Z_M);
-      const bool clearOfFloor = hasTofInMode
-          ? (tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.018f))
-          : (relZ >= 0.045f);
+      const bool clearOfFloor = !isAltHold
+          ? (tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.022f))
+          : (hasTofInMode
+              ? (tofClearOfFloor && (state->position.z >= ctx->groundZ + 0.018f))
+              : (relZ >= 0.045f));
       const bool airborne = (state->position.z >= ctx->groundZ + POSHOLD_AIRBORNE_DELTA_Z_M);
 
       if (!isAltHold) {
@@ -776,14 +787,24 @@ void posholdStateStep(poshold_state_t *ctx,
       }
 
       if (!ctx->takeoffUnweighted) {
-        const bool tofBreakaway =
-            hasTofInMode && input->tofAlive && (input->tofRawMm >= 18) && (curVz >= 0.035f);
-        const bool baroBreakaway =
-            !hasTofInMode && (relZ >= 0.018f || (curVz >= 0.050f && elapsed >= 140U));
-        if (relZ >= 0.012f || (curVz >= 0.045f && relZ >= 0.005f) ||
-            tofBreakaway || baroBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
-          ctx->takeoffUnweighted = true;
-          ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
+        if (!isAltHold) {
+          const bool tofBreakaway =
+              input->tofAlive && (input->tofRawMm >= 24) && (curVz >= 0.045f);
+          if (relZ >= 0.016f || (curVz >= 0.060f && relZ >= 0.008f) ||
+              tofBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
+            ctx->takeoffUnweighted = true;
+            ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
+          }
+        } else {
+          const bool tofBreakaway =
+              hasTofInMode && input->tofAlive && (input->tofRawMm >= 18) && (curVz >= 0.035f);
+          const bool baroBreakaway =
+              !hasTofInMode && (relZ >= 0.018f || (curVz >= 0.050f && elapsed >= 140U));
+          if (relZ >= 0.012f || (curVz >= 0.045f && relZ >= 0.005f) ||
+              tofBreakaway || baroBreakaway || elapsed >= POSHOLD_TAKEOFF_UNWEIGHT_MAX_MS) {
+            ctx->takeoffUnweighted = true;
+            ctx->targetZ = clampf(curZ, ctx->groundZ, ctx->takeoffTargetZ);
+          }
         }
       }
       float climbVel = 0.14f;
@@ -807,6 +828,10 @@ void posholdStateStep(poshold_state_t *ctx,
               : (0.035f + 0.035f * clampf((relZ - 0.016f) / 0.050f, 0.0f, 1.0f));
           if (ctx->targetZ > curZ + zLeash) {
             ctx->targetZ = clampf(curZ + zLeash, ctx->groundZ, ctx->takeoffTargetZ);
+          } else if (!isAltHold && curZ > ctx->targetZ + 0.018f &&
+                     curZ < ctx->takeoffTargetZ - 0.035f) {
+            /* Bidirectional climb leash: prevents curZ from outrunning targetZ mid-climb. */
+            ctx->targetZ = clampf(curZ - 0.010f, ctx->groundZ, ctx->takeoffTargetZ);
           }
           if (isAltHold && curZ > ctx->targetZ) {
             /* Never drag an already-climbed ALTHOLD aircraft back down to a lagging ramp. */

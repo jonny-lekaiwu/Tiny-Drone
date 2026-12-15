@@ -52,6 +52,7 @@
 #include "pm_esplane.h"
 #include "sitaw.h"
 #include "motors.h"
+#include "sensors.h"
 #include "config.h"
 #include "stm32_legacy.h"
 #define DEBUG_MODULE "MODE"
@@ -255,12 +256,12 @@ static const float posholdPdcaMaxStep[POSHOLD_PDCA_DIM] = {
  * (tiny-drone-20261211-154253..155216.csv, N=1332 calm locked-hover samples across
  * 3.39V..3.71V and bright/shutter=8191 lighting). Used immediately when NVS has no
  * user-learned PDCA record or when PDCA learning is disabled on a freshly flashed board. */
-#define POSHOLD_OPT_BASE_HOVER_THRUST_NORM   35600.0f
-#define POSHOLD_OPT_BASE_ROLL_TORQUE_TRIM    3600.0f
-#define POSHOLD_OPT_BASE_PITCH_TORQUE_TRIM  -8550.0f
-#define POSHOLD_OPT_BASE_YAW_TORQUE_TRIM     8600.0f
-#define POSHOLD_OPT_BASE_ROLL_TILT_TRIM_DEG  0.02f
-#define POSHOLD_OPT_BASE_PITCH_TILT_TRIM_DEG -0.08f
+#define POSHOLD_OPT_BASE_HOVER_THRUST_NORM   36920.0f
+#define POSHOLD_OPT_BASE_ROLL_TORQUE_TRIM    2500.0f
+#define POSHOLD_OPT_BASE_PITCH_TORQUE_TRIM  -8600.0f
+#define POSHOLD_OPT_BASE_YAW_TORQUE_TRIM     7150.0f
+#define POSHOLD_OPT_BASE_ROLL_TILT_TRIM_DEG  0.06f
+#define POSHOLD_OPT_BASE_PITCH_TILT_TRIM_DEG -0.09f
 #define POSHOLD_OPT_BASE_ACC_BIAS_X          -0.015f
 #define POSHOLD_OPT_BASE_ACC_BIAS_Y          0.085f
 
@@ -749,6 +750,307 @@ static inline bool isAssistedFlightMode(void)
   return (flight_mode == POSHOLD_MODE || flight_mode == ALTHOLD_MODE);
 }
 
+static inline bool isUniversalCheckMode(void)
+{
+  return (flight_mode == POSHOLD_MODE ||
+          flight_mode == ALTHOLD_MODE ||
+          flight_mode == STABILIZE_MODE);
+}
+
+/* ============================================================================
+ * 1.56 s Ground Single-Motor Sequential Vibration & Loaded-Sag Self-Check
+ *
+ * Timeline inside POSHOLD_CMD_ARM_IDLE (6.5 s total):
+ *   [0 .. 120 ms)    : Baseline resting IMU 1 kHz pre-LPF noise floor & Vbat0
+ *   [120 .. 480 ms)  : M1(右前B) 300 ms @ 15500 PWM (sample [180..420 ms)) + 60 ms settle
+ *   [480 .. 840 ms)  : M2(右后A) 300 ms @ 15500 PWM (sample [540..780 ms)) + 60 ms settle
+ *   [840 .. 1200 ms) : M3(左后B) 300 ms @ 15500 PWM (sample [900..1140 ms)) + 60 ms settle
+ *   [1200 .. 1560 ms): M4(左前A) 300 ms @ 15500 PWM (sample [1260..1500 ms)) + 60 ms settle
+ *   [1560 .. 6500 ms): All 4 motors synchronized idle (45 ms kickoff + 7800 PWM)
+ * ============================================================================ */
+#define MC_BASE_MS         120U
+#define MC_SLOT_MS         360U
+#define MC_SPIN_ON_MS      300U
+#define MC_SKIP_SPINUP_MS   60U
+#define MC_TOTAL_MS       (MC_BASE_MS + 4U * MC_SLOT_MS) /* 1560 ms */
+#define MC_TEST_PWM       15500U
+
+typedef struct {
+  uint8_t  seq;
+  uint8_t  state;
+  uint8_t  activeMotor;
+  uint8_t  flags;
+  uint16_t vibMg[4];
+  uint16_t sagMv[4];
+  uint32_t lastArmedStartMs;
+  uint32_t lastPreLpfSeq;
+  bool     hpInited;
+  Axis3f   accLp;
+  Axis3f   gyroLp;
+  float    baseEnergySum;
+  uint32_t baseCount;
+  float    vbatBaseSum;
+  uint32_t vbatBaseCount;
+  float    slotEnergySum[4];
+  uint32_t slotCount[4];
+  float    slotMinVbat[4];
+} motor_check_ctx_t;
+
+static motor_check_ctx_t mcCtx = {0};
+
+static float medianOf4Float(float a, float b, float c, float d)
+{
+  float v[4] = {a, b, c, d};
+  for (int i = 0; i < 3; i++) {
+    for (int j = i + 1; j < 4; j++) {
+      if (v[j] < v[i]) {
+        float t = v[i];
+        v[i] = v[j];
+        v[j] = t;
+      }
+    }
+  }
+  return 0.5f * (v[1] + v[2]);
+}
+
+static void motorCheckResetAll(void)
+{
+  memset(&mcCtx, 0, sizeof(mcCtx));
+}
+
+static void motorCheckStartNewRun(uint32_t armedStartMs)
+{
+  mcCtx.lastArmedStartMs = (armedStartMs != 0U) ? armedStartMs : 1U;
+  mcCtx.state = (uint8_t)MOTOR_CHECK_STATE_RUNNING;
+  mcCtx.activeMotor = 0U;
+  mcCtx.flags = 0U;
+  mcCtx.hpInited = false;
+  mcCtx.baseEnergySum = 0.0f;
+  mcCtx.baseCount = 0U;
+  mcCtx.vbatBaseSum = 0.0f;
+  mcCtx.vbatBaseCount = 0U;
+  for (int i = 0; i < 4; i++) {
+    mcCtx.vibMg[i] = 0U;
+    mcCtx.sagMv[i] = 0U;
+    mcCtx.slotEnergySum[i] = 0.0f;
+    mcCtx.slotCount[i] = 0U;
+    mcCtx.slotMinVbat[i] = 99.0f;
+  }
+}
+
+static void motorCheckFinalizeLocked(void)
+{
+  const float baseMeanSq =
+      (mcCtx.baseCount > 8U) ? (mcCtx.baseEnergySum / (float)mcCtx.baseCount) : 0.0f;
+  const float vbat0 =
+      (mcCtx.vbatBaseCount > 0U) ? (mcCtx.vbatBaseSum / (float)mcCtx.vbatBaseCount)
+                                 : pmGetBatteryVoltage();
+  float vibArr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float sagArr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int i = 0; i < 4; i++) {
+    float meanSq = (mcCtx.slotCount[i] > 12U)
+                       ? (mcCtx.slotEnergySum[i] / (float)mcCtx.slotCount[i])
+                       : baseMeanSq;
+    float netSq = meanSq - baseMeanSq;
+    if (!isfinite(netSq) || netSq < 0.0f) {
+      netSq = 0.0f;
+    }
+    float rmsMg = sqrtf(netSq) * 1000.0f;
+    if (!isfinite(rmsMg) || rmsMg < 0.0f) rmsMg = 0.0f;
+    if (rmsMg > 9999.0f) rmsMg = 9999.0f;
+    vibArr[i] = rmsMg;
+    mcCtx.vibMg[i] = (uint16_t)(rmsMg + 0.5f);
+
+    float sagMv = 0.0f;
+    if (isfinite(vbat0) && vbat0 > 2.5f && mcCtx.slotMinVbat[i] < 10.0f) {
+      sagMv = (vbat0 - mcCtx.slotMinVbat[i]) * 1000.0f;
+      if (!isfinite(sagMv) || sagMv < 0.0f) sagMv = 0.0f;
+      if (sagMv > 2500.0f) sagMv = 2500.0f;
+    }
+    sagArr[i] = sagMv;
+    mcCtx.sagMv[i] = (uint16_t)(sagMv + 0.5f);
+  }
+
+  const float medVib = medianOf4Float(vibArr[0], vibArr[1], vibArr[2], vibArr[3]);
+  const float medSag = medianOf4Float(sagArr[0], sagArr[1], sagArr[2], sagArr[3]);
+  uint8_t flags = 0U;
+  for (int i = 0; i < 4; i++) {
+    uint8_t mFlag = 0U;
+    const bool sagOpenNoSpin =
+        (medSag >= 70.0f) && (sagArr[i] <= (0.25f * medSag)) && (vibArr[i] < 120.0f);
+    const bool sagLockedRotor =
+        (medSag >= 45.0f) && (sagArr[i] >= (2.35f * medSag + 55.0f)) &&
+        (sagArr[i] >= 170.0f) && (vibArr[i] < (0.45f * medVib));
+    const bool sagHeavyLoad =
+        (medSag >= 45.0f) && (sagArr[i] >= (2.05f * medSag + 40.0f)) && (sagArr[i] >= 140.0f);
+    const bool vibOutlier =
+        (vibArr[i] >= 340.0f && vibArr[i] >= (1.75f * medVib + 95.0f)) ||
+        (vibArr[i] >= 680.0f);
+    if (sagOpenNoSpin || sagLockedRotor) {
+      mFlag = 3U;
+    } else if (sagHeavyLoad) {
+      mFlag = 2U;
+    } else if (vibOutlier) {
+      mFlag = 1U;
+    }
+    flags |= (uint8_t)((mFlag & 0x03U) << (2 * i));
+  }
+  mcCtx.flags = flags;
+  mcCtx.activeMotor = 0U;
+  mcCtx.state = (uint8_t)MOTOR_CHECK_STATE_DONE;
+  mcCtx.seq = (uint8_t)((mcCtx.seq + 1U) == 0U ? 1U : (mcCtx.seq + 1U));
+}
+
+static void motorCheckAbortRunningLocked(void)
+{
+  if (mcCtx.state == (uint8_t)MOTOR_CHECK_STATE_RUNNING) {
+    mcCtx.state = (uint8_t)MOTOR_CHECK_STATE_IDLE;
+    mcCtx.activeMotor = 0U;
+  }
+}
+
+bool posholdRuntimeIsMotorCheckRunning(void)
+{
+  bool running = false;
+  portENTER_CRITICAL(&posholdMux);
+  running = isUniversalCheckMode() &&
+            (posholdCtx.phase == POSHOLD_PHASE_GROUND) &&
+            posholdCtx.armedIdleActive &&
+            posholdCtx.propTestActive;
+  portEXIT_CRITICAL(&posholdMux);
+  return running;
+}
+
+bool posholdRuntimeGetMotorCheckOverride(uint16_t motorOut[4])
+{
+  if (!motorOut) {
+    return false;
+  }
+  Axis3f preAcc = {0};
+  Axis3f preGyro = {0};
+  uint32_t preSeq = 0U;
+  const bool hasPreSample = sensorsGetLatestPreLpfSample(&preAcc, &preGyro, &preSeq);
+  const float curVbat = pmGetBatteryVoltage();
+  const uint32_t nowMs = T2M(xTaskGetTickCount());
+
+  bool overrideActive = false;
+  portENTER_CRITICAL(&posholdMux);
+  const bool armCheckNow =
+      isUniversalCheckMode() &&
+      (posholdCtx.phase == POSHOLD_PHASE_GROUND) &&
+      posholdCtx.armedIdleActive;
+
+  if (!armCheckNow) {
+    motorCheckAbortRunningLocked();
+    portEXIT_CRITICAL(&posholdMux);
+    return false;
+  }
+
+  const uint32_t startTag = (posholdCtx.armedIdleStartMs != 0U) ? posholdCtx.armedIdleStartMs : 1U;
+  if (mcCtx.lastArmedStartMs != startTag) {
+    motorCheckStartNewRun(startTag);
+  }
+
+  const uint32_t elapsed =
+      (nowMs >= posholdCtx.armedIdleStartMs) ? (nowMs - posholdCtx.armedIdleStartMs) : 0U;
+
+  float instEnergySq = 0.0f;
+  bool freshImu = false;
+  if (hasPreSample && preSeq != mcCtx.lastPreLpfSeq &&
+      isfinite(preAcc.x) && isfinite(preAcc.y) && isfinite(preAcc.z) &&
+      isfinite(preGyro.x) && isfinite(preGyro.y) && isfinite(preGyro.z)) {
+    mcCtx.lastPreLpfSeq = preSeq;
+    freshImu = true;
+    if (!mcCtx.hpInited) {
+      mcCtx.accLp = preAcc;
+      mcCtx.gyroLp = preGyro;
+      mcCtx.hpInited = true;
+    } else {
+      /* ~45 Hz 1-pole high-pass @ 500-1000 Hz call rate isolates 150-400 Hz rotor imbalance. */
+      const float lpAlpha = 0.24f;
+      mcCtx.accLp.x += lpAlpha * (preAcc.x - mcCtx.accLp.x);
+      mcCtx.accLp.y += lpAlpha * (preAcc.y - mcCtx.accLp.y);
+      mcCtx.accLp.z += lpAlpha * (preAcc.z - mcCtx.accLp.z);
+      mcCtx.gyroLp.x += lpAlpha * (preGyro.x - mcCtx.gyroLp.x);
+      mcCtx.gyroLp.y += lpAlpha * (preGyro.y - mcCtx.gyroLp.y);
+      mcCtx.gyroLp.z += lpAlpha * (preGyro.z - mcCtx.gyroLp.z);
+      const float hAx = preAcc.x - mcCtx.accLp.x;
+      const float hAy = preAcc.y - mcCtx.accLp.y;
+      const float hAz = preAcc.z - mcCtx.accLp.z;
+      const float hGx = (preGyro.x - mcCtx.gyroLp.x) * 0.0032f;
+      const float hGy = (preGyro.y - mcCtx.gyroLp.y) * 0.0032f;
+      instEnergySq = (hAx * hAx + hAy * hAy + hAz * hAz) + (hGx * hGx + hGy * hGy);
+    }
+  }
+
+  if (elapsed < MC_TOTAL_MS) {
+    posholdCtx.propTestActive = true;
+    motorOut[0] = 0U;
+    motorOut[1] = 0U;
+    motorOut[2] = 0U;
+    motorOut[3] = 0U;
+    if (elapsed < MC_BASE_MS) {
+      mcCtx.activeMotor = 0U;
+      if (freshImu && elapsed >= 20U) {
+        mcCtx.baseEnergySum += instEnergySq;
+        mcCtx.baseCount++;
+      }
+      if (isfinite(curVbat) && curVbat > 2.5f) {
+        mcCtx.vbatBaseSum += curVbat;
+        mcCtx.vbatBaseCount++;
+      }
+    } else {
+      const uint32_t rel = elapsed - MC_BASE_MS;
+      const uint32_t idx = rel / MC_SLOT_MS;
+      const uint32_t inSlot = rel % MC_SLOT_MS;
+      if (idx < 4U) {
+        if (inSlot < MC_SPIN_ON_MS) {
+          motorOut[idx] = motorsIsActivationLocked() ? 0U : MC_TEST_PWM;
+          mcCtx.activeMotor = (uint8_t)(idx + 1U);
+          if (inSlot >= MC_SKIP_SPINUP_MS) {
+            if (freshImu) {
+              mcCtx.slotEnergySum[idx] += instEnergySq;
+              mcCtx.slotCount[idx]++;
+            }
+            if (isfinite(curVbat) && curVbat > 2.0f && curVbat < mcCtx.slotMinVbat[idx]) {
+              mcCtx.slotMinVbat[idx] = curVbat;
+            }
+          }
+        } else {
+          mcCtx.activeMotor = 0U;
+        }
+      }
+    }
+    overrideActive = true;
+  } else {
+    posholdCtx.propTestActive = false;
+    if (mcCtx.state == (uint8_t)MOTOR_CHECK_STATE_RUNNING) {
+      motorCheckFinalizeLocked();
+    }
+    overrideActive = false;
+  }
+  portEXIT_CRITICAL(&posholdMux);
+  return overrideActive;
+}
+
+void posholdRuntimeGetMotorCheckResult(motor_check_result_t *out)
+{
+  if (!out) {
+    return;
+  }
+  portENTER_CRITICAL(&posholdMux);
+  out->seq = mcCtx.seq;
+  out->state = mcCtx.state;
+  out->activeMotor = mcCtx.activeMotor;
+  out->flags = mcCtx.flags;
+  for (int i = 0; i < 4; i++) {
+    out->vibMg[i] = mcCtx.vibMg[i];
+    out->sagMv[i] = mcCtx.sagMv[i];
+  }
+  portEXIT_CRITICAL(&posholdMux);
+}
+
 void posholdRuntimeReset(void)
 {
   portENTER_CRITICAL(&posholdMux);
@@ -767,13 +1069,21 @@ void posholdRuntimeReset(void)
   posholdLastLogMs = 0U;
   posholdLastLoggedPhase = 0xFFU;
   posholdLastLoggedReason = 0xFFU;
+  motorCheckResetAll();
   portEXIT_CRITICAL(&posholdMux);
 }
 
 bool posholdRuntimeRequestCommand(poshold_cmd_t cmd)
 {
   if (!isAssistedFlightMode()) {
-    return false;
+    if (flight_mode == STABILIZE_MODE &&
+        (cmd == POSHOLD_CMD_ARM_IDLE ||
+         cmd == POSHOLD_CMD_ESTOP ||
+         cmd == POSHOLD_CMD_CLEAR_ESTOP)) {
+      /* Allowed in STABILIZE_MODE for universal ground motor check & ESTOP. */
+    } else {
+      return false;
+    }
   }
   portENTER_CRITICAL(&posholdMux);
   if (cmd == POSHOLD_CMD_ESTOP || posholdPendingCmd != POSHOLD_CMD_ESTOP) {
@@ -785,6 +1095,10 @@ bool posholdRuntimeRequestCommand(poshold_cmd_t cmd)
 
 bool posholdRuntimeIsSpinupActive(void)
 {
+  if (flight_mode == STABILIZE_MODE) {
+    return (posholdCtx.phase == POSHOLD_PHASE_GROUND) &&
+           (posholdCtx.propTestActive || posholdCtx.armedIdleActive);
+  }
   return isAssistedFlightMode() &&
          (posholdCtx.spinupActive || posholdCtx.propTestActive || posholdCtx.armedIdleActive);
 }
@@ -865,7 +1179,7 @@ uint32_t posholdRuntimeGetArmedIdleRemainMs(void)
 {
   uint32_t rem = 0U;
   portENTER_CRITICAL(&posholdMux);
-  if (isAssistedFlightMode() &&
+  if (isUniversalCheckMode() &&
       posholdCtx.phase == POSHOLD_PHASE_GROUND &&
       posholdCtx.armedIdleActive) {
     rem = posholdCtx.armedIdleRemainMs;
@@ -1398,6 +1712,64 @@ void crtpCommanderRpytApplyYawMode(setpoint_t *setpoint, const state_t *state)
 
   // Preserve the legacy RPYT behavior: yaw-mode transforms were only applied
   // outside position-set mode while yaw was controlled as a rate.
+  if (flight_mode == STABILIZE_MODE) {
+    const TickType_t nowTick = xTaskGetTickCount();
+    const uint32_t nowMs = T2M(nowTick);
+    const uint32_t linkAgeMs = T2M(commanderGetInactivityTime());
+    poshold_cmd_t cmd = POSHOLD_CMD_NONE;
+    bool needStep = false;
+    portENTER_CRITICAL(&posholdMux);
+    cmd = posholdPendingCmd;
+    posholdPendingCmd = POSHOLD_CMD_NONE;
+    needStep = (cmd != POSHOLD_CMD_NONE) ||
+               posholdCtx.armedIdleActive ||
+               (posholdCtx.pendingArmIdleUntilMs != 0U) ||
+               (posholdCtx.phase == POSHOLD_PHASE_ESTOP);
+    portEXIT_CRITICAL(&posholdMux);
+
+    if (needStep) {
+      poshold_input_t in = {0};
+      in.inStabilizeMode = true;
+      in.motorsLocked = motorsIsActivationLocked();
+#ifdef SITAW_TU_ENABLED
+      in.tumbled = sitAwTuDetected();
+#endif
+#if ENABLE_LOW_BATTERY_FLIGHT_PROTECTION
+      in.batteryCritical = pmIsBatteryCriticalForFlight();
+#endif
+      in.linkAgeMs = linkAgeMs;
+      setpoint_t checkSp = {0};
+      posholdStateStep(&posholdCtx, &checkSp, state, &in, cmd, nowMs);
+      if (posholdCtx.phase == POSHOLD_PHASE_ESTOP) {
+        memset(setpoint, 0, sizeof(*setpoint));
+        setpoint->mode.z = modeDisable;
+        setpoint->thrust = 0.0f;
+      } else if (posholdCtx.phase == POSHOLD_PHASE_GROUND && posholdCtx.armedIdleActive) {
+        *setpoint = checkSp;
+      }
+    }
+
+    poshold_log_sample_t sample = {0};
+    sample.uptimeMs = nowMs;
+    sample.flightMode = (uint8_t)flight_mode;
+    sample.phase = (uint8_t)posholdCtx.phase;
+    sample.reason = (uint8_t)posholdCtx.reason;
+    sample.roll = state->attitude.roll;
+    sample.pitch = state->attitude.pitch;
+    sample.yaw = state->attitude.yaw;
+    controllerPidGetLastCommand(&sample.cmdThrust, &sample.cmdRoll,
+                                &sample.cmdPitch, &sample.cmdYaw);
+    sample.m1 = (uint16_t)motor_ratios[0];
+    sample.m2 = (uint16_t)motor_ratios[1];
+    sample.m3 = (uint16_t)motor_ratios[2];
+    sample.m4 = (uint16_t)motor_ratios[3];
+    sample.batteryV = pmGetBatteryVoltage();
+    sample.linkAgeMs = clampAgeMs(linkAgeMs);
+    portENTER_CRITICAL(&posholdMux);
+    posholdLatestSample = sample;
+    portEXIT_CRITICAL(&posholdMux);
+  }
+
   if (posSetMode || stabilizationModeYaw != RATE)
   {
     return;
@@ -1566,6 +1938,29 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
     }
   }
 #endif
+
+  if (flight_mode == STABILIZE_MODE) {
+    bool estopLocked = false;
+    portENTER_CRITICAL(&posholdMux);
+    if (posholdCtx.phase == POSHOLD_PHASE_ESTOP) {
+      estopLocked = true;
+    } else if (rawThrust >= MIN_THRUST &&
+               (posholdCtx.armedIdleActive || posholdCtx.pendingArmIdleUntilMs != 0U)) {
+      /* Instant manual throttle takeover cancels ground check / idle cleanly. */
+      posholdCtx.pendingArmIdleUntilMs = 0U;
+      posholdCtx.armedIdleStartMs = 0U;
+      posholdCtx.armedIdleRemainMs = 0U;
+      posholdCtx.propTestSpinMs = 0U;
+      posholdCtx.armedIdleActive = false;
+      posholdCtx.propTestActive = false;
+      motorCheckAbortRunningLocked();
+    }
+    portEXIT_CRITICAL(&posholdMux);
+    if (estopLocked) {
+      rawThrust = 0U;
+      thrustLocked = true;
+    }
+  }
 
   if (thrustLocked || (rawThrust < MIN_THRUST)) {
     setpoint->thrust = 0;

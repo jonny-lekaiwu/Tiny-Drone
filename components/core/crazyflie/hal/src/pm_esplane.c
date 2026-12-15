@@ -40,6 +40,7 @@
 #include "ledseq.h"
 #include "commander.h"
 #include "crtp_commander.h"
+#include "poshold_state.h"
 #include "crtp.h"
 #include "sound.h"
 #include "stm32_legacy.h"
@@ -353,7 +354,7 @@ void pmTask(void *param)
   nextBatteryReport = xTaskGetTickCount() + M2T(2000);
 
   while (1) {
-  vTaskDelay(M2T(100));
+  vTaskDelay(M2T(posholdRuntimeIsMotorCheckRunning() ? 12 : 100));
   extBatteryVoltage = pmMeasureExtBatteryVoltage();
   extBatteryVoltageMV = (uint16_t)(extBatteryVoltage * 1000);
   //extBatteryCurrent = pmMeasureExtBatteryCurrent();

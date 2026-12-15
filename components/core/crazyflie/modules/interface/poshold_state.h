@@ -59,6 +59,7 @@ typedef struct {
   float    pitchDegCmd;         /* deg, right stick pitch + Web UI pitchTrim in ALTHOLD */
   bool     inPosHoldMode;
   bool     inAltHoldMode;
+  bool     inStabilizeMode;
   uint8_t  altSensorCfg;        /* 1 = BARO_ONLY, 2 = TOF_ONLY, 3 = BARO_TOF */
   bool     altEstReady;         /* altitude estimator initialized & reference valid */
   bool     altTofActive;        /* ToF currently active & reliable in height domain */
@@ -196,6 +197,26 @@ void posholdRuntimeReportPropMotorFault(void);
 void posholdRuntimeGetLatestSample(poshold_log_sample_t *out);
 uint32_t posholdRuntimeGetRingLogCount(void);
 bool posholdRuntimeGetRingLogEntry(uint32_t indexFromOldest, poshold_log_sample_t *out);
+
+typedef enum {
+  MOTOR_CHECK_STATE_IDLE    = 0,
+  MOTOR_CHECK_STATE_RUNNING = 1,
+  MOTOR_CHECK_STATE_DONE    = 2,
+} motor_check_state_t;
+
+/* Per-motor 2-bit flags ((flags >> (2*i)) & 0x03): 0=OK, 1=vibration high, 2=heavy load, 3=no-spin/stall */
+typedef struct {
+  uint8_t  seq;
+  uint8_t  state;
+  uint8_t  activeMotor; /* 0 = none/all, 1..4 = M1..M4 during single-motor check */
+  uint8_t  flags;
+  uint16_t vibMg[4];    /* dynamic high-frequency IMU vibration RMS above baseline (mg equiv) */
+  uint16_t sagMv[4];    /* loaded battery voltage sag during single-motor pulse (mV) */
+} motor_check_result_t;
+
+bool posholdRuntimeIsMotorCheckRunning(void);
+bool posholdRuntimeGetMotorCheckOverride(uint16_t motorOut[4]);
+void posholdRuntimeGetMotorCheckResult(motor_check_result_t *out);
 
 /* Cross-module estimator & adaptive trim hooks. */
 bool posholdEstimatorIsStationaryForZeroFlow(void);
