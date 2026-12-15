@@ -283,6 +283,23 @@
     }
     #battery.critical #batteryFill { fill: #ff6961; }
 
+    #orientationQuickBtn {
+      padding: 0 12px;
+      gap: 6px;
+      cursor: pointer;
+      font: 600 12.5px system-ui, -apple-system, "PingFang SC", sans-serif;
+      transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+    }
+    #orientationQuickBtn:active {
+      transform: scale(0.95);
+      background: rgba(56, 60, 68, 0.66);
+    }
+    #orientationQuickBtn svg {
+      width: 15px;
+      height: 15px;
+      flex: 0 0 auto;
+      color: rgba(255, 255, 255, 0.92);
+    }
     #settings {
       width: 36px;
       height: 36px;
@@ -677,6 +694,8 @@
         right: max(14px, env(safe-area-inset-right));
       }
       .hud-pill { min-height: 32px; padding: 0 13px; font-size: 12px; }
+      #orientationQuickBtn { padding: 0 10px; font-size: 11.5px; gap: 5px; }
+      #orientationQuickBtn svg { width: 14px; height: 14px; }
       #settings { width: 32px; height: 32px; min-height: 32px; }
       #settings svg { width: 16px; height: 16px; }
       #videoStatsRow { font-size: 11px; }
@@ -731,6 +750,14 @@
       .hud-top-left { max-width: 48vw; }
       .hud-top-right { gap: 6px; }
       .hud-pill { min-height: 31px; padding: 0 10px; font-size: 11.5px; gap: 5px; }
+      #orientationQuickBtn {
+        width: 31px;
+        height: 31px;
+        min-height: 31px;
+        padding: 0;
+        justify-content: center;
+      }
+      #orientationQuickLabel { display: none; }
       #settings { width: 31px; height: 31px; min-height: 31px; }
       #posholdDiag { max-width: calc(100vw - 24px); font-size: 9px; }
       .settings-switches-grid { grid-template-columns: 1fr; }
@@ -893,6 +920,16 @@
           </svg>
           <span id="batteryValue">-- V</span>
         </div>
+        <button id="orientationQuickBtn" class="hud-pill" type="button" aria-label="切换竖屏" title="切换横屏/竖屏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="3" width="12" height="18" rx="2.4"/>
+            <path d="M2.5 12a9.5 9.5 0 0 1 3-6.9"/>
+            <polyline points="2.5 5 5.6 5 5.6 8.1"/>
+            <path d="M21.5 12a9.5 9.5 0 0 1-3 6.9"/>
+            <polyline points="21.5 19 18.4 19 18.4 15.9"/>
+          </svg>
+          <span id="orientationQuickLabel">竖屏</span>
+        </button>
         <button id="settings" type="button" aria-label="设置">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3.2"/>
@@ -959,6 +996,8 @@
     const pdcaLearningRow = document.getElementById('pdcaLearningRow');
     const pdcaLearningSetting = document.getElementById('pdcaLearningSetting');
     const orientationToggle = document.getElementById('orientationToggle');
+    const orientationQuickBtn = document.getElementById('orientationQuickBtn');
+    const orientationQuickLabel = document.getElementById('orientationQuickLabel');
     const firmwareVersion = document.getElementById('firmwareVersion');
     const relativeHeight = document.getElementById('relativeHeight');
     const ridOperationStatus = document.getElementById('ridOperationStatus');
@@ -1713,6 +1752,11 @@
       const isLandscape = matchMedia('(orientation: landscape)').matches;
       orientationToggle.disabled = false;
       orientationToggle.textContent = isLandscape ? '切换竖屏' : '切换横屏';
+      if (orientationQuickBtn && orientationQuickLabel) {
+        orientationQuickBtn.disabled = false;
+        orientationQuickLabel.textContent = isLandscape ? '竖屏' : '横屏';
+        orientationQuickBtn.setAttribute('aria-label', isLandscape ? '切换竖屏' : '切换横屏');
+      }
     }
 
     function getExactOrientationTarget(mode) {
@@ -2636,8 +2680,16 @@ let wsVideoGlState = null;
           const REORDER_MAX_SLOTS = 3;
           const MAX_INFLIGHT_DECODES = 4;
           const HAS_BITMAP = typeof createImageBitmap === 'function';
+          const LANE_ACK = new Uint8Array([0x41]);
 
           const sockets = new Array(NUM_LANES).fill(null);
+
+          function sendLaneAck(idx) {
+            const ws = sockets[idx];
+            if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= 128) {
+              try { ws.send(LANE_ACK); } catch (_) {}
+            }
+          }
           const reconnectTimers = new Array(NUM_LANES).fill(null);
           const laneAssemblers = Array.from({ length: NUM_LANES }, () => ({
             frameId: -1,
@@ -2811,6 +2863,7 @@ let wsVideoGlState = null;
 
             if (offset === 0 && length === total) {
               resetLane(idx);
+              sendLaneAck(idx);
               deliverCompleteJpeg(nextId, bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), null);
               return;
             }
@@ -2828,6 +2881,7 @@ let wsVideoGlState = null;
               const completed = st.frame;
               st.frame = null;
               st.received = 0;
+              sendLaneAck(idx);
               deliverCompleteJpeg(nextId, completed, completed.buffer);
             }
           }
@@ -2960,8 +3014,14 @@ let wsVideoGlState = null;
 
       manualOrientationSwitching = false;
       landscapeLockRequested = orientationLocked;
+      if (!orientationLocked && screen.orientation && screen.orientation.unlock) {
+        try { screen.orientation.unlock(); } catch (_) {}
+      }
       if (!orientationReady) {
         landscapeHint.textContent = '当前浏览器无法自动横屏，请直接横放手机';
+        status.textContent = '当前浏览器限制自动旋转，请直接横放手机';
+      } else {
+        status.textContent = '已切换为横屏模式';
       }
       syncOrientationUi();
       return orientationLocked;
@@ -3008,23 +3068,25 @@ let wsVideoGlState = null;
       manualOrientationSwitching = false;
       if (!portraitLocked) {
         lockedExactOrientation = '';
-        if (!rotationLockSetting.checked) {
-          try {
-            if (screen.orientation && screen.orientation.unlock) {
-              screen.orientation.unlock();
-            }
-          } catch (error) {
-            /* The browser may not implement orientation unlocking. */
+        try {
+          if (screen.orientation && screen.orientation.unlock) {
+            screen.orientation.unlock();
           }
+        } catch (_) {}
+        if (!rotationLockSetting.checked) {
           try {
             if (document.fullscreenElement && document.exitFullscreen) {
               await document.exitFullscreen();
             }
-          } catch (error) {
-            /* Exiting fullscreen can be rejected while the page is changing. */
-          }
+          } catch (_) {}
         }
+        const alreadyPortrait = !matchMedia('(orientation: landscape)').matches;
         landscapeHint.textContent = '无法自动切换竖屏，请将手机竖直放置';
+        status.textContent = alreadyPortrait
+          ? '已切换为竖屏模式'
+          : '当前浏览器限制自动旋转，已解除方向锁，请将手机竖放';
+      } else {
+        status.textContent = '已切换为竖屏模式';
       }
       syncOrientationUi();
       return portraitLocked;
@@ -3414,7 +3476,7 @@ let wsVideoGlState = null;
       applyRotationLock(true);
       saveSettings();
       status.textContent = rotationLockSetting.checked
-        ? '已开启防自动翻转锁定（仍可随时点击顶部「横屏/竖屏」手动切换）'
+        ? '已开启防自动翻转锁定（仍可随时点右上角横竖屏按钮手动切换）'
         : '已关闭旋转锁定，屏幕可随手机重力自由旋转';
     });
     autoSaveLogSetting.addEventListener('change', () => {
@@ -3509,6 +3571,7 @@ let wsVideoGlState = null;
     });
     document.getElementById('enterLandscape').addEventListener('click', enterLandscape);
     document.getElementById('orientationToggle').addEventListener('click', toggleOrientation);
+    orientationQuickBtn.addEventListener('click', toggleOrientation);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         enabled = false;

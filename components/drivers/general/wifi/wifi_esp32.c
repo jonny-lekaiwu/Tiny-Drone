@@ -321,12 +321,13 @@ typedef struct __attribute__((packed))
  * ============================================================================ */
 #define RAW_VIDEO_WS_PORT           81U
 #define RAW_VIDEO_WS_LANES          3U
-#define RAW_VIDEO_WS_SO_SNDBUF           10080
-#define RAW_VIDEO_WS_TAIL_STALL_MS       240U
-#define RAW_VIDEO_WS_IDLE_STALL_MS       260U
+#define RAW_VIDEO_WS_SO_SNDBUF           11520
+#define RAW_VIDEO_WS_TAIL_STALL_MS       320U
+#define RAW_VIDEO_WS_IDLE_STALL_MS       340U
+#define RAW_VIDEO_WS_ACK_DEADLINE_MS     380U
+#define RAW_VIDEO_WS_SCRATCH_IDLE_FREE_MS 1500U
 #define RAW_VIDEO_WS_FRAME_HDR           4U
-#define RAW_VIDEO_WS_MIN_FREE_DRAM       16384U
-#define RAW_VIDEO_WS_TAIL_MIN_FREE_DRAM  22528U
+#define RAW_VIDEO_WS_MIN_FREE_DRAM       8192U
 
 typedef struct
 {
@@ -341,6 +342,7 @@ typedef struct
     uint8_t pingPayload[125];
     uint8_t pingLen;
     bool pingPending;
+    bool ackReceived;
 } raw_ws_rx_parser_t;
 
 typedef struct
@@ -349,6 +351,8 @@ typedef struct
     uint8_t *tailBuf;
     size_t tailLen;
     size_t tailOffset;
+    uint8_t inFlight;
+    TickType_t inFlightSinceTick;
     TickType_t lastProgressTick;
     TickType_t blockedSinceTick;
     raw_ws_rx_parser_t rx;
@@ -611,13 +615,22 @@ static void raw_video_ws_close_lane(size_t idx)
     }
     ln->tailLen = 0U;
     ln->tailOffset = 0U;
+    ln->inFlight = 0U;
+    ln->inFlightSinceTick = 0;
     ln->blockedSinceTick = 0;
     memset(&ln->rx, 0, sizeof(ln->rx));
     if (fd >= 0)
     {
         raw_video_ws_abort_close(fd);
     }
-    if (raw_video_ws_active_lanes(NULL) == 0U && s_rawWsScratch != NULL)
+    /* Do NOT free s_rawWsScratch here on transient 80ms lane reconnects!
+     * Keeping the 13.3 KB scratch buffer pinned during active sessions
+     * completely eliminates heap fragmentation (blk stays >= 31 KB). */
+}
+
+static void raw_video_ws_free_scratch(void)
+{
+    if (s_rawWsScratch != NULL)
     {
         free(s_rawWsScratch);
         s_rawWsScratch = NULL;
@@ -632,12 +645,7 @@ static void raw_video_ws_retire_all_clients(void)
     {
         raw_video_ws_close_lane(i);
     }
-    if (s_rawWsScratch != NULL)
-    {
-        free(s_rawWsScratch);
-        s_rawWsScratch = NULL;
-        s_rawWsScratchCap = 0U;
-    }
+    raw_video_ws_free_scratch();
 }
 
 static void raw_video_ws_stop_all(void)
@@ -824,6 +832,8 @@ static void raw_video_ws_try_accept(void)
         }
 
         s_rawWsLanes[slot].fd = fd;
+        s_rawWsLanes[slot].inFlight = 0U;
+        s_rawWsLanes[slot].inFlightSinceTick = 0;
         s_rawWsLanes[slot].lastProgressTick = now;
         s_rawWsLanes[slot].blockedSinceTick = 0;
     }
@@ -850,7 +860,18 @@ static bool raw_ws_rx_feed_bytes(raw_ws_rx_parser_t *p, const uint8_t *buf, size
             if (len7 < 126U)
             {
                 p->payloadLen = len7;
-                p->stage = p->masked ? 3U : (p->payloadLen ? 4U : 0U);
+                if (!p->masked && p->payloadLen == 0U)
+                {
+                    if (p->opcode == 0x1U || p->opcode == 0x2U)
+                    {
+                        p->ackReceived = true;
+                    }
+                    p->stage = 0U;
+                }
+                else
+                {
+                    p->stage = p->masked ? 3U : 4U;
+                }
             }
             else if (len7 == 126U)
             {
@@ -890,6 +911,10 @@ static bool raw_ws_rx_feed_bytes(raw_ws_rx_parser_t *p, const uint8_t *buf, size
                         p->pingLen = 0U;
                         p->pingPending = true;
                     }
+                    else if (p->opcode == 0x1U || p->opcode == 0x2U)
+                    {
+                        p->ackReceived = true;
+                    }
                     p->stage = 0U;
                 }
                 else
@@ -912,6 +937,10 @@ static bool raw_ws_rx_feed_bytes(raw_ws_rx_parser_t *p, const uint8_t *buf, size
                 {
                     p->pingLen = (uint8_t)p->payloadLen;
                     p->pingPending = true;
+                }
+                else if (p->opcode == 0x1U || p->opcode == 0x2U)
+                {
+                    p->ackReceived = true;
                 }
                 p->stage = 0U;
             }
@@ -1005,6 +1034,18 @@ static void raw_video_ws_drain_all_lanes(void)
             {
                 raw_video_ws_close_lane(idx);
                 break;
+            }
+        }
+
+        if (ln->fd >= 0 && ln->rx.ackReceived)
+        {
+            ln->rx.ackReceived = false;
+            ln->inFlight = 0U;
+            ln->inFlightSinceTick = 0;
+            ln->lastProgressTick = xTaskGetTickCount();
+            if (ln->tailBuf == NULL)
+            {
+                ln->blockedSinceTick = 0;
             }
         }
 
@@ -1106,8 +1147,11 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
 
     const TickType_t now = xTaskGetTickCount();
 
-    /* Try all active lanes round-robin so a single TCP-retransmitting lane NEVER
-     * blocks newer VSYNC frames from immediately taking an open sibling lane! */
+    /* Try all active lanes round-robin with 1-Frame-In-Flight ACK flow control:
+     *   - Only dispatch onto a lane whose previous frame has already been
+     *     received & ACKed by videoWorker (ln->inFlight == 0 && ln->tailBuf == NULL).
+     *   - Prevents stacking a 2nd frame into a retransmitting lane's lwIP
+     *     TCP_SND_BUF, eliminating partial-send cascades & pbuf heap spikes! */
     for (size_t step = 0U; step < RAW_VIDEO_WS_LANES; step++)
     {
         const size_t idx = (s_rawWsRrCursor + step) % RAW_VIDEO_WS_LANES;
@@ -1124,12 +1168,23 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
                 continue;
             }
         }
+        if (ln->inFlight != 0U)
+        {
+            if ((now - ln->inFlightSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_ACK_DEADLINE_MS))
+            {
+                __atomic_fetch_add(&s_vidDiagWebLaneRecycles, 1U, __ATOMIC_RELAXED);
+                raw_video_ws_close_lane(idx);
+            }
+            continue;
+        }
 
         const int sent = send(ln->fd, s_rawWsScratch, totalWsBytes, MSG_DONTWAIT);
         if (sent == (int)totalWsBytes)
         {
             s_rawWsSeq = nextSeq;
             s_rawWsRrCursor = (idx + 1U) % RAW_VIDEO_WS_LANES;
+            ln->inFlight = 1U;
+            ln->inFlightSinceTick = now;
             ln->lastProgressTick = now;
             ln->blockedSinceTick = 0;
             __atomic_fetch_add(&s_vidDiagWebFrames, 1U, __ATOMIC_RELAXED);
@@ -1138,16 +1193,9 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
         if (sent > 0)
         {
             const size_t rem = totalWsBytes - (size_t)sent;
-            const bool allowTailAlloc =
-                (raw_video_ws_pending_tail_bytes() == 0U) &&
-                (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= (RAW_VIDEO_WS_TAIL_MIN_FREE_DRAM + rem));
-            uint8_t *tail = allowTailAlloc
-                                ? (uint8_t *)heap_caps_malloc(rem, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
-                                : NULL;
+            uint8_t *tail = (uint8_t *)heap_caps_malloc(rem, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
             if (tail == NULL)
             {
-                /* No heap for tail slice: abort just this lane cleanly so RFC 6455
-                 * framing never corrupts, while sibling lanes carry on. */
                 __atomic_fetch_add(&s_vidDiagWebLaneRecycles, 1U, __ATOMIC_RELAXED);
                 raw_video_ws_close_lane(idx);
                 continue;
@@ -1156,6 +1204,8 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
             ln->tailBuf = tail;
             ln->tailLen = rem;
             ln->tailOffset = 0U;
+            ln->inFlight = 1U;
+            ln->inFlightSinceTick = now;
             ln->lastProgressTick = now;
             ln->blockedSinceTick = now;
             s_rawWsSeq = nextSeq;
@@ -1363,9 +1413,17 @@ static unsigned raw_video_ws_stalled_lanes(TickType_t now)
     unsigned stalled = 0U;
     for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
     {
-        if (s_rawWsLanes[i].fd >= 0 &&
-            s_rawWsLanes[i].blockedSinceTick != 0 &&
-            (now - s_rawWsLanes[i].blockedSinceTick) >= pdMS_TO_TICKS(ADAPTIVE_LANE_STALL_MS))
+        if (s_rawWsLanes[i].fd < 0)
+        {
+            continue;
+        }
+        const bool sendBlocked =
+            (s_rawWsLanes[i].blockedSinceTick != 0) &&
+            ((now - s_rawWsLanes[i].blockedSinceTick) >= pdMS_TO_TICKS(ADAPTIVE_LANE_STALL_MS));
+        const bool ackDelayed =
+            (s_rawWsLanes[i].inFlight != 0U) &&
+            ((now - s_rawWsLanes[i].inFlightSinceTick) >= pdMS_TO_TICKS(110U));
+        if (sendBlocked || ackDelayed)
         {
             stalled++;
         }
@@ -2850,12 +2908,28 @@ static void udp_send_camera_fb_task(void *pvParameters)
                                __atomic_load_n(&s_webWantRawWsServer, __ATOMIC_ACQUIRE);
         raw_video_ws_poll(wantRawWs);
 
+        static TickType_t s_webIdleSinceTick = 0;
         const bool hasWebConsumer = (raw_video_ws_active_lanes(NULL) > 0U);
         const bool hasUdpConsumer = current_client.valid && (sock >= 0);
+        if (hasWebConsumer)
+        {
+            s_webIdleSinceTick = 0;
+        }
         if (!hasUdpConsumer && !hasWebConsumer)
         {
+            const TickType_t idleNow = xTaskGetTickCount();
+            if (s_webIdleSinceTick == 0)
+            {
+                s_webIdleSinceTick = idleNow;
+            }
+            else if (s_rawWsScratch != NULL &&
+                     (idleNow - s_webIdleSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_SCRATCH_IDLE_FREE_MS))
+            {
+                raw_video_ws_free_scratch();
+            }
             if (!wantRawWs)
             {
+                raw_video_ws_free_scratch();
                 (void)camera_sync_resolution_profile(false);
             }
             adaptive_video_quality_sync_idle();
