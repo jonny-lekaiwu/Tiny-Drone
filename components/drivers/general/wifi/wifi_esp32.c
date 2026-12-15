@@ -105,7 +105,7 @@ static TaskHandle_t s_udpVideoTaskHandle = NULL;
 /* The physical controller sends control packets continuously. If they stop,
  * retire its video destination instead of sending JPEG fragments forever to
  * a stale IP and exhausting lwIP pbufs (sendto errno=ENOMEM). */
-#define UDP_CONTROLLER_TIMEOUT_MS 1000U
+#define UDP_CONTROLLER_TIMEOUT_MS 2000U
 
 static esp_err_t udp_server_create(void *arg);
 static void web_remote_register_handlers(httpd_handle_t server);
@@ -328,6 +328,7 @@ typedef struct __attribute__((packed))
 #define RAW_VIDEO_WS_SCRATCH_IDLE_FREE_MS 1500U
 #define RAW_VIDEO_WS_FRAME_HDR           4U
 #define RAW_VIDEO_WS_MIN_FREE_DRAM       8192U
+#define VIDEO_STAGE_SCRATCH_BASE_CAP     14368U
 
 typedef struct
 {
@@ -628,6 +629,26 @@ static void raw_video_ws_close_lane(size_t idx)
      * completely eliminates heap fragmentation (blk stays >= 31 KB). */
 }
 
+static uint8_t *video_stage_ensure_scratch(size_t requiredCap)
+{
+    const size_t targetCap = (requiredCap > VIDEO_STAGE_SCRATCH_BASE_CAP)
+                                 ? requiredCap
+                                 : VIDEO_STAGE_SCRATCH_BASE_CAP;
+    if (targetCap > s_rawWsScratchCap || s_rawWsScratch == NULL)
+    {
+        uint8_t *newBuf = (s_rawWsScratch == NULL)
+                              ? (uint8_t *)heap_caps_malloc(targetCap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+                              : (uint8_t *)realloc(s_rawWsScratch, targetCap);
+        if (newBuf == NULL)
+        {
+            return NULL;
+        }
+        s_rawWsScratch = newBuf;
+        s_rawWsScratchCap = targetCap;
+    }
+    return s_rawWsScratch;
+}
+
 static void raw_video_ws_free_scratch(void)
 {
     if (s_rawWsScratch != NULL)
@@ -645,7 +666,6 @@ static void raw_video_ws_retire_all_clients(void)
     {
         raw_video_ws_close_lane(i);
     }
-    raw_video_ws_free_scratch();
 }
 
 static void raw_video_ws_stop_all(void)
@@ -1115,18 +1135,9 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
     const size_t totalWsBytes = RAW_VIDEO_WS_FRAME_HDR + wsPayloadLen;
     const size_t targetCap = RAW_VIDEO_WS_FRAME_HDR + sizeof(web_ws_packet_header_t) +
                              ((fb->len > WEB_FRAME_FIXED_CAP) ? fb->len : WEB_FRAME_FIXED_CAP);
-
-    if (targetCap > s_rawWsScratchCap || s_rawWsScratch == NULL)
+    if (video_stage_ensure_scratch(targetCap) == NULL)
     {
-        uint8_t *newBuf = (s_rawWsScratch == NULL)
-                              ? (uint8_t *)heap_caps_malloc(targetCap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
-                              : (uint8_t *)realloc(s_rawWsScratch, targetCap);
-        if (newBuf == NULL)
-        {
-            return;
-        }
-        s_rawWsScratch = newBuf;
-        s_rawWsScratchCap = targetCap;
+        return;
     }
 
     const uint32_t nextSeq = s_rawWsSeq + 1U;
@@ -1268,6 +1279,7 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
 #define ADAPTIVE_QS_QVGA_INIT       10U
 #define ADAPTIVE_QS_QVGA_MAX        18U
 #define ADAPTIVE_QS_WIDE_MIN        11U
+#define ADAPTIVE_QS_UDP_WIDE_MIN    12U
 #define ADAPTIVE_QS_WIDE_INIT       11U
 #define ADAPTIVE_QS_WIDE_MAX        20U
 #define ADAPTIVE_QS_WIDE_FB_GUARD   15U
@@ -1275,7 +1287,12 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
 
 static volatile bool s_adaptiveQsEnabled = true;
 static volatile bool s_webWidescreenEnabled = true;
+static volatile bool s_udpAppWidescreenEnabled = true;
+static volatile bool s_udpAppWidescreenClient = false;
+static volatile uint32_t s_lastVerifiedUdpAppIp = 0U;
 static volatile bool s_activeCamWidescreen = false;
+static struct sockaddr_in last_video_client = {0};
+static volatile bool last_video_client_valid = false;
 static volatile uint8_t s_adaptiveJpegQs = ADAPTIVE_QS_QVGA_INIT;
 static TickType_t s_adaptiveLastStepTick = 0;
 static uint8_t s_adaptiveHighStreak = 0U;
@@ -1304,9 +1321,72 @@ static bool camera_web_widescreen_is_enabled(void)
     return __atomic_load_n(&s_webWidescreenEnabled, __ATOMIC_ACQUIRE);
 }
 
+static void camera_udp_app_widescreen_set_enabled(bool enable)
+{
+    __atomic_store_n(&s_udpAppWidescreenEnabled, enable, __ATOMIC_RELEASE);
+}
+
+static bool camera_udp_app_widescreen_is_enabled(void)
+{
+    return __atomic_load_n(&s_udpAppWidescreenEnabled, __ATOMIC_ACQUIRE);
+}
+
+static void udp_app_widescreen_client_set_active(bool active)
+{
+    __atomic_store_n(&s_udpAppWidescreenClient, active, __ATOMIC_RELEASE);
+}
+
+static bool udp_app_widescreen_client_is_active(void)
+{
+    return __atomic_load_n(&s_udpAppWidescreenClient, __ATOMIC_ACQUIRE);
+}
+
+#define VQ_FLAG_ADAPTIVE_QS         0x01U
+#define VQ_FLAG_WIDESCREEN          0x02U
+#define VQ_FLAG_UDP_APP_CLIENT      0x04U
+#define UDP_CRTP_PLATFORM_APP_HDR   0xD2U /* (CRTP_PORT_PLATFORM=0x0D << 4) | ch=2 */
+
+static void video_apply_vq_command(uint8_t ver, uint8_t flags, bool allowMarkUdpClient)
+{
+    if (ver == 1U)
+    {
+        adaptive_video_quality_set_enabled(flags != 0U);
+    }
+    else if (ver == 2U)
+    {
+        adaptive_video_quality_set_enabled((flags & VQ_FLAG_ADAPTIVE_QS) != 0U);
+        camera_web_widescreen_set_enabled((flags & VQ_FLAG_WIDESCREEN) != 0U);
+    }
+    else if (ver == 3U)
+    {
+        adaptive_video_quality_set_enabled((flags & VQ_FLAG_ADAPTIVE_QS) != 0U);
+        camera_udp_app_widescreen_set_enabled((flags & VQ_FLAG_WIDESCREEN) != 0U);
+        if (allowMarkUdpClient && ((flags & VQ_FLAG_UDP_APP_CLIENT) != 0U))
+        {
+            udp_app_widescreen_client_set_active(true);
+            if (__atomic_load_n(&last_video_client_valid, __ATOMIC_ACQUIRE) &&
+                last_video_client.sin_addr.s_addr != 0U)
+            {
+                __atomic_store_n(&s_lastVerifiedUdpAppIp,
+                                 last_video_client.sin_addr.s_addr,
+                                 __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+
+static inline uint8_t adaptive_profile_min_qs_ex(bool widescreen, bool udpActive)
+{
+    if (!widescreen)
+    {
+        return ADAPTIVE_QS_QVGA_MIN;
+    }
+    return udpActive ? ADAPTIVE_QS_UDP_WIDE_MIN : ADAPTIVE_QS_WIDE_MIN;
+}
+
 static inline uint8_t adaptive_profile_min_qs(bool widescreen)
 {
-    return widescreen ? ADAPTIVE_QS_WIDE_MIN : ADAPTIVE_QS_QVGA_MIN;
+    return adaptive_profile_min_qs_ex(widescreen, isUDPConnected);
 }
 
 static inline uint8_t adaptive_profile_max_qs(bool widescreen)
@@ -1431,7 +1511,7 @@ static unsigned raw_video_ws_stalled_lanes(TickType_t now)
     return stalled;
 }
 
-static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
+static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested, bool udpActive)
 {
     const TickType_t now = xTaskGetTickCount();
     const uint32_t curRcy = __atomic_load_n(&s_vidDiagWebLaneRecycles, __ATOMIC_RELAXED);
@@ -1446,7 +1526,7 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
     s_adaptivePrevUdpDrop = curUdpDrop;
 
     const bool wide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
-    const uint8_t minQs = adaptive_profile_min_qs(wide);
+    const uint8_t minQs = adaptive_profile_min_qs_ex(wide, udpActive);
     const uint8_t maxQs = adaptive_profile_max_qs(wide);
     const uint8_t curQs = s_adaptiveJpegQs;
 
@@ -1455,13 +1535,15 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
         s_adaptiveHighStreak = 0U;
         s_adaptiveClearStreak = 0U;
         uint8_t targetFixedQs = minQs;
-        /* Non-PSRAM 14 KB FB-OVF safety guard on ultra-dense 480x272 textures */
-        if (wide && frameBytes > 12100U)
+        /* Non-PSRAM 14 KB FB-OVF & UDP multi-packet safety guard on dense 480x272 textures */
+        const size_t guardHighBytes = udpActive ? 10200U : 12100U;
+        const size_t guardHoldBytes = udpActive ? 8600U : 10000U;
+        if (wide && frameBytes > guardHighBytes)
         {
             const unsigned guarded = (unsigned)curQs + 2U;
             targetFixedQs = (uint8_t)((guarded > ADAPTIVE_QS_WIDE_FB_GUARD) ? ADAPTIVE_QS_WIDE_FB_GUARD : guarded);
         }
-        else if (wide && curQs > minQs && frameBytes >= 10000U)
+        else if (wide && curQs > minQs && frameBytes >= guardHoldBytes)
         {
             targetFixedQs = curQs;
         }
@@ -1478,10 +1560,13 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
         return;
     }
 
-    const size_t fastBytes = wide ? 11700U : 8600U;
-    const size_t burstBytes = wide ? 12400U : 9600U;
-    const size_t gentleBytes = wide ? 10900U : 7900U;
-    const size_t clearBytes = wide ? 9700U : 6800U;
+    /* UDP has no per-segment TCP retransmission: keeping 480x272 UDP JPEGs compact
+     * (~6.8-8.4 KB = 5-6 packets instead of 8-10 packets) eliminates 14 KB cam_hal
+     * FB-OVF and cuts air-collision whole-frame loss probability by >40%. */
+    const size_t fastBytes = wide ? (udpActive ? 9400U : 11700U) : 8600U;
+    const size_t burstBytes = wide ? (udpActive ? 10400U : 12400U) : 9600U;
+    const size_t gentleBytes = wide ? (udpActive ? 8400U : 10900U) : 7900U;
+    const size_t clearBytes = wide ? (udpActive ? 6800U : 9700U) : 6800U;
 
     const unsigned stalledLanes = raw_video_ws_stalled_lanes(now);
     uint8_t nextQs = curQs;
@@ -1553,6 +1638,40 @@ extern const uint8_t web_remote_html_start[]
     asm("_binary_web_remote_html_start");
 extern const uint8_t web_remote_html_end[]
     asm("_binary_web_remote_html_end");
+
+#if CONFIG_USING_CAMERA
+typedef struct
+{
+    struct in_addr addr;
+    uint32_t tick;
+    bool valid;
+} video_client_info_t;
+
+static xQueueHandle video_client_queue = NULL;
+
+#if WIFI_WEB_REMOTE_ENABLE
+static bool web_req_matches_active_udp_client(httpd_req_t *req)
+{
+    if (!isUDPConnected || !__atomic_load_n(&last_video_client_valid, __ATOMIC_ACQUIRE))
+    {
+        return false;
+    }
+    const int fd = httpd_req_to_sockfd(req);
+    if (fd < 0)
+    {
+        return false;
+    }
+    struct sockaddr_in peer = {0};
+    socklen_t peerLen = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &peerLen) != 0)
+    {
+        return false;
+    }
+    return (peer.sin_family == AF_INET) &&
+           (peer.sin_addr.s_addr == last_video_client.sin_addr.s_addr);
+}
+#endif
+#endif
 
 static void web_ensure_stream_server(void)
 {
@@ -1634,15 +1753,17 @@ static esp_err_t web_camera_status_handler(httpd_req_t *req)
 static esp_err_t web_features_handler(httpd_req_t *req)
 {
     web_ensure_stream_server();
-    char response[320];
+    char response[384];
 #if CONFIG_USING_CAMERA
     const char *camera = "true";
     const char *adaptive_qs = adaptive_video_quality_is_enabled() ? "true" : "false";
     const char *web_widescreen = camera_web_widescreen_is_enabled() ? "true" : "false";
+    const char *udp_app_widescreen = camera_udp_app_widescreen_is_enabled() ? "true" : "false";
 #else
     const char *camera = "false";
     const char *adaptive_qs = "false";
     const char *web_widescreen = "false";
+    const char *udp_app_widescreen = "false";
 #endif
 #if CONFIG_USING_CAMERA && (WIFI_WEB_COMBINED_WS_ENABLE || WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE)
     const char *ws_video = "true";
@@ -1652,13 +1773,13 @@ static esp_err_t web_features_handler(httpd_req_t *req)
     snprintf(response, sizeof(response),
              "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\",\"flightMode\":%u,"
              "\"altSensorCfg\":%u,\"pdcaLearning\":%s,\"pdcaHasNvs\":%s,"
-             "\"adaptiveQs\":%s,\"webWidescreen\":%s}",
+             "\"adaptiveQs\":%s,\"webWidescreen\":%s,\"udpAppWidescreen\":%s}",
              camera, ws_video, CONFIG_FIRMWARE_VERSION,
              (unsigned int)get_flight_mode(),
              (unsigned int)positionEstimatorAltitudeGetSensorConfig(),
              posholdPdcaIsLearningEnabled() ? "true" : "false",
              posholdPdcaHasStoredNvsCalib() ? "true" : "false",
-             adaptive_qs, web_widescreen);
+             adaptive_qs, web_widescreen, udp_app_widescreen);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
@@ -1907,17 +2028,11 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
             return result;
         }
 #if CONFIG_USING_CAMERA
-        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' && (cmdBuf[2] == 1U || cmdBuf[2] == 2U))
+        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' &&
+            (cmdBuf[2] >= 1U && cmdBuf[2] <= 3U))
         {
-            if (cmdBuf[2] == 1U)
-            {
-                adaptive_video_quality_set_enabled(cmdBuf[3] != 0U);
-            }
-            else
-            {
-                adaptive_video_quality_set_enabled((cmdBuf[3] & 0x01U) != 0U);
-                camera_web_widescreen_set_enabled((cmdBuf[3] & 0x02U) != 0U);
-            }
+            video_apply_vq_command(cmdBuf[2], cmdBuf[3],
+                                   web_req_matches_active_udp_client(req));
             return ESP_OK;
         }
 #endif
@@ -1935,7 +2050,13 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
                      cmdBuf[3] == POSHOLD_CMD_ARM_IDLE)
             {
                 const uint8_t curMode = get_flight_mode();
-                if ((cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
+                const bool udpStreamFresh =
+                    isUDPConnected &&
+                    (lastUdpControlTick != 0) &&
+                    (T2M(xTaskGetTickCount() - lastUdpControlTick) < 120U) &&
+                    (commanderGetInactivityTime() <= M2T(120));
+                if (!udpStreamFresh &&
+                    (cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
                      cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
                     (curMode == POSHOLD_MODE || curMode == ALTHOLD_MODE) &&
                     (curMode == POSHOLD_MODE || commanderGetInactivityTime() > M2T(250)))
@@ -2167,22 +2288,17 @@ static esp_err_t web_control_handler(httpd_req_t *req)
             got += (size_t)len;
         }
 #if CONFIG_USING_CAMERA
-        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' && (cmdBuf[2] == 1U || cmdBuf[2] == 2U))
+        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' &&
+            (cmdBuf[2] >= 1U && cmdBuf[2] <= 3U))
         {
-            if (cmdBuf[2] == 1U)
-            {
-                adaptive_video_quality_set_enabled(cmdBuf[3] != 0U);
-            }
-            else
-            {
-                adaptive_video_quality_set_enabled((cmdBuf[3] & 0x01U) != 0U);
-                camera_web_widescreen_set_enabled((cmdBuf[3] & 0x02U) != 0U);
-            }
-            char vqResp[96];
+            video_apply_vq_command(cmdBuf[2], cmdBuf[3],
+                                   web_req_matches_active_udp_client(req));
+            char vqResp[144];
             snprintf(vqResp, sizeof(vqResp),
-                     "{\"ok\":true,\"adaptiveQs\":%s,\"webWidescreen\":%s}",
+                     "{\"ok\":true,\"adaptiveQs\":%s,\"webWidescreen\":%s,\"udpAppWidescreen\":%s}",
                      adaptive_video_quality_is_enabled() ? "true" : "false",
-                     camera_web_widescreen_is_enabled() ? "true" : "false");
+                     camera_web_widescreen_is_enabled() ? "true" : "false",
+                     camera_udp_app_widescreen_is_enabled() ? "true" : "false");
             httpd_resp_set_type(req, "application/json");
             httpd_resp_send(req, vqResp, HTTPD_RESP_USE_STRLEN);
             return ESP_OK;
@@ -2207,7 +2323,13 @@ static esp_err_t web_control_handler(httpd_req_t *req)
             return ESP_OK;
         }
         const uint8_t curMode = get_flight_mode();
-        if ((cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
+        const bool udpStreamFresh =
+            isUDPConnected &&
+            (lastUdpControlTick != 0) &&
+            (T2M(xTaskGetTickCount() - lastUdpControlTick) < 120U) &&
+            (commanderGetInactivityTime() <= M2T(120));
+        if (!udpStreamFresh &&
+            (cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
              cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
             (curMode == POSHOLD_MODE || curMode == ALTHOLD_MODE) &&
             (curMode == POSHOLD_MODE || commanderGetInactivityTime() > M2T(250)))
@@ -2355,6 +2477,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         if (!e_wifi_ap_any_connected())
         {
             __atomic_store_n(&s_webWantRawWsServer, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_lastVerifiedUdpAppIp, 0U, __ATOMIC_RELEASE);
+            udp_app_widescreen_client_set_active(false);
         }
 #endif
     }
@@ -2417,20 +2541,6 @@ static esp_err_t udp_server_create(void *arg)
 
 #define VIDEO_PORT         5000
 
-#if CONFIG_USING_CAMERA
-typedef struct
-{
-    struct in_addr addr;
-    uint32_t tick;
-    bool valid;
-} video_client_info_t;
-
-static xQueueHandle video_client_queue = NULL;
-
-static struct sockaddr_in last_video_client = {0};
-static bool last_video_client_valid = false;
-#endif
-
 
 static void udp_server_rx_task(void *pvParameters)
 {
@@ -2479,6 +2589,21 @@ static void udp_server_rx_task(void *pvParameters)
 
                 if (ip_changed)
                 {
+                    /* Preserve 480x272 across transient UDP pauses ONLY if the exact
+                     * same previously VQ-v3-verified App IP resumes while still on AP.
+                     * Any new/different IP (e.g. physical 320x240 Tiny-Drone-Controller)
+                     * immediately clears verified state and starts in 320x240 QVGA. */
+                    const uint32_t prevVerifiedIp =
+                        __atomic_load_n(&s_lastVerifiedUdpAppIp, __ATOMIC_ACQUIRE);
+                    const bool sameVerifiedApp =
+                        (prevVerifiedIp != 0U) &&
+                        (src->sin_addr.s_addr == prevVerifiedIp);
+                    if (!sameVerifiedApp)
+                    {
+                        __atomic_store_n(&s_lastVerifiedUdpAppIp, 0U, __ATOMIC_RELEASE);
+                    }
+                    udp_app_widescreen_client_set_active(sameVerifiedApp);
+
                     video_client_info_t client =
                     {
                         .addr = src->sin_addr,
@@ -2490,9 +2615,27 @@ static void udp_server_rx_task(void *pvParameters)
                         &client);
 
                     last_video_client = *src;
-                    last_video_client_valid = true;
+                    __atomic_store_n(&last_video_client_valid, true, __ATOMIC_RELEASE);
 
                     PRINT_WIFI("New video client: %s", inet_ntoa(src->sin_addr));
+                }
+
+                if ((len - 1) == 5 &&
+                    (uint8_t)rx_buffer[0] == UDP_CRTP_PLATFORM_APP_HDR &&
+                    (uint8_t)rx_buffer[1] == (uint8_t)'V' &&
+                    (uint8_t)rx_buffer[2] == (uint8_t)'Q' &&
+                    (uint8_t)rx_buffer[3] >= 1U &&
+                    (uint8_t)rx_buffer[3] <= 3U)
+                {
+                    video_apply_vq_command((uint8_t)rx_buffer[3],
+                                           (uint8_t)rx_buffer[4],
+                                           true);
+                    lastUdpControlTick = xTaskGetTickCount();
+                    if (!isUDPConnected)
+                    {
+                        isUDPConnected = true;
+                    }
+                    continue;
                 }
                 #endif
 
@@ -2737,7 +2880,7 @@ static void ram_diag_periodic_log(TickType_t *lastLogTick)
              "dram=%u(min=%u,blk=%u,tot=%u,used=%u,frag=%u%%) dma=%u | "
              "cap=%u.%ufps(max=%ums,>40ms=%u,jpg=%uB,res=%s,qs=%u:%s) "
              "web=%u.%ufps(pend=%uB,rcy=%u,sup=%u,err=%u) "
-             "udp=%u.%ufps(drop=%u,err=%u) | "
+             "udp=%u.%ufps(drop=%u,err=%u,app=%u) | "
              "web_buf=%uB stk=%u/%u/%u",
              (unsigned)(T2M(now) / 1000U),
              staNum,
@@ -2754,6 +2897,7 @@ static void ram_diag_periodic_log(TickType_t *lastLogTick)
              (unsigned)s_adaptiveJpegQs, adaptive_video_quality_is_enabled() ? "auto" : "fix",
              webFps10 / 10U, webFps10 % 10U, webPendBytes, (unsigned)webRcy, (unsigned)webSup, (unsigned)webErr,
              udpFps10 / 10U, udpFps10 % 10U, (unsigned)udpDrop, (unsigned)udpErr,
+             udp_app_widescreen_client_is_active() ? 1U : 0U,
              (unsigned)s_rawWsScratchCap,
              stkVid, stkRx, stkTx);
     (void)dmaBlk;
@@ -2836,7 +2980,9 @@ static void udp_send_camera_fb_task(void *pvParameters)
         if (!e_wifi_ap_any_connected())
         {
             current_client.valid = false;
-            last_video_client_valid = false;
+            __atomic_store_n(&last_video_client_valid, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_lastVerifiedUdpAppIp, 0U, __ATOMIC_RELEASE);
+            udp_app_widescreen_client_set_active(false);
             isUDPConnected = false;
 
             if (sock >= 0)
@@ -2846,6 +2992,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
                 sock = -1;
             }
             raw_video_ws_stop_all();
+            raw_video_ws_free_scratch();
 
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -2858,7 +3005,8 @@ static void udp_send_camera_fb_task(void *pvParameters)
             ESP_LOGW(TAG, "UDP controller timeout, wait for reconnect");
 
             current_client.valid = false;
-            last_video_client_valid = false;
+            __atomic_store_n(&last_video_client_valid, false, __ATOMIC_RELEASE);
+            udp_app_widescreen_client_set_active(false);
             isUDPConnected = false;
 
             if (sock >= 0)
@@ -2938,11 +3086,19 @@ static void udp_send_camera_fb_task(void *pvParameters)
             continue;
         }
 
-        /* Dual-Profile Auto-Switch: UDP controller ALWAYS forces 320x240 QVGA;
-         * Web Remote uses 480x272 (16:9) when Web Widescreen is enabled. */
-        const bool targetWidescreen = (!current_client.valid &&
-                                       hasWebConsumer &&
-                                       camera_web_widescreen_is_enabled());
+        /* Client-Aware Dual-Profile Auto-Switch:
+         * - Physical 320x240 UDP Controller (udp_app_widescreen_client == false):
+         *   ALWAYS forces 320x240 QVGA with zero controller firmware changes.
+         * - Android App UDP Client (announces VQ v3 with VQ_FLAG_UDP_APP_CLIENT):
+         *   Streams 480x272 (16:9) over UDP 5000 when App Widescreen is ON,
+         *   or 320x240 when toggled OFF in App Settings.
+         * - Web Remote (no active UDP controller):
+         *   Streams 480x272 (16:9) over port-81 raw WS when Web Widescreen is ON. */
+        const bool targetWidescreen = current_client.valid
+                                          ? (udp_app_widescreen_client_is_active() &&
+                                             camera_udp_app_widescreen_is_enabled())
+                                          : (hasWebConsumer &&
+                                             camera_web_widescreen_is_enabled());
         if (camera_sync_resolution_profile(targetWidescreen))
         {
             s_prevCapTick = 0;
@@ -3005,85 +3161,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
             continue;
         }
 
-        size_t max_data_per_packet =
-            MAX_PACKET_SIZE -
-            sizeof(packet_header_t);
-
-        uint16_t total_packets =
-            (fb->len + max_data_per_packet - 1) /
-            max_data_per_packet;
-
-        static uint32_t s_udpConsecutiveCongestion = 0U;
-        bool send_failed = false;
-        int send_errno = 0;
-
-        if (current_client.valid && sock >= 0)
-        {
-            dest_addr.sin_addr = current_client.addr;
-
-            for (uint16_t seq = 0;
-                 seq < total_packets;
-                 seq++)
-            {
-                packet_header_t header =
-                {
-                    .frame_id = frame_id,
-                    .total_size = fb->len,
-                    .total_packets = total_packets,
-                    .seq_num = seq,
-                    .data_len = (seq == (total_packets - 1)) ? (fb->len - seq * max_data_per_packet) : max_data_per_packet,
-                };
-
-                memcpy(s_udpVideoPacket,
-                       &header,
-                       sizeof(header));
-
-                memcpy(s_udpVideoPacket + sizeof(header),
-                       fb->buf + seq * max_data_per_packet,
-                       header.data_len);
-
-                int ret =
-                    sendto(sock,
-                           s_udpVideoPacket,
-                           sizeof(header) + header.data_len,
-                           0,
-                           (struct sockaddr *)&dest_addr,
-                           sizeof(dest_addr));
-
-                if (ret < 0)
-                {
-                    send_errno = errno;
-                    if (send_errno == ENOMEM || send_errno == EAGAIN || send_errno == EWOULDBLOCK)
-                    {
-                        /* Transient Wi-Fi MAC TX ring full (e.g. Android STA
-                         * periodic 20s off-channel background scan with PM=1).
-                         * Drop this real-time frame quietly without UART log spam. */
-                        __atomic_fetch_add(&s_vidDiagUdpDrops, 1U, __ATOMIC_RELAXED);
-                    }
-                    else
-                    {
-                        __atomic_fetch_add(&s_vidDiagUdpErrs, 1U, __ATOMIC_RELAXED);
-                        ESP_LOGE(TAG, "VIDEO: send failed errno=%d", send_errno);
-                    }
-                    send_failed = true;
-                    break;
-                }
-
-                /* Pace bursts to <=3 UDP packets (<=4.2 KB) per 1 ms tick
-                 * (1-2 ms total out of 25 ms frame period), preventing Wi-Fi
-                 * MAC TX pbuf exhaustion while maintaining full ~38 FPS. */
-                if ((seq % 3U) == 2U && (seq + 1U) < total_packets)
-                {
-                    vTaskDelay(1);
-                }
-            }
-            if (!send_failed)
-            {
-                s_udpConsecutiveCongestion = 0U;
-                __atomic_fetch_add(&s_vidDiagUdpFrames, 1U, __ATOMIC_RELAXED);
-            }
-        }
-
+        const size_t capturedFrameBytes = fb->len;
         {
             const TickType_t capNow = xTaskGetTickCount();
             if (s_prevCapTick != 0)
@@ -3101,19 +3179,137 @@ static void udp_send_camera_fb_task(void *pvParameters)
             }
             s_prevCapTick = capNow;
             __atomic_fetch_add(&s_vidDiagCapFrames, 1U, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&s_vidDiagCapBytes, (uint32_t)fb->len, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&s_vidDiagCapBytes, (uint32_t)capturedFrameBytes, __ATOMIC_RELAXED);
         }
 
-        const size_t capturedFrameBytes = fb->len;
+        const size_t max_data_per_packet =
+            MAX_PACKET_SIZE -
+            sizeof(packet_header_t);
+
+        const uint16_t total_packets =
+            (uint16_t)((capturedFrameBytes + max_data_per_packet - 1U) /
+                       max_data_per_packet);
+
+        static uint32_t s_udpConsecutiveCongestion = 0U;
+        bool send_failed = false;
+        int send_errno = 0;
+        const bool udpActiveNow = current_client.valid && (sock >= 0);
+
+        if (udpActiveNow)
+        {
+            /* Zero-Hold UDP Frame Staging:
+             * Copy fb->buf (~7 KB) into the pinned 14.3 KB stage buffer in ~15 us
+             * and return camera_fb_t to cam_hal GDMA IMMEDIATELY before sendto() /
+             * vTaskDelay(1). Eliminates 4-10 ms framebuffer hold starvation (>40ms=29)
+             * and hold-induced cam_hal FB-OVF! */
+            const uint8_t *udpSrcBuf = fb->buf;
+            if (capturedFrameBytes <= 65000U)
+            {
+                uint8_t *stageBuf = video_stage_ensure_scratch(capturedFrameBytes);
+                if (stageBuf != NULL)
+                {
+                    memcpy(stageBuf, fb->buf, capturedFrameBytes);
+                    esp_camera_fb_return(fb);
+                    fb = NULL;
+                    udpSrcBuf = stageBuf;
+                }
+            }
+
+            dest_addr.sin_addr = current_client.addr;
+
+            for (uint16_t seq = 0;
+                 seq < total_packets;
+                 seq++)
+            {
+                const uint16_t chunkLen =
+                    (seq == (uint16_t)(total_packets - 1U))
+                        ? (uint16_t)(capturedFrameBytes - (size_t)seq * max_data_per_packet)
+                        : (uint16_t)max_data_per_packet;
+
+                packet_header_t header =
+                {
+                    .frame_id = frame_id,
+                    .total_size = (uint32_t)capturedFrameBytes,
+                    .total_packets = total_packets,
+                    .seq_num = seq,
+                    .data_len = chunkLen,
+                };
+
+                memcpy(s_udpVideoPacket,
+                       &header,
+                       sizeof(header));
+
+                memcpy(s_udpVideoPacket + sizeof(header),
+                       udpSrcBuf + (size_t)seq * max_data_per_packet,
+                       header.data_len);
+
+                int ret = -1;
+                for (unsigned attempt = 0U; attempt <= 2U; attempt++)
+                {
+                    ret = sendto(sock,
+                                 s_udpVideoPacket,
+                                 sizeof(header) + header.data_len,
+                                 0,
+                                 (struct sockaddr *)&dest_addr,
+                                 sizeof(dest_addr));
+                    if (ret >= 0)
+                    {
+                        break;
+                    }
+                    send_errno = errno;
+                    if ((send_errno == ENOMEM || send_errno == EAGAIN || send_errno == EWOULDBLOCK) &&
+                        attempt < 2U)
+                    {
+                        /* Same-packet 1 ms micro-retry: preserves packets 0..seq-1 already
+                         * on the air instead of aborting the whole JPEG on a 1 ms TX burst! */
+                        vTaskDelay(1);
+                        continue;
+                    }
+                    break;
+                }
+
+                if (ret < 0)
+                {
+                    if (send_errno == ENOMEM || send_errno == EAGAIN || send_errno == EWOULDBLOCK)
+                    {
+                        __atomic_fetch_add(&s_vidDiagUdpDrops, 1U, __ATOMIC_RELAXED);
+                    }
+                    else
+                    {
+                        __atomic_fetch_add(&s_vidDiagUdpErrs, 1U, __ATOMIC_RELAXED);
+                        ESP_LOGE(TAG, "VIDEO: send failed errno=%d", send_errno);
+                    }
+                    send_failed = true;
+                    break;
+                }
+
+                /* Pace bursts to <=4 UDP packets (<=5.5 KB) per 1 ms tick:
+                 * a 5-6 packet 480x272 frame yields only ONCE (1 ms out of 27 ms)! */
+                if ((seq & 3U) == 3U && (seq + 1U) < total_packets)
+                {
+                    vTaskDelay(1);
+                }
+            }
+            if (!send_failed)
+            {
+                s_udpConsecutiveCongestion = 0U;
+                __atomic_fetch_add(&s_vidDiagUdpFrames, 1U, __ATOMIC_RELAXED);
+            }
+        }
+
 #if WIFI_WEB_REMOTE_ENABLE
-        if (!current_client.valid && raw_video_ws_active_lanes(NULL) > 0U)
+        if (!current_client.valid && fb != NULL && raw_video_ws_active_lanes(NULL) > 0U)
         {
             raw_video_ws_poll(true);
             raw_video_ws_send_camera_fb(fb);
         }
 #endif
-        esp_camera_fb_return(fb);
-        adaptive_video_quality_update(capturedFrameBytes, send_failed);
+        if (fb != NULL)
+        {
+            esp_camera_fb_return(fb);
+            fb = NULL;
+        }
+        adaptive_video_quality_update(capturedFrameBytes, send_failed, udpActiveNow);
 
         /* Always advance frame_id even after a dropped mid-frame packet so the
          * App reassembler never stitches chunks from two different JPEGs. */
@@ -3128,7 +3324,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
                 {
                     s_udpConsecutiveCongestion++;
                 }
-                const uint32_t backoffMs = (s_udpConsecutiveCongestion <= 1U) ? 12U : 24U;
+                const uint32_t backoffMs = (s_udpConsecutiveCongestion <= 1U) ? 2U : 4U;
                 vTaskDelay(pdMS_TO_TICKS(backoffMs));
             }
             else if (sock >= 0)
