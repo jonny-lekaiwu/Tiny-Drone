@@ -159,19 +159,13 @@ static int set_window(sensor_t *sensor, ov2640_sensor_mode_t mode, int offset_x,
     };
 
     if (sensor->pixformat == PIXFORMAT_JPEG) {
-        c.clk_2x = 0;
+        /* Use SVGA (800x600 2x2 analog-binned) + clk_2x=1 at 16 MHz XCLK
+         * for 4x sharper QVGA (320x240) optical clarity at ~33-36 FPS. */
+        c.clk_2x = (sensor->xclk_freq_hz == 16000000 && mode == OV2640_MODE_SVGA) ? 1 : 0;
         c.clk_div = 0;
         c.pclk_auto = 0;
         c.pclk_div = 8;
-        if (mode == OV2640_MODE_CIF &&
-            sensor->xclk_freq_hz > 0 &&
-            sensor->xclk_freq_hz <= 14000000) {
-            /* With 13.333 MHz XCLK (160 MHz / 12 exact integer divider),
-             * clk_2x=1 drives the internal timing generator at 26.67 MHz
-             * (within OV2640's 27 MHz max datasheet spec), delivering ~37.5 FPS
-             * hardware VSYNC cadence for smooth 30+ FPS QVGA streaming. */
-            c.clk_2x = 1;
-        } else if(mode == OV2640_MODE_UXGA) {
+        if(mode == OV2640_MODE_UXGA) {
             c.pclk_div = 12;
         }
     } else {
@@ -229,7 +223,10 @@ static int set_framesize(sensor_t *sensor, framesize_t framesize)
 
 
 
-    if (framesize <= FRAMESIZE_CIF) {
+    const bool fast_qvga = (framesize == FRAMESIZE_QVGA &&
+                            sensor->pixformat == PIXFORMAT_JPEG &&
+                            sensor->xclk_freq_hz == 16000000);
+    if (framesize <= FRAMESIZE_CIF && !fast_qvga) {
         mode = OV2640_MODE_CIF;
         max_x /= 4;
         max_y /= 4;

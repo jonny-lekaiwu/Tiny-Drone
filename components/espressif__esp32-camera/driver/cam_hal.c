@@ -589,8 +589,8 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
         cam_obj->recv_size = cam_obj->width * cam_obj->height / 5;
         if (!cam_obj->psram_mode && cam_obj->width == 320 &&
             cam_obj->height == 240 && cam_obj->recv_size > 11264) {
-            /* Right-size non-PSRAM QVGA JPEG framebuffer to 11 KB (typical q=16
-             * QVGA JPEG is 4.5-6.8 KB), freeing 4 KB per framebuffer in DRAM. */
+            /* Right-size non-PSRAM QVGA JPEG framebuffer to 11 KB (SVGA->QVGA
+             * GAINCEILING_2X QS=12 JPEG is ~4.5-6.5 KB), saving 8 KB DRAM. */
             cam_obj->recv_size = 11264;
         }
 #else

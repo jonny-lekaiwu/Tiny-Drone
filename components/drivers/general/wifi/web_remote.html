@@ -464,7 +464,7 @@
         top: 47%;
         height: min(224px, 58vh);
       }
-      #video img { height: 100%; }
+      #video img, #video canvas { height: 100%; }
       #posholdDiag {
         top: calc(47% - min(106px, 27vh));
         font-size: 8.5px;
@@ -505,7 +505,7 @@
         width: min(320px, calc(100vw - 24px));
         height: min(240px, calc((100vw - 24px) * .75));
       }
-      #video img { width: 100%; height: 100%; }
+      #video img, #video canvas { width: 100%; height: 100%; }
       #posholdDiag {
         top: calc(34% - min(112px, calc((100vw - 24px) * .35)));
         font-size: 9px;
@@ -1719,7 +1719,7 @@
         wsVideoCanvas = document.createElement('canvas');
         wsVideoCanvas.width = bmp.width || 320;
         wsVideoCanvas.height = bmp.height || 240;
-        wsVideoCtx = wsVideoCanvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+        wsVideoCtx = wsVideoCanvas.getContext('2d', { alpha: false }) ||
                      wsVideoCanvas.getContext('2d');
         applyCameraFlip();
         document.getElementById('video').replaceChildren(wsVideoCanvas);
@@ -2044,36 +2044,36 @@
       if (!videoWorker) {
         const source = `
           const MAGIC = 0x44575654;
-          const VACK_MAGIC = 0x4B434156;
           const HEADER_SIZE = 34;
+          const NUM_LANES = 3;
           const HAS_BITMAP = typeof createImageBitmap === 'function';
-          const vackBuffer = new ArrayBuffer(8);
-          const vackView = new DataView(vackBuffer);
-          vackView.setUint32(0, VACK_MAGIC, true);
 
-          let socket = null;
+          const sockets = new Array(NUM_LANES).fill(null);
+          const reconnectTimers = new Array(NUM_LANES).fill(null);
+          const laneAssemblers = Array.from({ length: NUM_LANES }, () => ({
+            frameId: -1,
+            frame: null,
+            received: 0
+          }));
+
           let desired = false;
           let endpoint = '';
-          let reconnectTimer = null;
-          let frameId = -1;
-          let frame = null;
-          let received = 0;
+          let latestSeq = 0;
           let decoding = false;
           let pendingJpeg = null;
 
-          function resetFrame() {
-            frameId = -1;
-            frame = null;
-            received = 0;
-            pendingJpeg = null;
+          function resetLane(idx) {
+            const st = laneAssemblers[idx];
+            st.frameId = -1;
+            st.frame = null;
+            st.received = 0;
           }
 
-          function sendVack(seqId) {
-            if (socket && socket.readyState === WebSocket.OPEN &&
-                socket.bufferedAmount <= 512) {
-              vackView.setUint32(4, seqId >>> 0, true);
-              socket.send(vackBuffer);
-            }
+          function isNewerSeq(nextId) {
+            if (latestSeq === 0) return true;
+            const delta = (nextId - latestSeq) | 0;
+            /* Accept strictly newer frames, or reset if drone rebooted (jump > 10000). */
+            return delta > 0 || delta < -10000;
           }
 
           function pumpBitmapDecode() {
@@ -2098,7 +2098,8 @@
           }
 
           function deliverCompleteJpeg(seqId, jpegView, ownedBuffer) {
-            sendVack(seqId);
+            if (!isNewerSeq(seqId)) return;
+            latestSeq = seqId;
             if (HAS_BITMAP) {
               pendingJpeg = jpegView;
               pumpBitmapDecode();
@@ -2110,7 +2111,7 @@
             }
           }
 
-          function handlePacket(data) {
+          function handlePacket(idx, data) {
             const bytes = new Uint8Array(data);
             if (bytes.length < HEADER_SIZE) return;
             const view = new DataView(data);
@@ -2122,52 +2123,63 @@
             if (!length || offset + length > total ||
                 HEADER_SIZE + length > bytes.length) return;
 
-            /* Fast path: single whole-frame binary WS message (zero reassembly copy). */
             if (offset === 0 && length === total) {
-              frameId = -1;
-              frame = null;
-              received = 0;
+              resetLane(idx);
               deliverCompleteJpeg(nextId, bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), null);
               return;
             }
 
-            if (nextId !== frameId || offset === 0) {
-              frameId = nextId;
-              frame = new Uint8Array(total);
-              received = 0;
+            const st = laneAssemblers[idx];
+            if (nextId !== st.frameId || offset === 0) {
+              st.frameId = nextId;
+              st.frame = new Uint8Array(total);
+              st.received = 0;
             }
-            if (!frame || offset !== received) return;
-            frame.set(bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), offset);
-            received += length;
-            if (received === frame.length) {
-              const completed = frame;
-              frame = null;
-              received = 0;
+            if (!st.frame || offset !== st.received) return;
+            st.frame.set(bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), offset);
+            st.received += length;
+            if (st.received === st.frame.length) {
+              const completed = st.frame;
+              st.frame = null;
+              st.received = 0;
               deliverCompleteJpeg(nextId, completed, completed.buffer);
             }
           }
 
-          function connect() {
-            if (!desired || !endpoint || (socket && socket.readyState <= 1)) return;
+          function connectLane(idx) {
+            if (!desired || !endpoint || (sockets[idx] && sockets[idx].readyState <= 1)) return;
             const candidate = new WebSocket(endpoint);
-            socket = candidate;
+            sockets[idx] = candidate;
             candidate.binaryType = 'arraybuffer';
-            candidate.onopen = () => postMessage({ type: 'open' });
+            candidate.onopen = () => postMessage({ type: 'open', lane: idx });
             candidate.onmessage = event => {
-              if (candidate === socket && event.data instanceof ArrayBuffer) {
-                handlePacket(event.data);
+              if (candidate === sockets[idx] && event.data instanceof ArrayBuffer) {
+                handlePacket(idx, event.data);
               }
             };
             candidate.onerror = () => candidate.close();
             candidate.onclose = () => {
-              if (candidate !== socket) return;
-              socket = null;
-              resetFrame();
+              if (candidate !== sockets[idx]) return;
+              sockets[idx] = null;
+              resetLane(idx);
               if (!desired) return;
-              postMessage({ type: 'close' });
-              clearTimeout(reconnectTimer);
-              reconnectTimer = setTimeout(connect, 150);
+              clearTimeout(reconnectTimers[idx]);
+              reconnectTimers[idx] = setTimeout(() => connectLane(idx), 80);
             };
+          }
+
+          function stopAllLanes() {
+            for (let i = 0; i < NUM_LANES; i++) {
+              clearTimeout(reconnectTimers[i]);
+              reconnectTimers[i] = null;
+              resetLane(i);
+              if (sockets[i]) {
+                sockets[i].close(1000, 'user disconnect');
+                sockets[i] = null;
+              }
+            }
+            pendingJpeg = null;
+            latestSeq = 0;
           }
 
           onmessage = event => {
@@ -2175,13 +2187,14 @@
             if (message.type === 'start') {
               desired = true;
               endpoint = message.endpoint;
-              connect();
+              latestSeq = 0;
+              for (let i = 0; i < NUM_LANES; i++) {
+                clearTimeout(reconnectTimers[i]);
+                reconnectTimers[i] = setTimeout(() => connectLane(i), i * 18);
+              }
             } else if (message.type === 'stop') {
               desired = false;
-              clearTimeout(reconnectTimer);
-              resetFrame();
-              if (socket) socket.close(1000, 'user disconnect');
-              socket = null;
+              stopAllLanes();
             }
           };
         `;
