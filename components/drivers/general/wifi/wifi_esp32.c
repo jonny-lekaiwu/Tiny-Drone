@@ -100,7 +100,7 @@ static TaskHandle_t s_udpVideoTaskHandle = NULL;
 #define WIFI_UDP_RX_STACK_OPT         2816U
 #define WIFI_UDP_TX_STACK_OPT         2048U
 #define WIFI_WEB_VIDEO_WS_STACK_OPT   3072U
-#define WIFI_UDP_VIDEO_TX_STACK_OPT   4096U
+#define WIFI_UDP_VIDEO_TX_STACK_OPT   5120U
 
 /* The physical controller sends control packets continuously. If they stop,
  * retire its video destination instead of sending JPEG fragments forever to
@@ -1169,6 +1169,125 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
      * completely off-channel): drop frame cleanly at source without stalling VSYNC. */
     __atomic_fetch_add(&s_vidDiagWebSuperseded, 1U, __ATOMIC_RELAXED);
 }
+
+/* ============================================================================
+ * Closed-Loop Adaptive JPEG Quality Controller (QS 10..24)
+ *
+ * Adapted from hx-esp32-cam-fpv K1/K3 queue-feedback rate control for
+ * ESP32-S3-WROOM-1-N4 (No-PSRAM):
+ *   - Keeps QVGA SVGA-supersampled JPEG frames inside the 4.2-7.0 KB sweet spot
+ *     so each frame fits in a single non-blocking 8,640 B SO_SNDBUF write
+ *     (zero tailBuf splits, zero cam_hal NO-EOI buffer overflows).
+ *   - Immediately increases QS (+2..+3) when Wi-Fi congestion, lane tail
+ *     backlog, or >8.4 KB complex-texture bursts appear.
+ *   - Smoothly recovers toward QS=10 (maximum sharpness) after 14 clean frames.
+ * ============================================================================ */
+#define ADAPTIVE_QS_MIN      10U
+#define ADAPTIVE_QS_INIT     12U
+#define ADAPTIVE_QS_MAX      24U
+
+static volatile uint8_t s_adaptiveJpegQs = ADAPTIVE_QS_INIT;
+static TickType_t s_adaptiveLastStepTick = 0;
+static uint8_t s_adaptiveHighStreak = 0U;
+static uint8_t s_adaptiveClearStreak = 0U;
+static uint32_t s_adaptivePrevRcy = 0U;
+static uint32_t s_adaptivePrevSup = 0U;
+static uint32_t s_adaptivePrevUdpDrop = 0U;
+
+static unsigned raw_video_ws_congested_lanes(void)
+{
+    raw_video_ws_init_lanes_once();
+    unsigned busy = 0U;
+    for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+    {
+        if (s_rawWsLanes[i].fd >= 0 &&
+            (s_rawWsLanes[i].tailBuf != NULL || s_rawWsLanes[i].blockedSinceTick != 0))
+        {
+            busy++;
+        }
+    }
+    return busy;
+}
+
+static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
+{
+    const TickType_t now = xTaskGetTickCount();
+    const uint32_t curRcy = __atomic_load_n(&s_vidDiagWebLaneRecycles, __ATOMIC_RELAXED);
+    const uint32_t curSup = __atomic_load_n(&s_vidDiagWebSuperseded, __ATOMIC_RELAXED);
+    const uint32_t curUdpDrop = __atomic_load_n(&s_vidDiagUdpDrops, __ATOMIC_RELAXED);
+
+    const bool hadDropOrRecycle = (curRcy != s_adaptivePrevRcy) ||
+                                  (curSup != s_adaptivePrevSup) ||
+                                  (curUdpDrop != s_adaptivePrevUdpDrop);
+    s_adaptivePrevRcy = curRcy;
+    s_adaptivePrevSup = curSup;
+    s_adaptivePrevUdpDrop = curUdpDrop;
+
+    const unsigned busyLanes = raw_video_ws_congested_lanes();
+    const uint8_t curQs = s_adaptiveJpegQs;
+    uint8_t nextQs = curQs;
+
+    if (udpCongested || hadDropOrRecycle || busyLanes >= 2U || frameBytes > 8400U)
+    {
+        s_adaptiveHighStreak = 0U;
+        s_adaptiveClearStreak = 0U;
+        if (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(60))
+        {
+            const uint8_t step = (hadDropOrRecycle || frameBytes > 9400U) ? 3U : 2U;
+            const unsigned cand = (unsigned)curQs + (unsigned)step;
+            nextQs = (uint8_t)((cand > ADAPTIVE_QS_MAX) ? ADAPTIVE_QS_MAX : cand);
+        }
+    }
+    else if (busyLanes == 1U || frameBytes > 7000U)
+    {
+        s_adaptiveClearStreak = 0U;
+        if (s_adaptiveHighStreak < 250U)
+        {
+            s_adaptiveHighStreak++;
+        }
+        if (s_adaptiveHighStreak >= 2U &&
+            (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(120)))
+        {
+            const unsigned cand = (unsigned)curQs + ((frameBytes > 7800U) ? 2U : 1U);
+            nextQs = (uint8_t)((cand > ADAPTIVE_QS_MAX) ? ADAPTIVE_QS_MAX : cand);
+            s_adaptiveHighStreak = 0U;
+        }
+    }
+    else if (busyLanes == 0U && frameBytes < 5200U && curQs > ADAPTIVE_QS_MIN)
+    {
+        s_adaptiveHighStreak = 0U;
+        if (s_adaptiveClearStreak < 250U)
+        {
+            s_adaptiveClearStreak++;
+        }
+        if (s_adaptiveClearStreak >= 14U &&
+            (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(240)))
+        {
+            nextQs = (uint8_t)(curQs - 1U);
+            s_adaptiveClearStreak = 0U;
+        }
+    }
+    else
+    {
+        /* Inside 5.2-7.0 KB sweet spot with 0 busy lanes: hold steady, 0 SCCB traffic. */
+        s_adaptiveHighStreak = 0U;
+        if (s_adaptiveClearStreak > 0U)
+        {
+            s_adaptiveClearStreak--;
+        }
+    }
+
+    if (nextQs != curQs)
+    {
+        s_adaptiveJpegQs = nextQs;
+        s_adaptiveLastStepTick = now;
+        sensor_t *s = esp_camera_sensor_get();
+        if (s != NULL && s->set_quality)
+        {
+            (void)s->set_quality(s, (int)nextQs);
+        }
+    }
+}
 #endif
 
 extern const uint8_t web_remote_html_start[]
@@ -2170,7 +2289,7 @@ static camera_config_t camera_config = {
     .ledc_channel = LEDC_CHANNEL_1,
     .pixel_format = PIXFORMAT_JPEG,
     .frame_size = FRAMESIZE_QVGA,
-    .jpeg_quality = 11,
+    .jpeg_quality = ADAPTIVE_QS_INIT,
     .fb_count = 2,
     .fb_location = CAMERA_FB_IN_DRAM,
     .grab_mode = CAMERA_GRAB_LATEST,
@@ -2193,6 +2312,10 @@ esp_err_t camera_init(void)
          * untouched) so indoor dim scenes keep shutter <=27 ms (>=36 FPS). */
         s->set_gainceiling(s, GAINCEILING_4X);
     }
+    s_adaptiveJpegQs = ADAPTIVE_QS_INIT;
+    s_adaptiveLastStepTick = 0;
+    s_adaptiveHighStreak = 0U;
+    s_adaptiveClearStreak = 0U;
 
     return err;
 }
@@ -2305,7 +2428,7 @@ static void ram_diag_periodic_log(TickType_t *lastLogTick)
     ESP_LOGI(TAG,
              "[RAM_DIAG] up=%us sta=%u html=%u srv=%u/%u lanes=%u(fd=%d) | "
              "dram=%u(min=%u,blk=%u,tot=%u,used=%u,frag=%u%%) dma=%u | "
-             "cap=%u.%ufps(max=%ums,>40ms=%u,jpg=%uB) "
+             "cap=%u.%ufps(max=%ums,>40ms=%u,jpg=%uB,qs=%u) "
              "web=%u.%ufps(pend=%uB,rcy=%u,sup=%u,err=%u) "
              "udp=%u.%ufps(drop=%u,err=%u) | "
              "web_buf=%uB stk=%u/%u/%u",
@@ -2319,7 +2442,7 @@ static void ram_diag_periodic_log(TickType_t *lastLogTick)
              (unsigned)dramFree, (unsigned)dramMin, (unsigned)dramBlk,
              (unsigned)dramTot, dramUsed, fragPct,
              (unsigned)dmaFree,
-             capFps10 / 10U, capFps10 % 10U, (unsigned)capMaxDt, (unsigned)capOver40, avgJpg,
+             capFps10 / 10U, capFps10 % 10U, (unsigned)capMaxDt, (unsigned)capOver40, avgJpg, (unsigned)s_adaptiveJpegQs,
              webFps10 / 10U, webFps10 % 10U, webPendBytes, (unsigned)webRcy, (unsigned)webSup, (unsigned)webErr,
              udpFps10 / 10U, udpFps10 % 10U, (unsigned)udpDrop, (unsigned)udpErr,
              (unsigned)s_rawWsScratchCap,
@@ -2641,6 +2764,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
             __atomic_fetch_add(&s_vidDiagCapBytes, (uint32_t)fb->len, __ATOMIC_RELAXED);
         }
 
+        const size_t capturedFrameBytes = fb->len;
 #if WIFI_WEB_REMOTE_ENABLE
         if (!current_client.valid && raw_video_ws_active_lanes(NULL) > 0U)
         {
@@ -2649,6 +2773,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
         }
 #endif
         esp_camera_fb_return(fb);
+        adaptive_video_quality_update(capturedFrameBytes, send_failed);
 
         /* Always advance frame_id even after a dropped mid-frame packet so the
          * App reassembler never stitches chunks from two different JPEGs. */
