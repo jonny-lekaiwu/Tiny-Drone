@@ -856,24 +856,33 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         control->roll = (int16_t)constrain(scaledRoll, -maxRP, maxRP);
         control->pitch = (int16_t)constrain(scaledPitch, -maxRP, maxRP);
 
-        /* Exact directional low-frequency X-mixer headroom for yaw (power_distribution_stock.c):
-         * +yaw loads M1(T-r+p+yaw) & M3(T+r-p+yaw) -> peak is T + 0.5*|r_lf - p_lf|, low side is T - 0.5*|r_lf + p_lf|;
-         * -yaw loads M2(T-r-p-yaw) & M4(T+r+p-yaw) -> peak is T + 0.5*|r_lf + p_lf|, low side is T - 0.5*|r_lf - p_lf|.
-         * Preserves full Roll/Pitch saturation & anti-stall priority while unlocking up to 22500 yaw authority. */
-        const float rpLfRoll = constrain(pidRollRate.outP * rotScale + outIR, -maxRP, maxRP);
-        const float rpLfPitch = constrain(pidPitchRate.outP * rotScale + outIP, -maxRP, maxRP);
+        /* Exact directional X-mixer headroom for yaw using full control->roll & control->pitch
+         * (including rate outD, power_distribution_stock.c):
+         * +yaw loads M1(T-r+p+yaw) & M3(T+r-p+yaw) -> peak is T + 0.5*|roll - pitch|, low side is T - 0.5*|roll + pitch|;
+         * -yaw loads M2(T-r-p-yaw) & M4(T+r+p-yaw) -> peak is T + 0.5*|roll + pitch|, low side is T - 0.5*|roll - pitch|.
+         * Guarantees M1..M4 never stall (0..7000 PWM) during low-collective landing flare D-kicks
+         * (193132 r608 M2=0 / M4=5132) while keeping up to 22500 yaw authority in hover. */
+        const float fullRoll = (float)control->roll;
+        const float fullPitch = (float)control->pitch;
         float outIY = -pidYawRate.outI;
         const float rawYawPre = -(pidYawRate.outP + pidYawRate.outD) * rotScale + outIY;
-        const float highSideSpan = (rawYawPre >= 0.0f) ? fabsf(rpLfRoll - rpLfPitch)
-                                                       : fabsf(rpLfRoll + rpLfPitch);
-        const float lowSideSpan  = (rawYawPre >= 0.0f) ? fabsf(rpLfRoll + rpLfPitch)
-                                                       : fabsf(rpLfRoll - rpLfPitch);
+        const float highSideSpan = (rawYawPre >= 0.0f) ? fabsf(fullRoll - fullPitch)
+                                                       : fabsf(fullRoll + fullPitch);
+        const float lowSideSpan  = (rawYawPre >= 0.0f) ? fabsf(fullRoll + fullPitch)
+                                                       : fabsf(fullRoll - fullPitch);
         const float peakDirRP = posholdEffectiveThrust + 0.5f * highSideSpan;
         const float lowDirRP  = posholdEffectiveThrust - 0.5f * lowSideSpan;
+        const float minMotorFloor = constrain(0.36f * posholdEffectiveThrust, 10000.0f, 13000.0f);
         const float topHeadroom = 65000.0f - peakDirRP;
-        const float botHeadroom = lowDirRP - 8500.0f;
+        const float botHeadroom = lowDirRP - minMotorFloor;
         float yawHeadroom = (topHeadroom < botHeadroom) ? topHeadroom : botHeadroom;
-        if (yawHeadroom < 6000.0f) yawHeadroom = 6000.0f;
+        const bool landingFlarePriority =
+            posholdNearFloorLandGuard || posholdRuntimeIsLandingProtectionActive() ||
+            (state->position.z < 0.20f);
+        const float safeMinYaw = landingFlarePriority
+                                     ? 0.0f
+                                     : fminf(2500.0f, fmaxf(0.0f, lowDirRP - 7500.0f));
+        if (yawHeadroom < safeMinYaw) yawHeadroom = safeMinYaw;
         yawCap = (yawHeadroom < baseYawCap) ? yawHeadroom : baseYawCap;
         if (outIY > yawCap && pidYawRate.error < 0.0f) {
           pidYawRate.integ = savedPosholdYawInteg;

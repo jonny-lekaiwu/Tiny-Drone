@@ -648,29 +648,37 @@ static void posholdResetHorizontalStateAndCov(kalmanCoreData_t *core, bool reset
 
 bool posholdEstimatorIsStationaryForZeroFlow(void)
 {
-  return posholdEstimatorAllowSubpixelZeroFlow(1U);
+  return posholdEstimatorAllowSubpixelZeroFlow(6U);
 }
 
 bool posholdEstimatorAllowSubpixelZeroFlow(uint8_t zeroStreak)
 {
-  if (get_flight_mode() != POSHOLD_MODE) {
+  if (get_flight_mode() != POSHOLD_MODE || zeroStreak < 6U || posholdRuntimeIsXYStickActive()) {
     return false;
   }
   const float gx = fabsf(gyroSnapshot.x - posholdGyroBiasDegS.x);
   const float gy = fabsf(gyroSnapshot.y - posholdGyroBiasDegS.y);
   const float vx = fabsf(coreData.S[KC_STATE_PX]);
   const float vy = fabsf(coreData.S[KC_STATE_PY]);
-  if (vx < 0.105f && vy < 0.105f && gx < 8.0f && gy < 8.0f) {
-    return true;
-  }
-  /* Dim-floor (shutter=8191) sub-pixel drift guard (144555 L44-46 & 144649 L116/L179):
-   * when PMW3901 outputs >=30ms of consecutive 0-pixel frames while non-rotating (<5.5 deg/s,
-   * so z*omega < 0.024 m/s -> zero rotational velocity-slam risk!), prevent 200-350ms EKF blackouts. */
-  if (zeroStreak >= 3U && !posholdRuntimeIsXYStickActive() &&
-      vx < 0.165f && vy < 0.165f && gx < 5.5f && gy < 5.5f) {
+  /* Only synthesize 0-pixel anchoring after >=60ms without 1-count sub-pixel rollover
+   * (<1.9 cm/s at 0.50m) while truly stationary and non-rotating: prevents premature
+   * fake zero-flow braking from erasing 2..15 cm/s hover drift on 0x30 polls. */
+  if (vx < 0.040f && vy < 0.040f && gx < 4.5f && gy < 4.5f) {
     return true;
   }
   return false;
+}
+
+void posholdEstimatorResetFlowGyroWindow(void)
+{
+  if (!isInit) {
+    return;
+  }
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  posholdFlowWinGyroSum = (Axis3f){.axis = {0}};
+  posholdFlowWinGyroCount = 0U;
+  xSemaphoreGive(dataMutex);
+  posholdPrevFlowWinValid = false;
 }
 
 void posholdEstimatorGetHoverAccBias(float *bx, float *by)
@@ -984,10 +992,10 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
          * accumulated packets (dt>=16ms) use the already-accumulated gyro sum directly. */
         const Axis3f curWinGyro = winGyroDegS;
         if (posholdPrevFlowWinValid && flow.dt < 0.016f) {
-          flowdeck_diag_t fdiag = {0};
-          flowdeckGetDiag(&fdiag);
+          flowdeck_diag_t fdiagAlign = {0};
+          flowdeckGetDiag(&fdiagAlign);
           const float shutterFrac =
-              constrain(((float)fdiag.shutter - 1500.0f) / 6691.0f, 0.0f, 1.0f);
+              constrain(((float)fdiagAlign.shutter - 1500.0f) / 6691.0f, 0.0f, 1.0f);
           const float prevW = 0.35f * shutterFrac;
           winGyroDegS.x = (1.0f - prevW) * curWinGyro.x + prevW * posholdPrevFlowWinGyroDegS.x;
           winGyroDegS.y = (1.0f - prevW) * curWinGyro.y + prevW * posholdPrevFlowWinGyroDegS.y;
@@ -1000,16 +1008,17 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
     if (!skipNearGroundFlow) {
       if (get_flight_mode() == POSHOLD_MODE) {
         const float safeDt = (flow.dt > 0.002f) ? flow.dt : 0.010f;
-        /* Pre-filter Cauchy / Lorentzian redescending M-estimator innovation weight:
-         * evaluates raw PMW3901 counts against IMU-propagated EKF velocity + exposure-window
-         * gyro BEFORE updating posholdFiltFlowRateX/Y, preventing dim-light (shutter=8191)
-         * single-frame SAD correlation hops (+-14..40 counts in 151131/151205/151305.csv)
-         * from smearing a 4-frame ungated tail into KC_STATE_PX/PY while preserving 100%
-         * linear tracking (w=1.0) across normal hover, gusts, and 0.60 m/s stick maneuvers. */
+        flowdeck_diag_t fdiag = {0};
+        flowdeckGetDiag(&fdiag);
+        const bool dimLowSqualScene = (fdiag.shutter >= 7500U && fdiag.squal < 28U);
+        /* Pre-filter Convex Huber M-estimator (with single-frame Cauchy spike guard ONLY on
+         * dim low-squal floors shutter>=7500 & squal<28): preserves 100% unbiased linear
+         * tracking across real hover drift + attitude ripple (eliminating asymmetric Cauchy
+         * rectification that erased >85% of real drift in 192705/193132.csv). */
         const float zFlow = (coreData.S[KC_STATE_Z] < 0.042f) ? 0.042f : coreData.S[KC_STATE_Z];
         const poshold_phase_t flowPhase = posholdRuntimeGetPhase();
         const bool lowAltOrVertTrans = (flowPhase != POSHOLD_PHASE_HOVER) || (zFlow < 0.32f);
-        const float minVelPriorStd = lowAltOrVertTrans ? 0.28f : 0.09f;
+        const float minVelPriorStd = lowAltOrVertTrans ? 0.34f : 0.25f;
         const float r22Flow = (coreData.R[2][2] > 0.25f) ? coreData.R[2][2] : 0.25f;
         const float kPx = safeDt * (35.0f / (0.7950f * 0.10f));
         const float hPx = kPx * (r22Flow / zFlow);
@@ -1031,7 +1040,7 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
                                         (hPx * velPriorStdY) * (hPx * velPriorStdY));
         float wCauchyX = 1.0f;
         bool inflateStdX = false;
-        const float coreGateX = 2.2f * sigmaInnovX;
+        const float coreGateX = fmaxf(3.8f * sigmaInnovX, 11.0f);
         if (fabsf(innovPxX) > coreGateX) {
           const int8_t signX = (innovPxX >= 0.0f) ? 1 : -1;
           if (posholdFlowOutlierStreakX * signX > 0) {
@@ -1041,7 +1050,8 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
           } else {
             posholdFlowOutlierStreakX = signX;
           }
-          if (lowAltOrVertTrans || posholdFlowOutlierStreakX >= 3 || posholdFlowOutlierStreakX <= -3) {
+          if (!dimLowSqualScene || lowAltOrVertTrans ||
+              posholdFlowOutlierStreakX >= 2 || posholdFlowOutlierStreakX <= -2) {
             wCauchyX = coreGateX / fabsf(innovPxX);
           } else {
             const float uX = (fabsf(innovPxX) - coreGateX) / fmaxf(0.85f * sigmaInnovX, 0.5f);
@@ -1053,7 +1063,7 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
         }
         float wCauchyY = 1.0f;
         bool inflateStdY = false;
-        const float coreGateY = 2.2f * sigmaInnovY;
+        const float coreGateY = fmaxf(3.8f * sigmaInnovY, 11.0f);
         if (fabsf(innovPxY) > coreGateY) {
           const int8_t signY = (innovPxY >= 0.0f) ? 1 : -1;
           if (posholdFlowOutlierStreakY * signY > 0) {
@@ -1063,7 +1073,8 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
           } else {
             posholdFlowOutlierStreakY = signY;
           }
-          if (lowAltOrVertTrans || posholdFlowOutlierStreakY >= 3 || posholdFlowOutlierStreakY <= -3) {
+          if (!dimLowSqualScene || lowAltOrVertTrans ||
+              posholdFlowOutlierStreakY >= 2 || posholdFlowOutlierStreakY <= -2) {
             wCauchyY = coreGateY / fabsf(innovPxY);
           } else {
             const float uY = (fabsf(innovPxY) - coreGateY) / fmaxf(0.85f * sigmaInnovY, 0.5f);

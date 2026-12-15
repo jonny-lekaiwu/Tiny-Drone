@@ -57,10 +57,10 @@
 #define ALTHOLD_HIGH_LAND_SPEED_MS        0.22f
 #define ALTHOLD_BARO_LAND_SPEED_MS        0.14f
 #define ALTHOLD_BARO_FLARE_SPEED_MS       0.095f
-#define POSHOLD_LAND_FLARE_START_Z_M      0.22f
+#define POSHOLD_LAND_FLARE_START_Z_M      0.18f
 #define POSHOLD_LAND_FLARE_END_Z_M        0.08f
-#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.095f
-#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.105f
+#define POSHOLD_LAND_FLARE_MIN_SPEED_MS   0.110f
+#define POSHOLD_LAND_GROUND_BIAS_VZ_MS    0.125f
 #define POSHOLD_LAND_XY_ABS_MIN_Z_M       0.036f
 #define POSHOLD_LAND_XY_VEL_MIN_Z_M       0.024f
 #define POSHOLD_LAND_XY_VEL_MIN_RAW_MM    24
@@ -816,6 +816,9 @@ void posholdStateStep(poshold_state_t *ctx,
               : (0.035f + 0.035f * clampf((relZ - 0.016f) / 0.050f, 0.0f, 1.0f));
           if (ctx->targetZ > curZ + zLeash) {
             ctx->targetZ = clampf(curZ + zLeash, ctx->groundZ, ctx->takeoffTargetZ);
+          } else if (!isAltHold && curZ > ctx->targetZ + 0.018f &&
+                     curZ < ctx->takeoffTargetZ - 0.035f) {
+            ctx->targetZ = clampf(curZ - 0.010f, ctx->groundZ, ctx->takeoffTargetZ);
           }
           if (isAltHold && curZ > ctx->targetZ) {
             /* Never drag an already-climbed ALTHOLD aircraft back down to a lagging ramp. */

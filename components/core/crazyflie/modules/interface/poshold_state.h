@@ -221,6 +221,7 @@ void posholdRuntimeGetMotorCheckResult(motor_check_result_t *out);
 /* Cross-module estimator & adaptive trim hooks. */
 bool posholdEstimatorIsStationaryForZeroFlow(void);
 bool posholdEstimatorAllowSubpixelZeroFlow(uint8_t zeroStreak);
+void posholdEstimatorResetFlowGyroWindow(void);
 float posholdControllerGetHoverThrustEstimate(void);
 float posholdControllerGetVbatScale(void);
 void posholdControllerGetHoverTiltTrim(float *rollTrimDeg, float *pitchTrimDeg);

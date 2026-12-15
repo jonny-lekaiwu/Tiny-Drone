@@ -64,6 +64,7 @@ static uint8_t outlierCount = 0;
 static float stdFlow = 2.0f;
 static uint64_t posholdLastEnqueuedFlowUs = 0ULL;
 static uint8_t posholdZeroFlowStreak = 0U;
+static float posholdSubpixelAccumDt = 0.0f;
 
 #define POSHOLD_FLOW_STD_BASE_XY      1.65f
 #define POSHOLD_FLOW_ZERO_STD_ADD     0.95f
@@ -199,6 +200,7 @@ static void flowdeckTask(void *param)
             if (!isPosHold) {
                 posholdLastEnqueuedFlowUs = 0ULL;
                 posholdZeroFlowStreak = 0U;
+                posholdSubpixelAccumDt = 0.0f;
             } else if (posholdRuntimeGetPhase() == POSHOLD_PHASE_GROUND) {
                 posholdCalibServiceBackground();
             }
@@ -209,22 +211,23 @@ static void flowdeckTask(void *param)
                  currentMotion.shutter >= 7200U && currentMotion.squal < 30U);
             bool posholdZeroFlowValid = false;
             if (isPosHold && ((currentMotion.motion & 0x80U) == 0U)) {
-                if (posholdZeroFlowStreak < 250U) {
-                    posholdZeroFlowStreak++;
-                }
-                const bool stationaryNow = posholdEstimatorIsStationaryForZeroFlow();
-                const bool extendedSubpixelNow =
-                    (posholdZeroFlowStreak >= 3U) &&
-                    (currentMotion.squal >= 20U) &&
-                    posholdEstimatorAllowSubpixelZeroFlow(posholdZeroFlowStreak);
-                if (!dimActiveStickBlur &&
-                    ((stationaryNow && currentMotion.squal >= 16U && posholdZeroFlowStreak >= 2U) ||
-                     extendedSubpixelNow)) {
-                    /* Sub-pixel non-rotating hover (including shutter=8191 dim floors):
-                     * maintain continuous zero-flow anchoring without 200-350ms EKF blackouts.
-                     * Never synthesize zero-flow during fast rotation (!subpixelAllowed), as a
-                     * correlation miss during pitch/roll would inject fake v = z * omega slams. */
-                    posholdZeroFlowValid = true;
+                if (currentMotion.squal >= 14U) {
+                    if (posholdZeroFlowStreak < 250U) {
+                        posholdZeroFlowStreak++;
+                    }
+                    if (!dimActiveStickBlur &&
+                        currentMotion.squal >= 18U &&
+                        posholdZeroFlowStreak >= 6U &&
+                        posholdEstimatorAllowSubpixelZeroFlow(posholdZeroFlowStreak)) {
+                        /* Only anchor zero-flow after >=60ms without integer sub-pixel rollover
+                         * (<1.9 cm/s at 0.50m) while stationary and non-rotating. */
+                        posholdZeroFlowValid = true;
+                    }
+                } else {
+                    /* Low-squal surface correlation dropout: reset sub-pixel dt & gyro window. */
+                    posholdZeroFlowStreak = 0U;
+                    posholdSubpixelAccumDt = 0.0f;
+                    posholdEstimatorResetFlowGyroWindow();
                 }
             } else if (isPosHold) {
                 posholdZeroFlowStreak = 0U;
@@ -234,12 +237,17 @@ static void flowdeckTask(void *param)
             if (!useFlowDisabled &&
                 (legacyMotionValid || posholdMotionValid || posholdZeroFlowValid)) {
                 if (isPosHold) {
-                    /* pmw3901ReadMotion(0x16) latches and clears the hardware deltaX/deltaY
-                     * registers on every SPI poll whether enqueued or skipped, so currentMotion
-                     * always integrates strictly over measuredDt (never across skipped polls). */
-                    float accumDt = measuredDt;
+                    /* Match flowData.dt strictly to the exact sub-pixel + EKF gyro accumulation
+                     * window across skipped high-squal 0x30 polls (up to 65ms), so both sub-pixel
+                     * rollover velocity (px / accumDt) and window-averaged gyro (omega * accumDt)
+                     * cancel with zero window mismatch. */
+                    float accumDt = posholdSubpixelAccumDt + measuredDt;
                     if (accumDt < 0.005f) accumDt = 0.005f;
-                    if (accumDt > 0.030f) accumDt = 0.030f;
+                    if (accumDt > 0.065f) accumDt = 0.065f;
+                    posholdSubpixelAccumDt = 0.0f;
+                    if (posholdZeroFlowValid) {
+                        posholdZeroFlowStreak = 0U;
+                    }
                     posholdLastEnqueuedFlowUs = nowUs;
                     flowData.dt = accumDt;
 
@@ -258,15 +266,13 @@ static void flowdeckTask(void *param)
                         if (squalPenalty > 0.85f) squalPenalty = 0.85f;
                     }
                     const float zeroPenalty = posholdZeroFlowValid
-                                                  ? ((posholdZeroFlowStreak >= 3U)
-                                                         ? (1.35f * POSHOLD_FLOW_ZERO_STD_ADD)
-                                                         : POSHOLD_FLOW_ZERO_STD_ADD)
+                                                  ? (1.35f * POSHOLD_FLOW_ZERO_STD_ADD)
                                                   : 0.0f;
                     /* Scale pixel stdDev with accumDt / 10ms so a multi-frame accumulated packet
                      * (where H_px grows proportional to dt) keeps bounded velocity Kalman gain. */
                     float dtScale = accumDt / 0.010f;
                     if (dtScale < 1.0f) dtScale = 1.0f;
-                    if (dtScale > 4.5f) dtScale = 4.5f;
+                    if (dtScale > 6.5f) dtScale = 6.5f;
                     flowData.stdDevX = (POSHOLD_FLOW_STD_BASE_XY + dimPenalty + squalPenalty + zeroPenalty) * dtScale;
                     flowData.stdDevY = flowData.stdDevX;
                     stdFlow = flowData.stdDevX;
@@ -279,9 +285,24 @@ static void flowdeckTask(void *param)
                     portEXIT_CRITICAL(&flowDiagMux);
                 }
                 estimatorEnqueueFlow(&flowData);
+            } else if (isPosHold) {
+                if (((currentMotion.motion & 0x80U) == 0U) && currentMotion.squal >= 14U) {
+                    posholdSubpixelAccumDt += measuredDt;
+                    if (posholdSubpixelAccumDt > 0.055f) {
+                        posholdSubpixelAccumDt = 0.055f;
+                    }
+                } else {
+                    posholdSubpixelAccumDt = 0.0f;
+                    posholdEstimatorResetFlowGyroWindow();
+                }
             }
         } else {
             outlierCount++;
+            if (get_flight_mode() == POSHOLD_MODE) {
+                posholdZeroFlowStreak = 0U;
+                posholdSubpixelAccumDt = 0.0f;
+                posholdEstimatorResetFlowGyroWindow();
+            }
         }
     }
 }
