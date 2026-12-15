@@ -38,6 +38,8 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 
+#include <driver/gpio.h>
+#include <rom/ets_sys.h>
 #include "stm32_legacy.h"
 #include "i2c_drv.h"
 #include "config.h"
@@ -58,7 +60,7 @@ static const I2cDef sensorBusDef = {
     .i2cClockSpeed      = I2C_DEFAULT_SENSORS_CLOCK_SPEED,
     .scl_pin            = CONFIG_MPU_PIN_SCL,
     .sda_pin            = CONFIG_MPU_PIN_SDA,
-    .gpioPullup         = GPIO_PULLUP_DISABLE,
+    .gpioPullup         = GPIO_PULLUP_ENABLE,
 };
 
 I2cDrv sensorsBus = {
@@ -77,6 +79,87 @@ I2cDrv deckBus = {
     .cfg                = &deckBusDef,
 };
  
+/* ============================================================================
+ * NXP UM10204 Sec. 3.1.16 Compliant I2C Bus Clear (Warm-Reset Unlocker)
+ *
+ * When ESP32-S3/C3 undergoes a warm reset (e.g. esptool RTS/EN reset or WDT
+ * reset without cutting 3.3V sensor power), MPU6050 (1 kHz on I2C0) or VL53L1X
+ * (40 Hz on I2C1) may be interrupted mid-byte while driving SDA=0 (or while
+ * outputting a '1' bit right before shifting a '0' bit on the next SCL edge).
+ *
+ * Before handing pins to ESP-IDF's hardware i2c_master controller:
+ *   1. Pre-latch SDA=1, SCL=1 in open-drain mode with pull-ups enabled (never
+ *      calls gpio_reset_pin(), avoiding JTAG glitches on GPIO 40/41).
+ *   2. Clock 9 open-drain SCL pulses with master SDA=1 (NACK) so any slave in
+ *      the middle of a multi-byte read finishes its byte, sees NACK on the 9th
+ *      clock, and releases SDA; if SDA is still held low, clock up to 7 extra
+ *      pulses (16 total) until SDA releases high.
+ *   3. Emit a clean I2C STOP condition (SCL=0 -> SDA=0 -> SCL=1 -> SDA=1) so
+ *      every slave state machine resets to idle before i2c_new_master_bus().
+ * ============================================================================ */
+static void i2cdrvClearBusGpio(const I2cDef *cfg)
+{
+    if (cfg == NULL ||
+        (int32_t)cfg->sda_pin < 0 || (int32_t)cfg->scl_pin < 0 ||
+        cfg->sda_pin >= 64U || cfg->scl_pin >= 64U)
+    {
+        return;
+    }
+
+    const gpio_num_t sda = (gpio_num_t)cfg->sda_pin;
+    const gpio_num_t scl = (gpio_num_t)cfg->scl_pin;
+
+    gpio_set_level(sda, 1);
+    gpio_set_level(scl, 1);
+
+    const gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << cfg->sda_pin) | (1ULL << cfg->scl_pin),
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&io_conf) != ESP_OK)
+    {
+        return;
+    }
+    ets_delay_us(10);
+
+    const bool wasStuckLow = (gpio_get_level(sda) == 0);
+
+    /* Always issue at least 9 NACK clocks (SDA released high) so even a slave
+     * interrupted on a '1' bit mid-byte completes its byte and sees NACK. */
+    for (unsigned pulse = 0U; pulse < 16U; pulse++)
+    {
+        if (pulse >= 9U && gpio_get_level(sda) != 0)
+        {
+            break;
+        }
+        gpio_set_level(scl, 0);
+        ets_delay_us(5);
+        gpio_set_level(sda, 1);
+        ets_delay_us(2);
+        gpio_set_level(scl, 1);
+        ets_delay_us(5);
+    }
+
+    /* Explicit I2C STOP condition: SDA Low -> SCL High -> SDA High */
+    gpio_set_level(scl, 0);
+    ets_delay_us(5);
+    gpio_set_level(sda, 0);
+    ets_delay_us(5);
+    gpio_set_level(scl, 1);
+    ets_delay_us(5);
+    gpio_set_level(sda, 1);
+    ets_delay_us(10);
+
+    if (wasStuckLow)
+    {
+        DEBUG_PRINTI("i2c %d warm-reset bus clear complete (sda=%d)\n",
+                     (int)cfg->i2cPort, gpio_get_level(sda));
+    }
+}
+
 static esp_err_t sw_i2c_init(const I2cDef *cfg)
 {   
     if ((-1 == cfg->sda_pin) || (-1 == cfg->scl_pin))
@@ -176,7 +259,13 @@ static void i2cdrvInitBus(I2cDrv *i2c)
     }
 
     if (!i2c->is_sw_i2c)
-    { 
+    {
+        if ((int32_t)i2c->cfg->sda_pin < 0 || (int32_t)i2c->cfg->scl_pin < 0)
+        {
+            return;
+        }
+        i2cdrvClearBusGpio(i2c->cfg);
+
         i2c_master_bus_config_t bus_cfg =
         {
             .clk_source = I2C_CLK_SRC_DEFAULT,
@@ -223,6 +312,18 @@ void i2cdrvInit(I2cDrv *i2c)
 
 void i2cdrvTryToRestartBus(I2cDrv *i2c)
 {
-    i2cdrvInitBus(i2c);
+    if (i2c == NULL)
+    {
+        return;
+    }
+    if (!i2c->init_ok)
+    {
+        i2cdrvInitBus(i2c);
+        return;
+    }
+    if (!i2c->is_sw_i2c && i2c->bus_handle != NULL)
+    {
+        (void)i2c_master_bus_reset(i2c->bus_handle);
+    }
 }
 
