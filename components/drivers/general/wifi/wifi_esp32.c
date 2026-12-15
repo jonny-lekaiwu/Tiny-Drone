@@ -96,7 +96,7 @@ static TaskHandle_t s_udpVideoTaskHandle = NULL;
 #endif
 
 #define WEB_HTML_SEND_CHUNK_SIZE      2048U
-#define WEB_FRAME_FIXED_CAP           15360U
+#define WEB_FRAME_FIXED_CAP           13312U
 #define WIFI_UDP_RX_STACK_OPT         2816U
 #define WIFI_UDP_TX_STACK_OPT         2048U
 #define WIFI_WEB_VIDEO_WS_STACK_OPT   3072U
@@ -321,10 +321,12 @@ typedef struct __attribute__((packed))
  * ============================================================================ */
 #define RAW_VIDEO_WS_PORT           81U
 #define RAW_VIDEO_WS_LANES          3U
-#define RAW_VIDEO_WS_SO_SNDBUF      11520
-#define RAW_VIDEO_WS_TAIL_STALL_MS  240U
-#define RAW_VIDEO_WS_IDLE_STALL_MS  260U
-#define RAW_VIDEO_WS_FRAME_HDR      4U
+#define RAW_VIDEO_WS_SO_SNDBUF           10080
+#define RAW_VIDEO_WS_TAIL_STALL_MS       240U
+#define RAW_VIDEO_WS_IDLE_STALL_MS       260U
+#define RAW_VIDEO_WS_FRAME_HDR           4U
+#define RAW_VIDEO_WS_MIN_FREE_DRAM       16384U
+#define RAW_VIDEO_WS_TAIL_MIN_FREE_DRAM  22528U
 
 typedef struct
 {
@@ -1052,6 +1054,18 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
         return;
     }
 
+    /* Protect flight-control / Wi-Fi / lwIP internal heap during severe RF retry
+     * bursts (eliminates min=192 B transient dips while untouched at 45-75 KB steady). */
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < RAW_VIDEO_WS_MIN_FREE_DRAM)
+    {
+        raw_video_ws_drain_all_lanes();
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < RAW_VIDEO_WS_MIN_FREE_DRAM)
+        {
+            __atomic_fetch_add(&s_vidDiagWebSuperseded, 1U, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+
     const size_t wsPayloadLen = sizeof(web_ws_packet_header_t) + fb->len;
     if (wsPayloadLen < 126U || wsPayloadLen > 65535U)
     {
@@ -1124,7 +1138,12 @@ static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
         if (sent > 0)
         {
             const size_t rem = totalWsBytes - (size_t)sent;
-            uint8_t *tail = (uint8_t *)heap_caps_malloc(rem, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            const bool allowTailAlloc =
+                (raw_video_ws_pending_tail_bytes() == 0U) &&
+                (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= (RAW_VIDEO_WS_TAIL_MIN_FREE_DRAM + rem));
+            uint8_t *tail = allowTailAlloc
+                                ? (uint8_t *)heap_caps_malloc(rem, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+                                : NULL;
             if (tail == NULL)
             {
                 /* No heap for tail slice: abort just this lane cleanly so RFC 6455
@@ -1378,13 +1397,13 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
         s_adaptiveHighStreak = 0U;
         s_adaptiveClearStreak = 0U;
         uint8_t targetFixedQs = minQs;
-        /* Non-PSRAM 16 KB FB-OVF safety guard on ultra-dense 480x272 textures */
-        if (wide && frameBytes > 13600U)
+        /* Non-PSRAM 14 KB FB-OVF safety guard on ultra-dense 480x272 textures */
+        if (wide && frameBytes > 12100U)
         {
             const unsigned guarded = (unsigned)curQs + 2U;
             targetFixedQs = (uint8_t)((guarded > ADAPTIVE_QS_WIDE_FB_GUARD) ? ADAPTIVE_QS_WIDE_FB_GUARD : guarded);
         }
-        else if (wide && curQs > minQs && frameBytes >= 10500U)
+        else if (wide && curQs > minQs && frameBytes >= 10000U)
         {
             targetFixedQs = curQs;
         }
@@ -1401,10 +1420,10 @@ static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested)
         return;
     }
 
-    const size_t fastBytes = wide ? 11400U : 8600U;
-    const size_t burstBytes = wide ? 12800U : 9600U;
-    const size_t gentleBytes = wide ? 10400U : 7900U;
-    const size_t clearBytes = wide ? 8800U : 6800U;
+    const size_t fastBytes = wide ? 11700U : 8600U;
+    const size_t burstBytes = wide ? 12400U : 9600U;
+    const size_t gentleBytes = wide ? 10900U : 7900U;
+    const size_t clearBytes = wide ? 9700U : 6800U;
 
     const unsigned stalledLanes = raw_video_ws_stalled_lanes(now);
     uint8_t nextQs = curQs;

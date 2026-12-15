@@ -833,9 +833,9 @@
           <span class="switch-text">自动保存日志</span>
           <span class="track"></span>
         </label>
-        <label id="pdcaLearningRow" class="switch setting-row" hidden>
-          <input id="pdcaLearningSetting" type="checkbox">
-          <span class="switch-text">自学习</span>
+        <label id="pdcaLearningRow" class="switch setting-row disabled">
+          <input id="pdcaLearningSetting" type="checkbox" disabled>
+          <span class="switch-text">优化悬停</span>
           <span class="track"></span>
         </label>
       </div>
@@ -1276,8 +1276,10 @@
     function syncPosHoldButtons() {
       const isPosHold = currentFlightMode === 0x02;
       const isAssisted = isAssistedMode();
-      if (pdcaLearningRow) {
-        pdcaLearningRow.hidden = !isPosHold;
+      if (pdcaLearningRow && pdcaLearningSetting) {
+        pdcaLearningRow.hidden = false;
+        pdcaLearningSetting.disabled = !isPosHold;
+        pdcaLearningRow.classList.toggle('disabled', !isPosHold);
       }
       appRoot.classList.toggle('manual-mode', !isAssisted);
       actionDock.hidden = !isAssisted;
@@ -1566,7 +1568,7 @@
           `age=${data.tofPollAgeMs ?? '--'}/${data.tofValidAgeMs ?? '--'}ms | ` +
           `Flow:${motHex} sq=${data.flowSqual ?? '--'} | ` +
           `M:${data.m1 ?? 0}/${data.m2 ?? 0}/${data.m3 ?? 0}/${data.m4 ?? 0} | ` +
-          `自学习:${pdcaLearningSetting.checked ? '学习' : '固定'}` +
+          `优化悬停:${pdcaLearningSetting.checked ? '开启' : '固定'}` +
           (phAutoLogging ? ` [REC:${phLogRows.length - 1}]` : '');
       } else {
         const zStr = Number.isFinite(Number(data.estZ)) ? Number(data.estZ).toFixed(2) : '--';
@@ -1650,18 +1652,26 @@
             currentAltSensorCfg = cfg;
           }
           const fm = Number(features.flightMode);
-          if ((fm === 0x02 || fm === 0x01) && currentFlightMode !== fm) {
+          if (fm === 0x02 || fm === 0x01 || fm === 0x00) {
+            const changed = (currentFlightMode !== fm);
             currentFlightMode = fm;
-            state.throttle = ALT_HOLD_CENTER;
-            document.getElementById('leftKnob').style.transform = 'translate(0,0)';
-            syncPosHoldButtons();
-            if (fm === 0x02) {
-              hudModeLabel.textContent = '定点待命';
-              syncPdcaLearningToDrone();
-              status.textContent = '定点模式已就绪：点击右上角连接后可怠速测桨或起飞';
+            if (fm === 0x02 || fm === 0x01) {
+              if (changed) {
+                state.throttle = ALT_HOLD_CENTER;
+                document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+              }
+              syncPosHoldButtons();
+              if (fm === 0x02) {
+                hudModeLabel.textContent = '定点待命';
+                syncPdcaLearningToDrone();
+                if (changed) status.textContent = '定点模式已就绪：点击右上角连接后可怠速测桨或起飞';
+              } else {
+                hudModeLabel.textContent = '定高待命';
+                if (changed) status.textContent = `定高模式(${altSensorFullTag()})已就绪：点击右上角连接后可怠速测桨或起飞`;
+              }
             } else {
-              hudModeLabel.textContent = '定高待命';
-              status.textContent = `定高模式(${altSensorFullTag()})已就绪：点击右上角连接后可怠速测桨或起飞`;
+              hudModeLabel.textContent = '手动待命';
+              syncPosHoldButtons();
             }
             return;
           }
@@ -3376,6 +3386,11 @@ let wsVideoGlState = null;
         if (cfg >= 1 && cfg <= 3) {
           currentAltSensorCfg = cfg;
         }
+        const fm = Number(features.flightMode);
+        if (fm === 0x00 || fm === 0x01 || fm === 0x02) {
+          currentFlightMode = fm;
+          syncPosHoldButtons();
+        }
       } catch (_) { /* Keep the placeholder when the endpoint is unavailable. */ }
     }
     settingsButton.addEventListener('click', () => {
@@ -3437,11 +3452,16 @@ let wsVideoGlState = null;
         : '已关闭自适应图传画质：已锁定最高清晰度';
     });
     pdcaLearningSetting.addEventListener('change', () => {
+      if (currentFlightMode !== 0x02) {
+        pdcaLearningSetting.checked = false;
+        syncPosHoldButtons();
+        return;
+      }
       saveSettings();
       syncPdcaLearningToDrone();
       status.textContent = pdcaLearningSetting.checked
-        ? '已开启自学习：悬停并正常落地后将校验更新补偿数据'
-        : '已关闭自学习：使用已有最优自学习补偿数据';
+        ? '已开启优化悬停：定点悬停并正常落地后将自动优化补偿数据'
+        : '已关闭优化悬停：使用当前已保存的最优悬停补偿数据';
     });
     cameraFlip.addEventListener('change', () => {
       applyCameraFlip();
@@ -3505,6 +3525,7 @@ let wsVideoGlState = null;
       desiredConnected = false;
     });
     loadSettings();
+    syncPosHoldButtons();
     bindStick('leftStick', 'leftKnob', true);
     bindStick('rightStick', 'rightKnob', false);
     probeFlightModeBeforeConnect();
