@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - "release/v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -27,11 +29,14 @@ jobs:
         id: prep
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          fi
           VER="$(tr -d '[:space:]' < version.txt)"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="v${VER}"
+          fi
           if [ "v${VER}" != "${TAG}" ]; then
             echo "::error::Tag ${TAG} does not match version.txt (${VER})"
             exit 1
@@ -91,10 +96,11 @@ jobs:
           RID_ASSET="${{ steps.prep.outputs.rid_asset }}"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --title "Tiny-Drone 固件 ${VER}" --notes-file release_notes.md
+            gh release edit "${TAG}" --draft=false --latest --title "Tiny-Drone 固件 ${VER}" --notes-file release_notes.md
             gh release upload "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" --clobber
           else
             gh release create "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" \
+              --latest \
               --title "Tiny-Drone 固件 ${VER}" \
               --notes-file release_notes.md
           fi
