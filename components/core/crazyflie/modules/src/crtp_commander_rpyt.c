@@ -1871,24 +1871,28 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
   if (posHoldMode || flight_mode == ALTHOLD_MODE) {
     float climbNorm = ((float)rawThrust - (float)ALT_HOLD_THRUST_CENTER) /
                       (float)ALT_HOLD_THRUST_CENTER;
-    if (climbNorm > 1.0f) climbNorm = 1.0f;
-    if (climbNorm < -1.0f) climbNorm = -1.0f;
+    climbNorm = constrain(climbNorm, -1.0f, 1.0f);
+    if (fabsf(climbNorm) < 0.04f) {
+      climbNorm = 0.0f;
+    }
 
-    float bodyVxNorm = -values->pitch / 15.0f;
-    float bodyVyNorm = -values->roll / 15.0f;
-    if (bodyVxNorm > 1.0f) bodyVxNorm = 1.0f;
-    if (bodyVxNorm < -1.0f) bodyVxNorm = -1.0f;
-    if (bodyVyNorm > 1.0f) bodyVyNorm = 1.0f;
-    if (bodyVyNorm < -1.0f) bodyVyNorm = -1.0f;
+    const float cleanRoll =
+        (isfinite(values->roll) && fabsf(values->roll) >= 0.15f) ? values->roll : 0.0f;
+    const float cleanPitch =
+        (isfinite(values->pitch) && fabsf(values->pitch) >= 0.15f) ? values->pitch : 0.0f;
+    const float cleanYaw =
+        (isfinite(values->yaw) && fabsf(values->yaw) >= 0.50f) ? values->yaw : 0.0f;
 
-    const float rollCmd = isfinite(values->roll) ? constrain(values->roll, -15.0f, 15.0f) : 0.0f;
-    const float pitchCmd = isfinite(values->pitch) ? constrain(values->pitch, -15.0f, 15.0f) : 0.0f;
+    float bodyVxNorm = constrain(-cleanPitch / 15.0f, -1.0f, 1.0f);
+    float bodyVyNorm = constrain(-cleanRoll / 15.0f, -1.0f, 1.0f);
+    const float rollCmd = constrain(cleanRoll, -15.0f, 15.0f);
+    const float pitchCmd = constrain(cleanPitch, -15.0f, 15.0f);
 
     portENTER_CRITICAL(&posholdMux);
     posholdStickClimbNorm = climbNorm;
     posholdStickBodyVxNorm = bodyVxNorm;
     posholdStickBodyVyNorm = bodyVyNorm;
-    posholdStickYawRateDegS = values->yaw;
+    posholdStickYawRateDegS = cleanYaw;
     altholdStickRollDeg = rollCmd;
     altholdStickPitchDeg = pitchCmd;
     altholdStickCarefree = (!posHoldMode && pk->reserved == 1U);

@@ -1008,17 +1008,16 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
     if (!skipNearGroundFlow) {
       if (get_flight_mode() == POSHOLD_MODE) {
         const float safeDt = (flow.dt > 0.002f) ? flow.dt : 0.010f;
-        flowdeck_diag_t fdiag = {0};
-        flowdeckGetDiag(&fdiag);
-        const bool dimLowSqualScene = (fdiag.shutter >= 7500U && fdiag.squal < 28U);
-        /* Pre-filter Convex Huber M-estimator (with single-frame Cauchy spike guard ONLY on
-         * dim low-squal floors shutter>=7500 & squal<28): preserves 100% unbiased linear
-         * tracking across real hover drift + attitude ripple (eliminating asymmetric Cauchy
-         * rectification that erased >85% of real drift in 192705/193132.csv). */
+        /* Physics-consistent 2-stage optical-flow innovation M-estimator across ALL lighting:
+         * 1. Inside coreGate (+-7.5 px = +-0.85 m/s at 0.5m): w=1.0 (100% linear, zero asymmetric
+         *    rectification of real hover drift + attitude oscillation).
+         * 2. Isolated 1-frame correlation spike (|streak|==1, impossible under F=ma in 10ms):
+         *    Cauchy rejection + R inflation across ALL shutter/squal regimes (195631 r282/315/416).
+         * 3. Sustained >=2-frame physical gust/push (|streak|>=2): Convex Huber (no lockout). */
         const float zFlow = (coreData.S[KC_STATE_Z] < 0.042f) ? 0.042f : coreData.S[KC_STATE_Z];
         const poshold_phase_t flowPhase = posholdRuntimeGetPhase();
         const bool lowAltOrVertTrans = (flowPhase != POSHOLD_PHASE_HOVER) || (zFlow < 0.32f);
-        const float minVelPriorStd = lowAltOrVertTrans ? 0.34f : 0.25f;
+        const float minVelPriorStd = lowAltOrVertTrans ? 0.30f : 0.20f;
         const float r22Flow = (coreData.R[2][2] > 0.25f) ? coreData.R[2][2] : 0.25f;
         const float kPx = safeDt * (35.0f / (0.7950f * 0.10f));
         const float hPx = kPx * (r22Flow / zFlow);
@@ -1040,7 +1039,7 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
                                         (hPx * velPriorStdY) * (hPx * velPriorStdY));
         float wCauchyX = 1.0f;
         bool inflateStdX = false;
-        const float coreGateX = fmaxf(3.8f * sigmaInnovX, 11.0f);
+        const float coreGateX = fmaxf(3.0f * sigmaInnovX, 7.5f);
         if (fabsf(innovPxX) > coreGateX) {
           const int8_t signX = (innovPxX >= 0.0f) ? 1 : -1;
           if (posholdFlowOutlierStreakX * signX > 0) {
@@ -1050,11 +1049,11 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
           } else {
             posholdFlowOutlierStreakX = signX;
           }
-          if (!dimLowSqualScene || lowAltOrVertTrans ||
+          if (lowAltOrVertTrans ||
               posholdFlowOutlierStreakX >= 2 || posholdFlowOutlierStreakX <= -2) {
             wCauchyX = coreGateX / fabsf(innovPxX);
           } else {
-            const float uX = (fabsf(innovPxX) - coreGateX) / fmaxf(0.85f * sigmaInnovX, 0.5f);
+            const float uX = (fabsf(innovPxX) - coreGateX) / fmaxf(0.75f * sigmaInnovX, 0.5f);
             wCauchyX = 1.0f / (1.0f + uX * uX);
             inflateStdX = true;
           }
@@ -1063,7 +1062,7 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
         }
         float wCauchyY = 1.0f;
         bool inflateStdY = false;
-        const float coreGateY = fmaxf(3.8f * sigmaInnovY, 11.0f);
+        const float coreGateY = fmaxf(3.0f * sigmaInnovY, 7.5f);
         if (fabsf(innovPxY) > coreGateY) {
           const int8_t signY = (innovPxY >= 0.0f) ? 1 : -1;
           if (posholdFlowOutlierStreakY * signY > 0) {
@@ -1073,11 +1072,11 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
           } else {
             posholdFlowOutlierStreakY = signY;
           }
-          if (!dimLowSqualScene || lowAltOrVertTrans ||
+          if (lowAltOrVertTrans ||
               posholdFlowOutlierStreakY >= 2 || posholdFlowOutlierStreakY <= -2) {
             wCauchyY = coreGateY / fabsf(innovPxY);
           } else {
-            const float uY = (fabsf(innovPxY) - coreGateY) / fmaxf(0.85f * sigmaInnovY, 0.5f);
+            const float uY = (fabsf(innovPxY) - coreGateY) / fmaxf(0.75f * sigmaInnovY, 0.5f);
             wCauchyY = 1.0f / (1.0f + uY * uY);
             inflateStdY = true;
           }

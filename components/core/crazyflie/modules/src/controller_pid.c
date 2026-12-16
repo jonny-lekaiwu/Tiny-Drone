@@ -19,15 +19,15 @@
 #include "usec_time.h"
 
 #define ATTITUDE_UPDATE_DT    (float)(1.0f/ATTITUDE_RATE)
-#define POSHOLD_UNIFIED_ROLL_KP       5.40f
-#define POSHOLD_UNIFIED_PITCH_KP      5.60f
-#define POSHOLD_ROLL_RATE_KP          152.0f
+#define POSHOLD_UNIFIED_ROLL_KP       5.10f
+#define POSHOLD_UNIFIED_PITCH_KP      5.25f
+#define POSHOLD_ROLL_RATE_KP          138.0f
 #define POSHOLD_ROLL_RATE_KI          560.0f
-#define POSHOLD_ROLL_RATE_KD          2.75f
-#define POSHOLD_PITCH_RATE_KP         186.0f
+#define POSHOLD_ROLL_RATE_MEAS_KD     2.55f
+#define POSHOLD_PITCH_RATE_KP         162.0f
 #define POSHOLD_PITCH_RATE_KI         660.0f
-#define POSHOLD_PITCH_RATE_KD         3.25f
-#define POSHOLD_RATE_D_LPF_HZ         44.0f
+#define POSHOLD_PITCH_RATE_MEAS_KD    2.95f
+#define POSHOLD_GYRO_DERIV_LPF_HZ     42.0f
 #define POSHOLD_YAW_KP                2.80f
 #define POSHOLD_YAW_RATE_KP           250.0f
 #define POSHOLD_YAW_RATE_KI           28.0f
@@ -115,6 +115,11 @@ static float altholdPrevGyroPitch = 0.0f;
 static bool altholdSetpointSmoothValid = false;
 static float altholdSmoothedRollDes = 0.0f;
 static float altholdSmoothedPitchDes = 0.0f;
+static lpf2pData posholdGyroDerivRollLpf;
+static lpf2pData posholdGyroDerivPitchLpf;
+static bool posholdGyroFilterValid = false;
+static float posholdPrevGyroRoll = 0.0f;
+static float posholdPrevGyroPitch = 0.0f;
 
 static void altholdEnsureHoverTrimInit(void)
 {
@@ -151,6 +156,15 @@ static void altholdResetRateFilters(void)
   altholdGyroFilterValid = false;
   altholdPrevGyroRoll = 0.0f;
   altholdPrevGyroPitch = 0.0f;
+}
+
+static void posholdResetRateFilters(void)
+{
+  lpf2pInit(&posholdGyroDerivRollLpf, ATTITUDE_RATE, POSHOLD_GYRO_DERIV_LPF_HZ);
+  lpf2pInit(&posholdGyroDerivPitchLpf, ATTITUDE_RATE, POSHOLD_GYRO_DERIV_LPF_HZ);
+  posholdGyroFilterValid = false;
+  posholdPrevGyroRoll = 0.0f;
+  posholdPrevGyroPitch = 0.0f;
 }
 
 static void posholdEnsureHoverTrimInit(void)
@@ -271,10 +285,12 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         pidRollRate.iLimit = 45.0f;
         pidPitchRate.iLimit = 48.0f;
       } else {
-        lpf2pInit(&pidRollRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
-        lpf2pInit(&pidPitchRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
-        pidRollRate.enableDFilter = true;
-        pidPitchRate.enableDFilter = true;
+        /* Pure 42 Hz 2-pole derivative-on-gyro (-Kd * d(gyro)/dt, matching ALTHOLD_MODE):
+         * eliminates 7.7 Hz +-32767 setpoint D-kick resonance from optical-flow attitudeDesired
+         * updates while preserving full 500 Hz physical angular-acceleration damping. */
+        posholdResetRateFilters();
+        pidRollRate.enableDFilter = false;
+        pidPitchRate.enableDFilter = false;
         /* Pure proportional outer angle loop (pidRoll.ki=0, pidPitch.ki=0, matching PX4 / upstream
          * Crazyflie 2.1): eliminates double-integrator ground-windup and its 2.04s climb unwinding drift. */
         pidRoll.kp = POSHOLD_UNIFIED_ROLL_KP;
@@ -285,10 +301,10 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         pidPitch.integ = 0.0f;
         pidRollRate.kp = POSHOLD_ROLL_RATE_KP;
         pidRollRate.ki = POSHOLD_ROLL_RATE_KI;
-        pidRollRate.kd = POSHOLD_ROLL_RATE_KD;
+        pidRollRate.kd = 0.0f;
         pidPitchRate.kp = POSHOLD_PITCH_RATE_KP;
         pidPitchRate.ki = POSHOLD_PITCH_RATE_KI;
-        pidPitchRate.kd = POSHOLD_PITCH_RATE_KD;
+        pidPitchRate.kd = 0.0f;
         pidRollRate.iLimit = 26.0f;
         pidPitchRate.iLimit = 26.0f;
       }
@@ -328,8 +344,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                                            -POSHOLD_YAW_RATE_ILIMIT, POSHOLD_YAW_RATE_ILIMIT);
             } else {
               posholdEnsureHoverTrimInit();
-              lpf2pInit(&pidRollRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
-              lpf2pInit(&pidPitchRate.dFilter, ATTITUDE_RATE, POSHOLD_RATE_D_LPF_HZ);
+              posholdResetRateFilters();
               pidRollRate.integ = posholdHoverRollRateInteg;
               pidPitchRate.integ = posholdHoverPitchRateInteg;
               pidYawRate.integ = posholdHoverYawRateInteg;
@@ -388,6 +403,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     posholdPrevModeValid = false;
     assistedPrevFlightMode = 0xFFU;
     altholdGyroFilterValid = false;
+    posholdGyroFilterValid = false;
     altholdSetpointSmoothValid = false;
     posholdYawStickWasActive = false;
     posholdYawClampedLastStep = 0;
@@ -687,17 +703,17 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     const float savedPosholdPitchInteg = pidPitchRate.integ;
     const float savedPosholdYawInteg = pidYawRate.integ;
 
-    float rateGyroRoll = sensors->gyro.x;
-    float rateGyroPitch = -sensors->gyro.y;
-    float rateGyroYaw = sensors->gyro.z;
-    float altholdMeasOutDRoll = 0.0f;
-    float altholdMeasOutDPitch = 0.0f;
+    float rateGyroRoll = isfinite(sensors->gyro.x) ? sensors->gyro.x : 0.0f;
+    float rateGyroPitch = isfinite(sensors->gyro.y) ? (-sensors->gyro.y) : 0.0f;
+    float rateGyroYaw = isfinite(sensors->gyro.z) ? sensors->gyro.z : 0.0f;
+    float assistedMeasOutDRoll = 0.0f;
+    float assistedMeasOutDPitch = 0.0f;
     if (isAltHold) {
       float gndBx = 0.0f, gndBy = 0.0f, gndBz = 0.0f;
       altholdEstimatorGetGndGyroBias(&gndBx, &gndBy, &gndBz);
-      rateGyroRoll = (isfinite(sensors->gyro.x) ? sensors->gyro.x : 0.0f) - gndBx;
+      rateGyroRoll -= gndBx;
       rateGyroPitch = -((isfinite(sensors->gyro.y) ? sensors->gyro.y : 0.0f) - gndBy);
-      rateGyroYaw = (isfinite(sensors->gyro.z) ? sensors->gyro.z : 0.0f) - gndBz;
+      rateGyroYaw -= gndBz;
       if (!altholdGyroFilterValid || setpoint->mode.z == modeDisable ||
           posholdRuntimeIsSpinupActive()) {
         lpf2pInit(&altholdGyroDerivRollLpf, ATTITUDE_RATE, ALTHOLD_GYRO_DERIV_LPF_HZ);
@@ -712,18 +728,38 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
             -(rateGyroPitch - altholdPrevGyroPitch) / realAttDt;
         altholdPrevGyroRoll = rateGyroRoll;
         altholdPrevGyroPitch = rateGyroPitch;
-        altholdMeasOutDRoll =
+        assistedMeasOutDRoll =
             ALTHOLD_ROLL_RATE_MEAS_KD * lpf2pApply(&altholdGyroDerivRollLpf, dGyroRoll);
-        altholdMeasOutDPitch =
+        assistedMeasOutDPitch =
             ALTHOLD_PITCH_RATE_MEAS_KD * lpf2pApply(&altholdGyroDerivPitchLpf, dGyroPitch);
+      }
+    } else if (isPosHold) {
+      if (!posholdGyroFilterValid || setpoint->mode.z == modeDisable ||
+          posholdRuntimeIsSpinupActive()) {
+        lpf2pInit(&posholdGyroDerivRollLpf, ATTITUDE_RATE, POSHOLD_GYRO_DERIV_LPF_HZ);
+        lpf2pInit(&posholdGyroDerivPitchLpf, ATTITUDE_RATE, POSHOLD_GYRO_DERIV_LPF_HZ);
+        posholdPrevGyroRoll = rateGyroRoll;
+        posholdPrevGyroPitch = rateGyroPitch;
+        posholdGyroFilterValid = true;
+      } else {
+        const float dGyroRoll =
+            -(rateGyroRoll - posholdPrevGyroRoll) / realAttDt;
+        const float dGyroPitch =
+            -(rateGyroPitch - posholdPrevGyroPitch) / realAttDt;
+        posholdPrevGyroRoll = rateGyroRoll;
+        posholdPrevGyroPitch = rateGyroPitch;
+        assistedMeasOutDRoll =
+            POSHOLD_ROLL_RATE_MEAS_KD * lpf2pApply(&posholdGyroDerivRollLpf, dGyroRoll);
+        assistedMeasOutDPitch =
+            POSHOLD_PITCH_RATE_MEAS_KD * lpf2pApply(&posholdGyroDerivPitchLpf, dGyroPitch);
       }
     }
 
     attitudeControllerCorrectRatePID(rateGyroRoll, rateGyroPitch, rateGyroYaw,
                              rateDesired.roll, rateDesired.pitch, rateDesired.yaw);
-    if (isAltHold) {
-      pidRollRate.outD = altholdMeasOutDRoll;
-      pidPitchRate.outD = altholdMeasOutDPitch;
+    if (isAssisted) {
+      pidRollRate.outD = assistedMeasOutDRoll;
+      pidPitchRate.outD = assistedMeasOutDPitch;
     }
 
     const float posholdHoverThrNow =

@@ -19,6 +19,8 @@
  * deck_spi.c - Deck-API SPI communication implementation
  */
 
+#include <string.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "driver/spi_master.h"
@@ -47,6 +49,10 @@ static SemaphoreHandle_t spiMutex;
 static void spiConfigureWithSpeed(uint32_t baudRatePrescaler);
 
 static spi_device_handle_t spi;
+
+#define DECK_SPI_BUF_SIZE 64U
+DMA_ATTR static uint8_t spiTxBuf[DECK_SPI_BUF_SIZE];
+DMA_ATTR static uint8_t spiRxBuf[DECK_SPI_BUF_SIZE];
 
 void spiBegin(void)
 {
@@ -108,31 +114,43 @@ bool spiExchange(size_t length, bool is_tx, const uint8_t *data_tx, uint8_t *dat
     if (length == 0) {
         return true;    //no need to send anything
     }
+    if (length > DECK_SPI_BUF_SIZE) {
+        return false;
+    }
 
     esp_err_t ret;
 
     if (is_tx == true) {
-
+        memset(spiTxBuf, 0, length);
+        if (data_tx != NULL) {
+            memcpy(spiTxBuf, data_tx, length);
+        }
         static spi_transaction_t t;
-        memset(&t, 0, sizeof(t));					//Zero out the transaction
-        t.length = length * 8;						//Len is in bytes, transaction length is in bits.
-        t.tx_buffer = data_tx;						//Data
+        memset(&t, 0, sizeof(t));                   //Zero out the transaction
+        t.length = length * 8;                      //Len is in bytes, transaction length is in bits.
+        t.tx_buffer = spiTxBuf;                     //DMA-aligned internal SRAM buffer
         ret = spi_device_polling_transmit(spi, &t); //Transmit!
-        assert(ret == ESP_OK);						//Should have had no issues.
-        //DEBUG_PRINTD("spi send = %d",t.length);
+        assert(ret == ESP_OK);                      //Should have had no issues.
         return true;
     }
 
+    /* Full-duplex burst read: drive MOSI strictly LOW (0x00) so PMW3901 never sees
+     * MSB=1 register-write noise during 12-byte motionBurst, and use dedicated
+     * 64-byte DMA-aligned SRAM buffer (eliminating SPI_TRANS_USE_RXDATA 4-byte
+     * buffer overflow and per-poll heap_caps_aligned_alloc spinlock contention). */
+    memset(spiTxBuf, 0, length);
+    memset(spiRxBuf, 0, length);
     static spi_transaction_t r;
     memset(&r, 0, sizeof(r));
     r.length = length * 8;
-    r.flags = SPI_TRANS_USE_RXDATA;
+    r.rxlength = length * 8;
+    r.tx_buffer = spiTxBuf;
+    r.rx_buffer = spiRxBuf;
     ret = spi_device_polling_transmit(spi, &r);
     assert(ret == ESP_OK);
 
-    if (r.rxlength > 0) {
-        //DEBUG_PRINTD("rxlength = %d",r.rxlength);
-        memcpy(data_rx, r.rx_data, length);
+    if (data_rx != NULL) {
+        memcpy(data_rx, spiRxBuf, length);
     }
 
     return true;

@@ -227,7 +227,7 @@ void logInit(void)
   logReset();
 
   //Start the log task
-  STATIC_MEM_TASK_CREATE(logTask, logTask, LOG_TASK_NAME, NULL, LOG_TASK_PRI);
+  STATIC_MEM_TASK_CREATE_PINNED(logTask, logTask, LOG_TASK_NAME, NULL, LOG_TASK_PRI, 0);
 
   isInit = true;
 }

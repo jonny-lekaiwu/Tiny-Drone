@@ -294,7 +294,10 @@ float posholdControllerGetVbatScale(void)
       posholdVbatFilt = vbat;
       posholdVbatFiltInited = true;
     } else {
-      posholdVbatFilt += 0.05f * (vbat - posholdVbatFilt);
+      const poshold_phase_t phVbat = posholdRuntimeGetPhase();
+      const float vbatAlpha =
+          (phVbat == POSHOLD_PHASE_GROUND || phVbat == POSHOLD_PHASE_ESTOP) ? 0.08f : 0.015f;
+      posholdVbatFilt += vbatAlpha * (vbat - posholdVbatFilt);
     }
   }
   /* Brushed-715 motor-prop aerodynamic hover power law: T_hover(Vbat) = T_norm * (3.65V / Vbat)^1.75,

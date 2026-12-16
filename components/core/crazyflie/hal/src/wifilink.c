@@ -161,8 +161,13 @@ static void wifilinkTask(void *param)
 
 static int wifilinkReceiveCRTPPacket(CRTPPacket *p)
 {
+    static TickType_t lastLinkUpLedTick = 0;
     if (xQueueReceive(crtpPacketDelivery, p, M2T(100)) == pdTRUE) {
-        ledseqRun(&seq_linkUp);
+        const TickType_t nowTick = xTaskGetTickCount();
+        if ((nowTick - lastLinkUpLedTick) >= M2T(250)) {
+            lastLinkUpLedTick = nowTick;
+            ledseqRun(&seq_linkUp);
+        }
         return 0;
     }
 
@@ -171,8 +176,13 @@ static int wifilinkReceiveCRTPPacket(CRTPPacket *p)
 
 static int wifilinkSendPacket(CRTPPacket *p)
 {
+    static TickType_t lastLinkDownLedTick = 0;
     ASSERT(p->size <= CRTP_MAX_DATA_SIZE);
-    ledseqRun(&seq_linkDown);
+    const TickType_t nowTick = xTaskGetTickCount();
+    if ((nowTick - lastLinkDownLedTick) >= M2T(250)) {
+        lastLinkDownLedTick = nowTick;
+        ledseqRun(&seq_linkDown);
+    }
     return wifiSendData(p->size + 1, p->raw);
 }
 
@@ -194,7 +204,7 @@ void wifilinkInit()
     crtpPacketDelivery = STATIC_MEM_QUEUE_CREATE(crtpPacketDelivery);
     DEBUG_QUEUE_MONITOR_REGISTER(crtpPacketDelivery);
 
-    STATIC_MEM_TASK_CREATE(wifilinkTask, wifilinkTask, WIFILINK_TASK_NAME,NULL, WIFILINK_TASK_PRI);
+    STATIC_MEM_TASK_CREATE_PINNED(wifilinkTask, wifilinkTask, WIFILINK_TASK_NAME, NULL, WIFILINK_TASK_PRI, 0);
 
     isInit = true;
 }

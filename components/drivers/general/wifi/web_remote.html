@@ -1320,7 +1320,7 @@
       }
       clearTimeout(phRejectSaveTimer);
       clearTimeout(phTakeoffRetryTimer);
-      phSessionFilename = `tiny-drone-${formatTimestampForFile()}.csv`;
+      phSessionFilename = `tiny-drone-web-${formatTimestampForFile()}.csv`;
       phLogRows = [PH_CSV_HEADER];
       phAutoLogging = true;
       phSavedCurrentSession = false;
@@ -1350,7 +1350,7 @@
       if (phLogRows.length <= 1) return;
       phSavedCurrentSession = true;
       phAutoLogging = false;
-      const name = phSessionFilename || `tiny-drone-${formatTimestampForFile()}.csv`;
+      const name = phSessionFilename || `tiny-drone-web-${formatTimestampForFile()}.csv`;
       triggerCsvDownload(name, phLogRows.join('\n') + '\n');
     }
 
