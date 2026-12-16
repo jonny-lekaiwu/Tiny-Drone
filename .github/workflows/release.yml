@@ -1,0 +1,107 @@
+name: Publish Tiny-Drone Firmware Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v01.00.05)"
+        required: true
+        default: "v01.00.05"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v4
+
+      - name: Verify merged firmware binaries and prepare release assets
+        id: prep
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          VER="$(tr -d '[:space:]' < version.txt)"
+          if [ "v${VER}" != "${TAG}" ]; then
+            echo "::error::Tag ${TAG} does not match version.txt (${VER})"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+
+          ver = pathlib.Path("version.txt").read_text(encoding="utf-8").strip()
+          for path_str in ("flash_all.bin", "flash_all_rid.bin"):
+              p = pathlib.Path(path_str)
+              if not p.is_file():
+                  raise SystemExit(f"Missing {path_str}")
+              data = p.read_bytes()
+              if len(data) < 0x10070 or data[0] != 0xE9 or data[0x10000] != 0xE9:
+                  raise SystemExit(f"{path_str} is not a valid merged ESP32-S3 flash image")
+              magic = int.from_bytes(data[0x10020:0x10024], "little")
+              if magic != 0xABCD5432:
+                  raise SystemExit(f"{path_str} missing esp_app_desc_t magic")
+              emb_ver = data[0x10030:0x10050].split(b"\x00", 1)[0].decode("utf-8")
+              emb_proj = data[0x10050:0x10070].split(b"\x00", 1)[0].decode("utf-8")
+              if emb_ver != ver:
+                  raise SystemExit(f"{path_str} embedded version {emb_ver!r} != {ver!r}")
+              print(f"Verified {path_str}: project={emb_proj} version={emb_ver} size={len(data)} sha256={hashlib.sha256(data).hexdigest()}")
+          PY
+
+          MAIN_ASSET="Tiny-Drone-${VER}-main-flash_all.bin"
+          RID_ASSET="Tiny-Drone-${VER}-rid-flash_all.bin"
+          cp flash_all.bin "${MAIN_ASSET}"
+          cp flash_all_rid.bin "${RID_ASSET}"
+          MAIN_SHA="$(sha256sum "${MAIN_ASSET}" | awk '{print $1}')"
+          RID_SHA="$(sha256sum "${RID_ASSET}" | awk '{print $1}')"
+
+          cat > release_notes.md <<EOF
+          本次更新统一了手机 App 与网页遥控端的双核实时飞控表现，进一步提升了定点悬停稳定性与装机排障体验：
+
+          - **双核实时隔离与 SPI 对齐缓冲**：重构光流 \`deck_spi\` 为 64 字节 \`DMA_ATTR\` 对齐静态缓冲（突发读期间固定 \`MOSI=0x00\`），并将 UDP/CRTP 通信与辅助任务全部绑定至 Core 0，使 Core 1 独占运行飞控与传感器闭环，彻底屏蔽手机 App 与网页端控制差异，同时保持 480×272 宽屏图传满帧流畅。
+          - **定点悬停微摆抑制与抗干扰优化**：校准底部 PMW3901 光流旋转角速度抵消系数（\`1.20x\`），保持亚像素 \`0x30\` 间隔的光流与陀螺零相位差同步低通连续性；将定点模式横滚/俯仰角速度内环升级为 42 Hz 二阶纯陀螺角加速度阻尼，优化水平速度/位置环相位裕度，消除单帧光流跳变冲击与 \`1.2 Hz\` 悬停微摆。
+          - **全模式电机体检与偏航定位提示**：定点、定高、自稳模式均支持地面一键单电机轮流测振体检，增加起飞高频抖动与机头偏转的异常电机/桨叶调整轻提示；内置网页导出日志统一命名为 \`tiny-drone-web-时间戳.csv\` 以便与 App 日志区分。
+
+          两份附件均为完整合并烧录包（含启动程序、分区表、OTA 数据与应用固件），烧录地址均为 \`0x0\`：
+
+          - \`${MAIN_ASSET}\`（无 RID 版）：默认关闭 RID 广播、USB 激活和未激活电机锁，适合室内组装与调试。
+            - SHA-256: \`${MAIN_SHA}\`
+          - \`${RID_ASSET}\`（RID 激活版）：默认开启 RID 广播、USB 激活和未激活电机锁，保留 eFuse 产品序列号。
+            - SHA-256: \`${RID_SHA}\`
+          EOF
+          sed -i 's/^          //' release_notes.md
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "main_asset=${MAIN_ASSET}" >> "$GITHUB_OUTPUT"
+          echo "rid_asset=${RID_ASSET}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.prep.outputs.tag }}"
+          VER="${{ steps.prep.outputs.ver }}"
+          MAIN_ASSET="${{ steps.prep.outputs.main_asset }}"
+          RID_ASSET="${{ steps.prep.outputs.rid_asset }}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "Tiny-Drone 固件 ${VER}" --notes-file release_notes.md
+            gh release upload "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" --clobber
+          else
+            gh release create "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" \
+              --title "Tiny-Drone 固件 ${VER}" \
+              --notes-file release_notes.md
+          fi
