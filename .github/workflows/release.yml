@@ -95,12 +95,11 @@ jobs:
           MAIN_ASSET="${{ steps.prep.outputs.main_asset }}"
           RID_ASSET="${{ steps.prep.outputs.rid_asset }}"
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --draft=false --latest --title "Tiny-Drone 固件 ${VER}" --notes-file release_notes.md
-            gh release upload "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" --clobber
-          else
-            gh release create "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" \
-              --latest \
-              --title "Tiny-Drone 固件 ${VER}" \
-              --notes-file release_notes.md
-          fi
+          for rel_id in $(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\" or .name == \"Tiny-Drone 固件 ${VER}\") | .id"); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rel_id}"
+          done
+          gh release create "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" \
+            --verify-tag \
+            --latest \
+            --title "Tiny-Drone 固件 ${VER}" \
+            --notes-file release_notes.md
