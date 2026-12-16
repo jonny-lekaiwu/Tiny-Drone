@@ -19,14 +19,14 @@
 #include "usec_time.h"
 
 #define ATTITUDE_UPDATE_DT    (float)(1.0f/ATTITUDE_RATE)
-#define POSHOLD_UNIFIED_ROLL_KP       5.10f
-#define POSHOLD_UNIFIED_PITCH_KP      5.25f
+#define POSHOLD_UNIFIED_ROLL_KP       5.55f
+#define POSHOLD_UNIFIED_PITCH_KP      5.70f
 #define POSHOLD_ROLL_RATE_KP          138.0f
 #define POSHOLD_ROLL_RATE_KI          560.0f
-#define POSHOLD_ROLL_RATE_MEAS_KD     2.55f
+#define POSHOLD_ROLL_RATE_MEAS_KD     2.60f
 #define POSHOLD_PITCH_RATE_KP         162.0f
 #define POSHOLD_PITCH_RATE_KI         660.0f
-#define POSHOLD_PITCH_RATE_MEAS_KD    2.95f
+#define POSHOLD_PITCH_RATE_MEAS_KD    3.00f
 #define POSHOLD_GYRO_DERIV_LPF_HZ     42.0f
 #define POSHOLD_YAW_KP                2.80f
 #define POSHOLD_YAW_RATE_KP           250.0f

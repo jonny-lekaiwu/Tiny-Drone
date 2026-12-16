@@ -271,7 +271,8 @@ static bool posholdFlatOnGround = true;
 #define POSHOLD_GYRO_GND_QUIET_DPS    3.5f
 #define POSHOLD_GYRO_GND_TAU_S        0.50f
 #define POSHOLD_GYRO_BIAS_KB          0.15f
-#define POSHOLD_FLOW_MATCHED_TAU_S    0.0085f
+#define POSHOLD_FLOW_OMEGA_FACTOR     1.20f
+#define POSHOLD_FLOW_MATCHED_TAU_S    0.0110f
 #define POSHOLD_HOVER_ACC_BIAS_MAX    0.70f
 /* Wide sanity guard only (never clips asymmetric vibration waveforms <= 0.01 rad,
  * preserving 100% linear zero-sum cancellation against AC vibration rectification). */
@@ -1023,16 +1024,18 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
         const float hPx = kPx * (r22Flow / zFlow);
         const float omegaxRad = winGyroDegS.x * DEG_TO_RAD;
         const float omegayRad = winGyroDegS.y * DEG_TO_RAD;
-        const float predPxX = kPx * ((coreData.S[KC_STATE_PX] * r22Flow / zFlow) - omegayRad);
-        const float predPxY = kPx * ((coreData.S[KC_STATE_PY] * r22Flow / zFlow) + omegaxRad);
+        const float predPxX = kPx * ((coreData.S[KC_STATE_PX] * r22Flow / zFlow) -
+                                     POSHOLD_FLOW_OMEGA_FACTOR * omegayRad);
+        const float predPxY = kPx * ((coreData.S[KC_STATE_PY] * r22Flow / zFlow) +
+                                     POSHOLD_FLOW_OMEGA_FACTOR * omegaxRad);
         const float innovPxX = flow.dpixelx - predPxX;
         const float innovPxY = flow.dpixely - predPxY;
         const float velPriorStdX =
             fmaxf(sqrtf(fmaxf(coreData.P[KC_STATE_PX][KC_STATE_PX], 0.0f)), minVelPriorStd);
         const float velPriorStdY =
             fmaxf(sqrtf(fmaxf(coreData.P[KC_STATE_PY][KC_STATE_PY], 0.0f)), minVelPriorStd);
-        const float rotPxX = 0.20f * fabsf(kPx * omegayRad);
-        const float rotPxY = 0.20f * fabsf(kPx * omegaxRad);
+        const float rotPxX = 0.16f * fabsf(kPx * POSHOLD_FLOW_OMEGA_FACTOR * omegayRad);
+        const float rotPxY = 0.16f * fabsf(kPx * POSHOLD_FLOW_OMEGA_FACTOR * omegaxRad);
         const float sigmaInnovX = sqrtf(flow.stdDevX * flow.stdDevX + rotPxX * rotPxX +
                                         (hPx * velPriorStdX) * (hPx * velPriorStdX));
         const float sigmaInnovY = sqrtf(flow.stdDevY * flow.stdDevY + rotPxY * rotPxY +
@@ -1133,7 +1136,10 @@ static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick) {
       posholdPrevFlowWinValid = true;
       posholdFlowWinGyroSum = (Axis3f){.axis = {0}};
       posholdFlowWinGyroCount = 0U;
-      posholdFlowRateFilterValid = false;
+      if (lastFlowUpdateTick == 0U ||
+          ((uint32_t)(xTaskGetTickCount() - lastFlowUpdateTick) > (uint32_t)M2T(65))) {
+        posholdFlowRateFilterValid = false;
+      }
     }
     xSemaphoreGive(dataMutex);
   }

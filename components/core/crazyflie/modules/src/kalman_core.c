@@ -513,7 +513,10 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   }
 
   // ~~~ X velocity prediction and update ~~~
-  float omegaFactor = cf2Flow ? 1.0f : 1.25f;
+  /* Empirical PMW3901 rotational scale (1.20x * 440.3 = 528.3 counts/rad, matching measured
+   * 532 counts/rad in 102606/102623 hover DFT including deck CG lever-arm offset): prevents
+   * uncompensated pitch/roll angular rate from leaking into est_vx/vy and driving 1.2 Hz wobble. */
+  float omegaFactor = cf2Flow ? 1.20f : 1.25f;
   float hx[KC_STATE_DIM] = {0};
   xtensa_matrix_instance_f32 Hx = {1, KC_STATE_DIM, hx};
   predictedNX = (flow->dt * Npix / thetapix ) * ((dx_g * this->R[2][2] / z_g) - omegaFactor * omegay_b);
@@ -527,7 +530,7 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   if (cf2Flow) {
     /* Physical angular-rate uncertainty on optical-flow body-rate subtraction:
      * decouples high-rate pitch oscillations from injecting fake 5 Hz VX residuals. */
-    const float rotStdX = 0.20f * fabsf((flow->dt * Npix / thetapix) * omegay_b);
+    const float rotStdX = 0.16f * fabsf((flow->dt * Npix / thetapix) * omegaFactor * omegay_b);
     stdX = sqrtf(stdX * stdX + rotStdX * rotStdX);
     const float errX = measuredNX - predictedNX;
     const float hphrX =
@@ -559,7 +562,7 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
 
   float stdY = flow->stdDevY * flowRes;
   if (cf2Flow) {
-    const float rotStdY = 0.20f * fabsf((flow->dt * Npix / thetapix) * omegax_b);
+    const float rotStdY = 0.16f * fabsf((flow->dt * Npix / thetapix) * omegaFactor * omegax_b);
     stdY = sqrtf(stdY * stdY + rotStdY * rotStdY);
     const float errY = measuredNY - predictedNY;
     const float hphrY =

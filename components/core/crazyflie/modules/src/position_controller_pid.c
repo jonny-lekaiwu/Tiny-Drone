@@ -141,9 +141,9 @@ static float posholdTrimRollDeg = 0.0f;
 static float posholdLandingCeiling = 0.0f;
 static bool posholdGainsActive = false;
 
-#define POSHOLD_VEL_LPF_HZ       11.0f
-#define POSHOLD_VEL_DERIV_LPF_HZ 5.0f
-#define POSHOLD_VEL_MEAS_KD      1.02f
+#define POSHOLD_VEL_LPF_HZ       14.0f
+#define POSHOLD_VEL_DERIV_LPF_HZ 6.5f
+#define POSHOLD_VEL_MEAS_KD      1.12f
 #define POSHOLD_RP_LIMIT_DEG     12.0f
 #define POSHOLD_TAKEOFF_RAMP_STEPS 16U
 #define POSHOLD_SPOOL_DOWN_RATE_PER_S    50000.0f
@@ -157,7 +157,7 @@ static bool posholdGainsActive = false;
 #define POSHOLD_VBAT_NOMINAL_V           3.65f
 #define POSHOLD_VBAT_THRUST_EXP          1.75f
 #define POSHOLD_DOB_MATCH_TAU_S          0.110f
-#define POSHOLD_DOB_TAU_HOLD_S           0.85f
+#define POSHOLD_DOB_TAU_HOLD_S           1.35f
 #define POSHOLD_DOB_TAU_MOVE_S           1.80f
 #define POSHOLD_DOB_TAU_TAKEOFF_S        0.42f
 #define POSHOLD_DOB_TRIM_MAX_DEG         3.5f
@@ -445,15 +445,15 @@ void positionController(float* thrust, attitude_t *attitude, setpoint_t *setpoin
     if (posholdLandingActive && state->position.z < 0.15f) {
       outerPosScale = constrain((state->position.z - 0.06f) / 0.09f, 0.0f, 1.0f);
     }
-    this.pidX.pid.kp = 1.35f * outerPosScale;
+    this.pidX.pid.kp = 1.15f * outerPosScale;
     this.pidX.pid.ki = 0.0f;
-    this.pidY.pid.kp = 1.35f * outerPosScale;
+    this.pidY.pid.kp = 1.15f * outerPosScale;
     this.pidY.pid.ki = 0.0f;
-    this.pidVX.pid.kp = 16.2f;
+    this.pidVX.pid.kp = 14.0f;
     this.pidVX.pid.ki = 0.35f;
     this.pidVX.pid.kd = 0.0f;
     this.pidVX.pid.iLimit = 1.4f;
-    this.pidVY.pid.kp = 16.2f;
+    this.pidVY.pid.kp = 14.0f;
     this.pidVY.pid.ki = 0.35f;
     this.pidVY.pid.kd = 0.0f;
     this.pidVY.pid.iLimit = 1.4f;
