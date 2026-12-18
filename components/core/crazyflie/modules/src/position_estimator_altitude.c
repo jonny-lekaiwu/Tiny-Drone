@@ -61,12 +61,20 @@
 
 #define TOF_CONFIDENCE_STDDEV_SCALE    0.12f
 #define TOF_HIGH_CONFIDENCE_THRESHOLD  0.55f
-#define KALMAN_ACCEL_NOISE             1.35f
-#define KALMAN_ACCEL_BIAS_NOISE        0.015f
-#define KALMAN_ACCEL_BIAS_MAX          0.35f   /* +-0.036 g max vertical acc bias */
-#define KALMAN_BARO_MIN_VARIANCE       0.0144f /* (0.12 m)^2 */
-#define KALMAN_TOF_MIN_VARIANCE        0.0003f /* (0.017 m)^2 */
-#define KALMAN_HUBER_SIGMA             3.5f
+/* Continuous-time white-noise accel PSD [(m/s^2)^2 / Hz]: keeps Kalman gains invariant
+ * across actual stabilizer loop rates (235 Hz .. 500 Hz) while giving Baro-only gains
+ * matching proven main (~0.21/0.39) and ToF gains matching POSHOLD EKF (~0.65/4.3). */
+#define KALMAN_ACCEL_PSD               0.06f
+#define KALMAN_ACCEL_BIAS_NOISE        0.04f
+#define KALMAN_ACCEL_BIAS_MAX          1.20f   /* +-0.122 g max vertical acc bias */
+#define KALMAN_BARO_MIN_VARIANCE       0.0225f /* (0.15 m)^2, matches proven main */
+#define KALMAN_TOF_MIN_VARIANCE        0.0001f /* (0.010 m)^2, matches POSHOLD EKF */
+#define KALMAN_TOF_HUBER_SIGMA         5.0f
+#define KALMAN_TOF_HUBER_GATE_MIN      0.35f
+#define KALMAN_TOF_HUBER_WEIGHT_MIN    0.25f
+#define KALMAN_BARO_HUBER_SIGMA        3.5f
+#define KALMAN_BARO_HUBER_GATE_MIN     0.45f
+#define KALMAN_BARO_HUBER_WEIGHT_MIN   0.10f
 
 enum {
   FUSION_MODE_BARO_ONLY     = 0,
@@ -129,6 +137,7 @@ typedef struct {
   uint8_t fusionMode;
   uint32_t baroReferenceSamples;
   uint32_t lastTofTimestamp;
+  uint32_t lastBaroSampleTick;
   uint32_t lastBaroCorrectionTick;
   uint32_t lastTofCorrectionTick;
   uint32_t groundMotorsOffSinceTick;
@@ -324,13 +333,15 @@ static void kalmanPredict(float acceleration, float dt)
     }
   }
 
-  const float accelVariance = KALMAN_ACCEL_NOISE * KALMAN_ACCEL_NOISE;
-  const float g[3] = {0.5f * dt2, dt, 0.0f};
-  for (int i = 0; i < 3; i++) {
-    for (int j = 0; j < 3; j++) {
-      predicted[i][j] += g[i] * g[j] * accelVariance;
-    }
-  }
+  /* Loop-rate-invariant continuous-time white-noise process covariance Q:
+   * Q_zz = Sa*dt^3/3, Q_zvz = Sa*dt^2/2, Q_vzvz = Sa*dt */
+  const float q00 = KALMAN_ACCEL_PSD * (dt2 * dt) * (1.0f / 3.0f);
+  const float q01 = KALMAN_ACCEL_PSD * dt2 * 0.5f;
+  const float q11 = KALMAN_ACCEL_PSD * dt;
+  predicted[0][0] += q00;
+  predicted[0][1] += q01;
+  predicted[1][0] += q01;
+  predicted[1][1] += q11;
   if (!(robust.hasTof && !robust.hasBaro && robust.tofRangeExceeded)) {
     predicted[2][2] += KALMAN_ACCEL_BIAS_NOISE * KALMAN_ACCEL_BIAS_NOISE * dt;
   }
@@ -344,6 +355,8 @@ static void kalmanPredict(float acceleration, float dt)
 
 static bool kalmanCorrectAltitude(float measurement, float variance,
                                   bool allowBiasUpdate, float vzGainScale,
+                                  float huberSigma, float huberGateMin,
+                                  float huberWeightMin,
                                   float *innovationOut)
 {
   if (!isfinite(measurement) || !isfinite(variance) || variance <= 0.0f) {
@@ -364,14 +377,14 @@ static bool kalmanCorrectAltitude(float measurement, float variance,
    * bounds single-sample innovation magnitude to +-gate (weight = gate/|innov|,
    * never redescending 1/innov^2!) so step disturbances don't kick velocity while
    * large true altitude excursions always converge monotonically without lockout. */
-  const float gate = fmaxf(KALMAN_HUBER_SIGMA * sqrtf(innovationVariance), 0.18f);
+  const float gate = fmaxf(huberSigma * sqrtf(innovationVariance), huberGateMin);
   float huberWeight = 1.0f;
   if (fabsf(innovation) > gate) {
     robust.rejectedMeasurements++;
     huberWeight = gate / fabsf(innovation);
   }
 
-  const float rEff = effVariance / fmaxf(huberWeight, 0.05f);
+  const float rEff = effVariance / fmaxf(huberWeight, huberWeightMin);
   const float sEff = robust.covariance[0][0] + rEff;
   const float gain[3] = {
     robust.covariance[0][0] / sEff,
@@ -491,7 +504,8 @@ static void positionEstimateInternal(state_t* estimate, const sensorData_t* sens
                            sensorData->baro.pressure < 1200.0f;
     const bool baroNew = baroValid &&
                          (sensorData->baro.asl != robust.lastBaroAsl ||
-                          (now - robust.lastBaroCorrectionTick) >= M2T(40));
+                          robust.lastBaroSampleTick == 0U ||
+                          (now - robust.lastBaroSampleTick) >= M2T(160));
 
     const bool quietSettledGround =
         robust.onGroundMotorsOff &&
@@ -499,6 +513,7 @@ static void positionEstimateInternal(state_t* estimate, const sensorData_t* sens
 
     if (baroNew) {
       robust.lastBaroAsl = sensorData->baro.asl;
+      robust.lastBaroSampleTick = now;
       if (!robust.baroReferenceValid) {
         updateBaroReference(sensorData->baro.asl);
         if (robust.baroReferenceValid && tofFresh) {
@@ -597,7 +612,7 @@ static void positionEstimateInternal(state_t* estimate, const sensorData_t* sens
       if (tofFresh && tofMeasurement->timestamp != robust.lastTofTimestamp) {
         robust.lastTofCorrectionTick = now;
         robust.lastTofTimestamp = tofMeasurement->timestamp;
-        const float baseStd = fmaxf(tofMeasurement->stdDev, 0.016f) /
+        const float baseStd = fmaxf(tofMeasurement->stdDev, 0.010f) /
                               fmaxf(tiltCosine, 0.60f);
         float effTofStd = baseStd;
         if (robust.hasBaro && robust.baroReferenceValid) {
@@ -610,6 +625,8 @@ static void positionEstimateInternal(state_t* estimate, const sensorData_t* sens
         }
         const float tofVariance = fmaxf(effTofStd * effTofStd, KALMAN_TOF_MIN_VARIANCE);
         kalmanCorrectAltitude(robust.correctedTof, tofVariance, true, 1.0f,
+                              KALMAN_TOF_HUBER_SIGMA, KALMAN_TOF_HUBER_GATE_MIN,
+                              KALMAN_TOF_HUBER_WEIGHT_MIN,
                               &robust.tofInnovation);
         robust.tofActiveNow = (robust.correctedTof < TOF_HANDOFF_TOP_M);
       }
@@ -649,9 +666,9 @@ static void positionEstimateInternal(state_t* estimate, const sensorData_t* sens
         }
 
         const float baseBaroStd =
-            fmaxf(sqrtf(fmaxf(robust.baroReferenceVariance, 0.0f)), 0.12f);
+            fmaxf(sqrtf(fmaxf(robust.baroReferenceVariance, 0.0f)), 0.15f);
         float effBaroStd = baseBaroStd;
-        bool allowBaroBiasUpdate = true;
+        bool allowBaroBiasUpdate = !robust.onGroundMotorsOff;
 
         const bool inPropwashCushion =
             !robust.onGroundMotorsOff &&
@@ -665,22 +682,24 @@ static void positionEstimateInternal(state_t* estimate, const sensorData_t* sens
           } else {
             /* Low weight below 1.15m (4.2x std), smooth blend to 1.0x std at >=1.95m. */
             effBaroStd = baseBaroStd * (4.2f - 3.2f * wBaroDomain);
-            allowBaroBiasUpdate = (wBaroDomain > 0.35f);
+            allowBaroBiasUpdate = (!robust.onGroundMotorsOff && wBaroDomain > 0.35f);
           }
         } else if (!robust.hasTof) {
           if (posholdRuntimeIsLandingProtectionActive()) {
             /* Single-Baro landing ground-effect guard: descending into a floor or raised
              * table builds a high-pressure cushion (false negative baro dZ/dt); downweight
-             * baro so 500 Hz gravity-compensated IMU accWZ measures true inertial Vz stall. */
-            effBaroStd = 0.58f;
-            allowBaroBiasUpdate = false;
-          } else if (inPropwashCushion) {
-            /* Single-Baro near-ground propwash dome guard: rely primarily on 500 Hz
-             * gravity-compensated IMU integration across the 0..32cm ground cushion. */
+             * baro so gravity-compensated IMU accWZ measures true inertial Vz stall. */
             effBaroStd = 0.45f;
             allowBaroBiasUpdate = false;
-          } else if (robust.z < 0.45f || (now - robust.flightStartTick) < M2T(1200)) {
-            allowBaroBiasUpdate = false;
+          } else if (!robust.onGroundMotorsOff) {
+            /* Smoothly taper near-ground propwash cushion (0.05..0.30m / 200..650ms)
+             * with no abrupt stdDev cliff that can kick estimated z/vz during climbout. */
+            const float zCushion = 1.0f - smoothstep01(0.05f, 0.30f, fmaxf(0.0f, robust.z));
+            const uint32_t flightMs = T2M(now - robust.flightStartTick);
+            const float tCushion = 1.0f - smoothstep01(200.0f, 650.0f, (float)flightMs);
+            const float cushionFrac = fmaxf(zCushion, tCushion);
+            effBaroStd = baseBaroStd * (1.0f + 0.9f * cushionFrac);
+            allowBaroBiasUpdate = (flightMs >= 600U && robust.z >= 0.18f);
           }
         }
 
@@ -694,16 +713,19 @@ static void positionEstimateInternal(state_t* estimate, const sensorData_t* sens
         const float baroVariance =
             fmaxf(effBaroStd * effBaroStd, KALMAN_BARO_MIN_VARIANCE);
         kalmanCorrectAltitude(rawBaroRel, baroVariance, allowBaroBiasUpdate, baroVzScale,
+                              KALMAN_BARO_HUBER_SIGMA, KALMAN_BARO_HUBER_GATE_MIN,
+                              KALMAN_BARO_HUBER_WEIGHT_MIN,
                               &robust.baroInnovation);
       }
 
       if (quietSettledGround) {
-        /* Decay residual vertical accBias on quiet motor-off ground while sensfusion6
-         * tracks stationary baseZacc directly. */
-        robust.accBias *= 0.96f;
+        /* Decay residual vertical accBias on quiet motor-off ground at a rate-invariant
+         * time constant while sensfusion6 tracks stationary baseZacc directly. */
+        const float safeDt = clampf(dt, 0.002f, 0.05f);
+        robust.accBias *= (1.0f - clampf(2.0f * safeDt, 0.0f, 0.20f));
         if (!robust.hasTof) {
-          robust.z *= 0.92f;
-          robust.vz *= 0.80f;
+          robust.z *= (1.0f - clampf(4.0f * safeDt, 0.0f, 0.25f));
+          robust.vz *= (1.0f - clampf(10.0f * safeDt, 0.0f, 0.35f));
           if (fabsf(robust.z) < 0.002f) robust.z = 0.0f;
           if (fabsf(robust.vz) < 0.002f) robust.vz = 0.0f;
         }

@@ -329,25 +329,37 @@ static void posholdPdcaResetCandidate(void)
 
 static volatile bool altholdSessionTrimSeeded = false;
 
+static float shapeStabilizeTiltDeg(float rawDeg)
+{
+  if (!isfinite(rawDeg)) {
+    return 0.0f;
+  }
+  const float mag = fabsf(rawDeg);
+  if (mag <= 0.35f) {
+    return 0.0f;
+  }
+  const float sign = (rawDeg >= 0.0f) ? 1.0f : -1.0f;
+  const float u = constrain((mag - 0.35f) / (15.0f - 0.35f), 0.0f, 1.0f);
+  /* Gentle indoor expo matching ALTHOLD/POSHOLD:
+   * 25% stick -> ~1.3 deg, 50% -> ~3.4 deg, 75% -> ~6.1 deg, 100% -> 9.5 deg. */
+  float outDeg = (0.45f * u + 0.55f * u * u) * 9.5f;
+  if (mag > 15.0f) {
+    outDeg += constrain((mag - 15.0f) * 0.25f, 0.0f, 3.0f);
+  }
+  return sign * outDeg;
+}
+
 static void altholdPlanBeforeTakeoff(void)
 {
-  /* Dedicated ALTHOLD_MODE structural baseline derived from 141312.csv (36s Single-Baro hover:
-   * Tnorm~36800, cmdR~+2950, cmdP~-6650, cmdY~+9600) and deck flights, strictly isolated from
-   * POSHOLD_MODE's PDCA NVS records. Preserves refined in-session hover trim across landings. */
+  /* Neutral cold-boot baseline for ALTHOLD_MODE (Baro-only, ToF-only, and Baro+ToF),
+   * strictly isolated from POSHOLD_MODE's PDCA NVS records. Starts with zero hardcoded
+   * torque offsets so different hardware units never receive an opposite-sign takeoff kick,
+   * while preserving refined in-session hover trim across subsequent landings. */
   if (altholdSessionTrimSeeded) {
     return;
   }
-  const float torqueScale = constrain(posholdControllerGetVbatScale() / 1.04f, 0.82f, 1.24f);
-  const bool bareBaroBoard =
-      (positionEstimatorAltitudeGetSensorConfig() == ALT_SENSOR_CFG_BARO_ONLY);
-  const float hoverNorm = bareBaroBoard ? 36600.0f : 35800.0f;
-  const float baseRollTorque = bareBaroBoard ? 2950.0f : 3400.0f;
-  const float basePitchTorque = bareBaroBoard ? -6650.0f : -7600.0f;
-  const float baseYawTorque = bareBaroBoard ? 9200.0f : 8600.0f;
-  altholdControllerSetHoverNorm(hoverNorm);
-  altholdAttitudeSetHoverTorqueTrim(torqueScale * baseRollTorque,
-                                    torqueScale * basePitchTorque,
-                                    torqueScale * baseYawTorque);
+  altholdControllerSetHoverNorm(34500.0f);
+  altholdAttitudeSetHoverTorqueTrim(0.0f, 0.0f, 0.0f);
   altholdSessionTrimSeeded = true;
 }
 
@@ -1085,6 +1097,21 @@ bool posholdRuntimeRequestCommand(poshold_cmd_t cmd)
       return false;
     }
   }
+  if ((cmd == POSHOLD_CMD_ARM_IDLE || cmd == POSHOLD_CMD_TAKEOFF) &&
+      !sensorsAreCalibrated()) {
+    const uint32_t nowMs = T2M(xTaskGetTickCount());
+    const float vbatNow = pmGetBatteryVoltage();
+    portENTER_CRITICAL(&posholdMux);
+    posholdCtx.reason = POSHOLD_REASON_IMU_NOT_CALIBRATED;
+    posholdPendingCmd = POSHOLD_CMD_NONE;
+    posholdLatestSample.uptimeMs = nowMs;
+    posholdLatestSample.flightMode = (uint8_t)flight_mode;
+    posholdLatestSample.phase = (uint8_t)POSHOLD_PHASE_GROUND;
+    posholdLatestSample.reason = (uint8_t)POSHOLD_REASON_IMU_NOT_CALIBRATED;
+    posholdLatestSample.batteryV = vbatNow;
+    portEXIT_CRITICAL(&posholdMux);
+    return true;
+  }
   portENTER_CRITICAL(&posholdMux);
   if (cmd == POSHOLD_CMD_ESTOP || posholdPendingCmd != POSHOLD_CMD_ESTOP) {
     posholdPendingCmd = cmd;
@@ -1234,8 +1261,22 @@ void posholdRuntimeGetLatestSample(poshold_log_sample_t *out)
   if (!out) {
     return;
   }
+  const bool imuCalib = sensorsAreCalibrated();
+  const uint32_t nowMs = T2M(xTaskGetTickCount());
+  const float vbatNow = pmGetBatteryVoltage();
   portENTER_CRITICAL(&posholdMux);
+  if (imuCalib && posholdLatestSample.reason == (uint8_t)POSHOLD_REASON_IMU_NOT_CALIBRATED) {
+    posholdLatestSample.reason = (uint8_t)POSHOLD_REASON_NONE;
+    if (posholdCtx.reason == POSHOLD_REASON_IMU_NOT_CALIBRATED) {
+      posholdCtx.reason = POSHOLD_REASON_NONE;
+    }
+  }
   *out = posholdLatestSample;
+  if (!imuCalib) {
+    out->uptimeMs = nowMs;
+    out->flightMode = (uint8_t)flight_mode;
+    out->batteryV = vbatNow;
+  }
   portEXIT_CRITICAL(&posholdMux);
 }
 
@@ -2309,7 +2350,7 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
     } else {
       setpoint->mode.roll = modeAbs;
       setpoint->attitudeRate.roll = 0;
-      setpoint->attitude.roll = values->roll;
+      setpoint->attitude.roll = shapeStabilizeTiltDeg(values->roll);
     }
 
     if (stabilizationModePitch == RATE) {
@@ -2319,7 +2360,7 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
     } else {
       setpoint->mode.pitch = modeAbs;
       setpoint->attitudeRate.pitch = 0;
-      setpoint->attitude.pitch = values->pitch;
+      setpoint->attitude.pitch = shapeStabilizeTiltDeg(values->pitch);
     }
 
     setpoint->velocity.x = 0;

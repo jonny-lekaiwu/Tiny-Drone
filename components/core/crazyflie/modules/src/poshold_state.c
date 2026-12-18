@@ -68,14 +68,17 @@
 #define POSHOLD_SPOOL_DOWN_TOF_M          0.035f
 #define POSHOLD_SPOOL_DOWN_RAW_MM         35
 #define POSHOLD_TOUCHDOWN_VZ_MIN_MS       (-0.24f)
-#define POSHOLD_XY_VEL_MAX_MS             0.60f
-#define POSHOLD_XY_ACCEL_MAX_MS2          1.40f
+#define POSHOLD_XY_VEL_MAX_MS             0.42f
+#define POSHOLD_XY_ACCEL_MAX_MS2          1.00f
 #define POSHOLD_XY_BRAKE_ACCEL_MS2        1.70f
 #define POSHOLD_XY_REF_LEASH_M            0.18f
 #define POSHOLD_HOVER_STICK_RAMP_S        0.35f
 
 #define POSHOLD_Z_DEADZONE                0.10f
-#define POSHOLD_XY_DEADZONE               0.08f
+#define POSHOLD_XY_DEADZONE               0.10f
+#define ALTHOLD_STICK_INPUT_MAX_DEG       15.0f
+#define ALTHOLD_STICK_OUTPUT_MAX_DEG      8.5f
+#define ALTHOLD_STICK_DEADZONE_DEG        0.35f
 #define POSHOLD_YAW_DEADZONE_DPS          9.0f
 #define POSHOLD_YAW_CROSS_AXIS_DZ_DPS     18.0f
 #define POSHOLD_YAW_RATE_MAX_DPS          90.0f
@@ -110,6 +113,24 @@ static float clampf(float v, float lo, float hi)
   if (v < lo) return lo;
   if (v > hi) return hi;
   return v;
+}
+
+static float shapeAltHoldTiltDeg(float rawDeg)
+{
+  if (!isfinite(rawDeg)) {
+    return 0.0f;
+  }
+  const float mag = fabsf(rawDeg);
+  if (mag <= ALTHOLD_STICK_DEADZONE_DEG) {
+    return 0.0f;
+  }
+  const float sign = (rawDeg >= 0.0f) ? 1.0f : -1.0f;
+  const float u = clampf((mag - ALTHOLD_STICK_DEADZONE_DEG) /
+                             (ALTHOLD_STICK_INPUT_MAX_DEG - ALTHOLD_STICK_DEADZONE_DEG),
+                         0.0f, 1.0f);
+  /* Gentle indoor expo for ALTHOLD (no optical-flow braking):
+   * 25% stick -> ~1.1 deg, 50% -> ~3.0 deg, 75% -> ~5.4 deg, 100% -> 8.5 deg. */
+  return sign * (0.45f * u + 0.55f * u * u) * ALTHOLD_STICK_OUTPUT_MAX_DEG;
 }
 
 static void zeroSetpoint(setpoint_t *setpoint)
@@ -380,9 +401,11 @@ void posholdStateStep(poshold_state_t *ctx,
   float bodyVxNorm = linkStabilize ? 0.0f : clampf(input->bodyVxNorm, -1.0f, 1.0f);
   float bodyVyNorm = linkStabilize ? 0.0f : clampf(input->bodyVyNorm, -1.0f, 1.0f);
   float rollDegCmd = linkStabilize ? 0.0f :
-      (isfinite(input->rollDegCmd) ? clampf(input->rollDegCmd, -15.0f, 15.0f) : 0.0f);
+      (isAltHold ? shapeAltHoldTiltDeg(input->rollDegCmd)
+                 : (isfinite(input->rollDegCmd) ? clampf(input->rollDegCmd, -15.0f, 15.0f) : 0.0f));
   float pitchDegCmd = linkStabilize ? 0.0f :
-      (isfinite(input->pitchDegCmd) ? clampf(input->pitchDegCmd, -15.0f, 15.0f) : 0.0f);
+      (isAltHold ? shapeAltHoldTiltDeg(input->pitchDegCmd)
+                 : (isfinite(input->pitchDegCmd) ? clampf(input->pitchDegCmd, -15.0f, 15.0f) : 0.0f));
   float yawRateDegS = 0.0f;
   if (ctx->phase == POSHOLD_PHASE_HOVER && !linkStabilize && isfinite(input->yawRateDegS)) {
     const float rawYaw = clampf(input->yawRateDegS, -POSHOLD_YAW_RATE_MAX_DPS, POSHOLD_YAW_RATE_MAX_DPS);
@@ -1058,15 +1081,19 @@ void posholdStateStep(poshold_state_t *ctx,
         float desVyBody = 0.0f;
         if (fabsf(bodyVxNorm) > POSHOLD_XY_DEADZONE) {
           const float sx = (bodyVxNorm >= 0.0f) ? 1.0f : -1.0f;
-          desVxBody = sx * ((fabsf(bodyVxNorm) - POSHOLD_XY_DEADZONE) /
-                            (1.0f - POSHOLD_XY_DEADZONE)) *
-                      POSHOLD_XY_VEL_MAX_MS * ctx->hoverEntryStickRamp;
+          const float ux = clampf((fabsf(bodyVxNorm) - POSHOLD_XY_DEADZONE) /
+                                      (1.0f - POSHOLD_XY_DEADZONE),
+                                  0.0f, 1.0f);
+          const float expoX = 0.45f * ux + 0.55f * ux * ux;
+          desVxBody = sx * expoX * POSHOLD_XY_VEL_MAX_MS * ctx->hoverEntryStickRamp;
         }
         if (fabsf(bodyVyNorm) > POSHOLD_XY_DEADZONE) {
           const float sy = (bodyVyNorm >= 0.0f) ? 1.0f : -1.0f;
-          desVyBody = sy * ((fabsf(bodyVyNorm) - POSHOLD_XY_DEADZONE) /
-                            (1.0f - POSHOLD_XY_DEADZONE)) *
-                      POSHOLD_XY_VEL_MAX_MS * ctx->hoverEntryStickRamp;
+          const float uy = clampf((fabsf(bodyVyNorm) - POSHOLD_XY_DEADZONE) /
+                                      (1.0f - POSHOLD_XY_DEADZONE),
+                                  0.0f, 1.0f);
+          const float expoY = 0.45f * uy + 0.55f * uy * uy;
+          desVyBody = sy * expoY * POSHOLD_XY_VEL_MAX_MS * ctx->hoverEntryStickRamp;
         }
 
         const float maxDv =
@@ -1426,8 +1453,9 @@ const char *posholdReasonName(poshold_reason_t reason)
     case POSHOLD_REASON_TOF_DEAD:          return "TOF_DEAD";
     case POSHOLD_REASON_TOF_TOO_HIGH:      return "TOF_TOO_HIGH";
     case POSHOLD_REASON_PROP_MOTOR_FAULT:  return "PROP_MOTOR_FAULT";
-    case POSHOLD_REASON_BARO_NOT_READY:    return "BARO_NOT_READY";
-    case POSHOLD_REASON_TOF_OUT_OF_RANGE:  return "TOF_OUT_OF_RANGE";
-    default:                               return "UNKNOWN";
+    case POSHOLD_REASON_BARO_NOT_READY:     return "BARO_NOT_READY";
+    case POSHOLD_REASON_TOF_OUT_OF_RANGE:   return "TOF_OUT_OF_RANGE";
+    case POSHOLD_REASON_IMU_NOT_CALIBRATED: return "IMU_NOT_CALIBRATED";
+    default:                                return "UNKNOWN";
   }
 }

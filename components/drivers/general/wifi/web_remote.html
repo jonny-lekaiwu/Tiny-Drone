@@ -704,6 +704,11 @@
     #status.toast-dim {
       opacity: 0;
     }
+    #status.toast-error {
+      color: #ff8a8a;
+      border-color: rgba(255, 118, 118, 0.78);
+      background: rgba(64, 16, 18, 0.78);
+    }
     #app.manual-mode #status {
       bottom: max(18px, env(safe-area-inset-bottom));
     }
@@ -1151,7 +1156,8 @@
       14: '离地高度过高(>0.45m)，请放平地面起飞',
       15: '检测到桨叶/电机异常，已2ms断电保护（请检查正反桨与电机安装）',
       16: '气压计基准采集中，请平放静置约1秒后重试',
-      17: '超过单ToF有效量程，正在自动缓降恢复测距'
+      17: '超过单ToF有效量程，正在自动缓降恢复测距',
+      18: 'MPU6050陀螺仪未完成静止校准（轴数据波动≥5000），请水平静置机身或更换电池后重试'
     };
 
     function isAssistedMode(mode = currentFlightMode) {
@@ -1595,6 +1601,7 @@
       if (!altitudeMode) {
         altitudeHoldUnlocked = false;
         const prevManIdle = posholdArmedIdleMs;
+        const prevManReason = posholdReason;
         posholdPhase = Number(data.posholdPhase) || 0;
         posholdReason = Number(data.posholdReason) || 0;
         posholdArmedIdleMs = (posholdPhase === 0) ? Math.max(0, Number(data.armedIdleMs) || 0) : 0;
@@ -1606,7 +1613,11 @@
           const idleSec = (posholdArmedIdleMs / 1000).toFixed(1);
           hudModeLabel.textContent = `${posholdArmedIdleMs > 4940 ? '自稳体检' : '自稳怠速'} ${idleSec}s`;
         } else {
-          if (prevManIdle > 0 && posholdPhase === 0 && Date.now() >= webMildHintHoldUntilMs) {
+          if (posholdPhase === 0 && posholdReason === 18) {
+            status.textContent = `体检失败：${POSHOLD_REASON_LABELS[18]}`;
+          } else if (prevManReason === 18 && posholdReason === 0 && posholdPhase === 0) {
+            status.textContent = '陀螺仪校准已完成，可点体检检测电机';
+          } else if (prevManIdle > 0 && posholdPhase === 0 && Date.now() >= webMildHintHoldUntilMs) {
             status.textContent = '电机体检怠速已结束，当前处于自稳待命';
           }
           hudModeLabel.textContent = desiredConnected ? (state.throttle >= 1000 ? '自稳手动' : '自稳待命') : '手动待命';
@@ -1619,6 +1630,7 @@
 
       phLastTelemetry = data;
       const prevPhase = posholdPhase;
+      const prevReason = posholdReason;
       const prevIdleMs = posholdArmedIdleMs;
       posholdPhase = Number(data.posholdPhase) || 0;
       posholdReason = Number(data.posholdReason) || 0;
@@ -1695,7 +1707,11 @@
           Date.now() >= webMildHintHoldUntilMs) {
         status.textContent = `电机体检怠速已停桨，当前处于${shortName}待命`;
       }
-      if ((!phSavedCurrentSession || prevPhase !== posholdPhase || (isAltHold && posholdReason === 17)) &&
+      if (posholdPhase === 0 && posholdReason === 18) {
+        status.textContent = `体检失败：${reasonText}`;
+      } else if (prevReason === 18 && posholdReason === 0 && posholdPhase === 0) {
+        status.textContent = `陀螺仪校准已完成，当前处于${shortName}待命`;
+      } else if ((!phSavedCurrentSession || prevPhase !== posholdPhase || (isAltHold && posholdReason === 17)) &&
           Date.now() >= webMildHintHoldUntilMs) {
         if (posholdPhase === 0 && reasonText) {
           if (posholdReason !== 12 || prevPhase !== 0) {
@@ -1749,6 +1765,10 @@
     }
 
     function handleMotorCheckTelemetryWeb(data, prevIdleMs, curIdleMs) {
+      if (Number(data.posholdPhase) === 0 && Number(data.posholdReason) === 18) {
+        status.textContent = `体检失败：${POSHOLD_REASON_LABELS[18]}`;
+        return;
+      }
       if (prevIdleMs >= 4940 && curIdleMs > 0 && curIdleMs < 4940) {
         clearTimeout(webMcFetchTimer);
         webMcFetchTimer = setTimeout(fetchMotorCheckResultOnce, 80);
@@ -2134,12 +2154,19 @@
       const knob = document.getElementById(knobId);
       let pointerId = null;
       let savedY = isLeft ? 0.78 : 0;
+      let anchorX = 0;
+      let anchorY = 0;
+      let hasAnchor = false;
 
       function update(event) {
         const box = stick.getBoundingClientRect();
         const radius = box.width / 2;
-        let x = (event.clientX - box.left - radius) / radius;
-        let y = (event.clientY - box.top - radius) / radius;
+        let x = (!isLeft && hasAnchor)
+          ? (event.clientX - anchorX) / radius
+          : (event.clientX - box.left - radius) / radius;
+        let y = (!isLeft && hasAnchor)
+          ? (event.clientY - anchorY) / radius
+          : (event.clientY - box.top - radius) / radius;
         const length = Math.hypot(x, y);
         if (length > 0.78) { x *= 0.78 / length; y *= 0.78 / length; }
         const normalizedX = x / 0.78;
@@ -2227,6 +2254,12 @@
           });
         }
         pointerId = event.pointerId;
+        if (!isLeft) {
+          /* Anchor right stick at initial touch point so thumb touchdown never jolts roll/pitch. */
+          anchorX = event.clientX;
+          anchorY = event.clientY;
+          hasAnchor = true;
+        }
         stick.setPointerCapture(pointerId);
         enabled = true;
         status.textContent = '网页控制中';
@@ -2242,6 +2275,7 @@
       function release(event) {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
+        hasAnchor = false;
         if (isLeft) {
           state.yaw = 0;
           if (isAssistedMode()) {
@@ -2264,6 +2298,7 @@
       stick.addEventListener('pointercancel', event => {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
+        hasAnchor = false;
         if (isAssistedMode()) {
           if (isLeft) {
             state.yaw = 0;
@@ -2295,6 +2330,7 @@
       stick.addEventListener('lostpointercapture', event => {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
+        hasAnchor = false;
         if (isAssistedMode()) {
           if (isLeft) {
             state.yaw = 0;
@@ -3568,14 +3604,17 @@ let wsVideoGlState = null;
       if (phAutoLogging && phLastTelemetry) {
         appendPhLogRow(phLastTelemetry, wasIdle ? 'cmd_idle_stop' : 'cmd_arm_idle');
       }
+      status.textContent = wasIdle
+        ? '已发送停桨指令'
+        : '已开启电机轮流体检与怠速：M1~M4依次测振后进入四桨怠速';
       const ok = await sendPosHoldCmd(7);
       if (ok && !wasIdle) {
         clearTimeout(webMcFetchTimer);
+        setTimeout(fetchMotorCheckResultOnce, 220);
         webMcFetchTimer = setTimeout(fetchMotorCheckResultOnce, 1750);
+      } else if (!ok) {
+        status.textContent = '电机体检指令发送失败';
       }
-      status.textContent = ok
-        ? (wasIdle ? '已发送停桨指令' : '已开启电机轮流体检与怠速：M1~M4依次测振后进入四桨怠速')
-        : '电机体检指令发送失败';
     });
 
     phTakeoffBtn.addEventListener('click', async () => {
@@ -3880,7 +3919,9 @@ let wsVideoGlState = null;
         return;
       }
       status.classList.remove('toast-dim');
-      const keepPinned = /警告|阻断|急停|失败|异常|过低|重连|超时|缓降|日志已自动保存/.test(txt);
+      const isError = /MPU6050|陀螺仪未完成|体检异常|体检失败|阻断|急停|失败|异常|过低|无响应|超时/.test(txt);
+      status.classList.toggle('toast-error', isError);
+      const keepPinned = isError || /警告|重连|缓降|日志已自动保存/.test(txt);
       if (!keepPinned) {
         statusToastTimer = setTimeout(() => {
           if (desiredConnected) status.classList.add('toast-dim');

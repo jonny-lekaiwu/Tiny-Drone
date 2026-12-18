@@ -40,16 +40,16 @@
  *   (eliminates the 5 Hz phase-lag oscillation seen in 144825/144847.csv; PM >= 48..56 deg).
  * - Plant-matched rate gains for lighter bare-Baro & ToF airframes + 55 Hz pure derivative-on-gyro
  *   (-Kd * d(gyro)/dt) + 14 ms pilot stick smoothing (eliminates 141312.csv +-32767 stick D-kicks). */
-#define ALTHOLD_ROLL_KP               4.30f
-#define ALTHOLD_PITCH_KP              4.40f
-#define ALTHOLD_ROLL_RATE_KP          92.0f
-#define ALTHOLD_ROLL_RATE_KI          290.0f
-#define ALTHOLD_PITCH_RATE_KP         104.0f
-#define ALTHOLD_PITCH_RATE_KI         330.0f
-#define ALTHOLD_ROLL_RATE_MEAS_KD     2.10f
-#define ALTHOLD_PITCH_RATE_MEAS_KD    2.30f
+#define ALTHOLD_ROLL_KP               5.00f
+#define ALTHOLD_PITCH_KP              5.10f
+#define ALTHOLD_ROLL_RATE_KP          128.0f
+#define ALTHOLD_ROLL_RATE_KI          380.0f
+#define ALTHOLD_PITCH_RATE_KP         140.0f
+#define ALTHOLD_PITCH_RATE_KI         420.0f
+#define ALTHOLD_ROLL_RATE_MEAS_KD     2.35f
+#define ALTHOLD_PITCH_RATE_MEAS_KD    2.55f
 #define ALTHOLD_GYRO_DERIV_LPF_HZ     45.0f
-#define ALTHOLD_SETPOINT_SMOOTH_TAU_S 0.014f
+#define ALTHOLD_SETPOINT_SMOOTH_TAU_S 0.018f
 
 static bool tiltCompensationEnabled = false;
 
@@ -102,11 +102,12 @@ static uint8_t posholdFaultTiltTicks = 0U;
 static uint8_t posholdFaultYawTicks = 0U;
 static uint8_t assistedPrevFlightMode = 0xFFU;
 
-/* Dedicated ALTHOLD_MODE hover torque trim (in PWM counts) & vibration-free gyro filters. */
+/* Dedicated ALTHOLD_MODE hover torque trim (starts unbiased at 0.0 on cold boot so
+ * different airframes/props never receive a hardcoded single-unit takeoff kick). */
 static bool altholdHoverTrimInited = false;
-static float altholdHoverRollCmd = 2950.0f;
-static float altholdHoverPitchCmd = -6650.0f;
-static float altholdHoverYawCmd = 9200.0f;
+static float altholdHoverRollCmd = 0.0f;
+static float altholdHoverPitchCmd = 0.0f;
+static float altholdHoverYawCmd = 0.0f;
 static lpf2pData altholdGyroDerivRollLpf;
 static lpf2pData altholdGyroDerivPitchLpf;
 static bool altholdGyroFilterValid = false;
@@ -124,9 +125,9 @@ static float posholdPrevGyroPitch = 0.0f;
 static void altholdEnsureHoverTrimInit(void)
 {
   if (!altholdHoverTrimInited) {
-    altholdHoverRollCmd = 2950.0f;
-    altholdHoverPitchCmd = -6650.0f;
-    altholdHoverYawCmd = 9200.0f;
+    altholdHoverRollCmd = 0.0f;
+    altholdHoverPitchCmd = 0.0f;
+    altholdHoverYawCmd = 0.0f;
     altholdHoverTrimInited = true;
   }
 }
@@ -282,8 +283,8 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         pidPitchRate.kp = ALTHOLD_PITCH_RATE_KP;
         pidPitchRate.ki = ALTHOLD_PITCH_RATE_KI;
         pidPitchRate.kd = 0.0f;
-        pidRollRate.iLimit = 45.0f;
-        pidPitchRate.iLimit = 48.0f;
+        pidRollRate.iLimit = 36.0f;
+        pidPitchRate.iLimit = 36.0f;
       } else {
         /* Pure 42 Hz 2-pole derivative-on-gyro (-Kd * d(gyro)/dt, matching ALTHOLD_MODE):
          * eliminates 7.7 Hz +-32767 setpoint D-kick resonance from optical-flow attitudeDesired
@@ -414,7 +415,17 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
     posholdFaultYawTicks = 0U;
   }
 
+  float realAttDt = ATTITUDE_UPDATE_DT;
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, tick)) {
+    static uint64_t prevAttitudeRateUs = 0ULL;
+    const uint64_t nowAttitudeRateUs = usecTimestamp();
+    const float maxAttDt = isPosHold ? 0.0060f : 0.0100f;
+    if (prevAttitudeRateUs != 0ULL && nowAttitudeRateUs > prevAttitudeRateUs) {
+      realAttDt = constrain((float)(nowAttitudeRateUs - prevAttitudeRateUs) * 1.0e-6f,
+                            0.0012f, maxAttDt);
+    }
+    prevAttitudeRateUs = nowAttitudeRateUs;
+
     // Rate-controled YAW is moving YAW angle setpoint
     if (setpoint->mode.yaw == modeVelocity) {
        if (isAssisted) {
@@ -429,7 +440,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
            const float stopLead = constrain(0.06f * (sensors->gyro.z - gndBzYaw), -2.0f, 2.0f);
            attitudeDesired.yaw = capAngle(state->attitude.yaw + stopLead);
          } else {
-           attitudeDesired.yaw += setpoint->attitudeRate.yaw * ATTITUDE_UPDATE_DT;
+           attitudeDesired.yaw += setpoint->attitudeRate.yaw * realAttDt;
          }
          posholdYawStickWasActive = yawStickActive;
          const float yawMaxDelta = yawStickActive ? 4.5f : 10.0f;
@@ -440,7 +451,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
            attitudeDesired.yaw = state->attitude.yaw - yawMaxDelta;
          }
        } else {
-         attitudeDesired.yaw += setpoint->attitudeRate.yaw * ATTITUDE_UPDATE_DT;
+         attitudeDesired.yaw += setpoint->attitudeRate.yaw * realAttDt;
        }
     } else {
       attitudeDesired.yaw = setpoint->attitude.yaw;
@@ -478,14 +489,6 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
   }
 
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, tick)) {
-    static uint64_t prevAttitudeRateUs = 0ULL;
-    const uint64_t nowAttitudeRateUs = usecTimestamp();
-    float realAttDt = ATTITUDE_UPDATE_DT;
-    if (prevAttitudeRateUs != 0ULL && nowAttitudeRateUs > prevAttitudeRateUs) {
-      realAttDt = constrain((float)(nowAttitudeRateUs - prevAttitudeRateUs) * 1.0e-6f,
-                            0.0012f, 0.0060f);
-    }
-    prevAttitudeRateUs = nowAttitudeRateUs;
     pidSetDt(&pidRollRate, realAttDt);
     pidSetDt(&pidPitchRate, realAttDt);
     pidSetDt(&pidYawRate, realAttDt);
@@ -602,7 +605,7 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
             altholdSetpointSmoothValid = true;
           } else {
             const float spAlpha =
-                ATTITUDE_UPDATE_DT / (ALTHOLD_SETPOINT_SMOOTH_TAU_S + ATTITUDE_UPDATE_DT);
+                realAttDt / (ALTHOLD_SETPOINT_SMOOTH_TAU_S + realAttDt);
             altholdSmoothedRollDes += spAlpha * (attitudeDesired.roll - altholdSmoothedRollDes);
             altholdSmoothedPitchDes += spAlpha * (attitudeDesired.pitch - altholdSmoothedPitchDes);
           }
@@ -657,6 +660,10 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
         posholdHoverRollRateInteg = 0.0f;
         posholdHoverPitchRateInteg = 0.0f;
         posholdHoverYawRateInteg = 0.0f;
+      } else if (isAltHold && posholdRuntimeGetPhase() == POSHOLD_PHASE_ESTOP) {
+        altholdHoverRollCmd = 0.0f;
+        altholdHoverPitchCmd = 0.0f;
+        altholdHoverYawCmd = 0.0f;
       }
 
       const float hoverThrEst = posholdControllerGetHoverThrustEstimate();

@@ -38,28 +38,27 @@
 #include "crtp_commander.h"
 #include "poshold_state.h"
 #include "num.h"
+#include "usec_time.h"
 
 #define ATTITUDE_UPDATE_RATE RATE_250_HZ
-#define ATTITUDE_UPDATE_DT 1.0/ATTITUDE_UPDATE_RATE
+#define ATTITUDE_UPDATE_DT (1.0f / ATTITUDE_UPDATE_RATE)
 
 #define COMP_ATTITUDE_UPDATE_RATE RATE_500_HZ
 #define COMP_ATTITUDE_UPDATE_DT   (1.0f / COMP_ATTITUDE_UPDATE_RATE)
 
 #define POS_UPDATE_RATE RATE_100_HZ
-#define POS_UPDATE_DT 1.0/POS_UPDATE_RATE
+#define POS_UPDATE_DT (1.0f / POS_UPDATE_RATE)
 
 #define COMP_ACC_SCALE_SETTLE_TICKS  240U
 #define COMP_GYRO_GND_QUIET_DPS      3.5f
 #define COMP_GYRO_BIAS_MAX_DPS       3.5f
 #define COMP_GYRO_GND_TAU_S          0.50f
 #define COMP_GRAVITY_MPS2            9.81f
-/* Deterministic IMU-to-thrust-plane horizontal mounting bias for ALTHOLD_MODE:
- * - accBiasY = +0.085 m/s^2 eliminates leftward (-Roll) drift (verified 0.00 deg Roll in 141312.csv).
- * - accBiasX = -0.160 m/s^2 (bare Baro-only) / -0.055 m/s^2 (with ToF deck) cancels the nose-down
- *   IMU mounting offset measured across 135623/135703/141312.csv without ground-slope wander. */
-#define ALTHOLD_BARO_BASE_ACC_BIAS_X (-0.160f)
-#define ALTHOLD_DECK_BASE_ACC_BIAS_X (-0.055f)
-#define ALTHOLD_BASE_ACC_BIAS_Y      (0.085f)
+/* Keep neutral horizontal accel bias across all airframes (matching proven main);
+ * avoids single-unit tilt offset on flat ground across different hardware units. */
+#define ALTHOLD_BARO_BASE_ACC_BIAS_X (0.0f)
+#define ALTHOLD_DECK_BASE_ACC_BIAS_X (0.0f)
+#define ALTHOLD_BASE_ACC_BIAS_Y      (0.0f)
 
 static bool latestTofMeasurement(tofMeasurement_t* tofMeasurement);
 
@@ -76,6 +75,26 @@ static bool postCalibResetDone = false;
 static bool postCalibGravityAligned = false;
 static bool compGndGyroBiasSeeded = false;
 static Axis3f compGndGyroBiasDegS;
+static uint64_t lastStabAttUs = 0ULL;
+static uint64_t lastStabPosUs = 0ULL;
+static uint64_t lastCompAttUs = 0ULL;
+static uint64_t lastCompPosUs = 0ULL;
+static uint32_t lastDispatchedTofTs = 0U;
+
+static float measureClampedDtSec(uint64_t *lastUs, float defaultDt,
+                                 float minDt, float maxDt, uint64_t staleUs)
+{
+  const uint64_t nowUs = usecTimestamp();
+  float dt = defaultDt;
+  if (*lastUs != 0ULL && nowUs > *lastUs) {
+    const uint64_t elapsedUs = nowUs - *lastUs;
+    if (elapsedUs <= staleUs) {
+      dt = constrain((float)elapsedUs * 1e-6f, minDt, maxDt);
+    }
+  }
+  *lastUs = nowUs;
+  return dt;
+}
 
 void altholdEstimatorGetGndGyroBias(float *bxDegS, float *byDegS, float *bzDegS)
 {
@@ -96,6 +115,11 @@ void estimatorComplementaryInit(void)
   postCalibGravityAligned = false;
   compGndGyroBiasSeeded = false;
   compGndGyroBiasDegS = (Axis3f){.axis = {0}};
+  lastStabAttUs = 0ULL;
+  lastStabPosUs = 0ULL;
+  lastCompAttUs = 0ULL;
+  lastCompPosUs = 0ULL;
+  lastDispatchedTofTs = 0U;
 
   sensfusion6Init();
 }
@@ -115,12 +139,14 @@ void estimatorComplementary(state_t *state, sensorData_t *sensorData, control_t 
   sensorsAcquire(sensorData, tick); // Read sensors at full rate (1000Hz)
 
   /* Strict mode isolation: STABILIZE_MODE (and any non-ALTHOLD mode) runs the
-   * 100% original 250 Hz complementary estimator path without modification. */
+   * original 250 Hz-gated complementary estimator using real elapsed wall-clock dt. */
   if (get_flight_mode() != ALTHOLD_MODE) {
     if (RATE_DO_EXECUTE(ATTITUDE_UPDATE_RATE, tick)) {
+      const float realAttDt = measureClampedDtSec(
+          &lastStabAttUs, ATTITUDE_UPDATE_DT, 0.002f, 0.025f, 80000ULL);
       sensfusion6UpdateQ(sensorData->gyro.x, sensorData->gyro.y, sensorData->gyro.z,
                          sensorData->acc.x, sensorData->acc.y, sensorData->acc.z,
-                         ATTITUDE_UPDATE_DT);
+                         realAttDt);
 
       // Save attitude, adjusted for the legacy CF2 body coordinate system
       sensfusion6GetEulerRPY(&state->attitude.roll, &state->attitude.pitch, &state->attitude.yaw);
@@ -137,14 +163,16 @@ void estimatorComplementary(state_t *state, sensorData_t *sensorData, control_t 
                                                       sensorData->acc.y,
                                                       sensorData->acc.z);
 
-      positionUpdateVelocity(state->acc.z, ATTITUDE_UPDATE_DT);
+      positionUpdateVelocity(state->acc.z, realAttDt);
     }
 
     if (RATE_DO_EXECUTE(POS_UPDATE_RATE, tick)) {
       tofMeasurement_t tofMeasurement = {0};
+      const float realPosDt = measureClampedDtSec(
+          &lastStabPosUs, POS_UPDATE_DT, 0.005f, 0.050f, 120000ULL);
 
       latestTofMeasurement(&tofMeasurement);
-      positionEstimate(state, sensorData, &tofMeasurement, POS_UPDATE_DT, tick);
+      positionEstimate(state, sensorData, &tofMeasurement, realPosDt, tick);
     }
     return;
   }
@@ -176,7 +204,11 @@ void estimatorComplementary(state_t *state, sensorData_t *sensorData, control_t 
     compGndGyroBiasSeeded = false;
   }
 
+  bool posRanThisTick = false;
+
   if (RATE_DO_EXECUTE(COMP_ATTITUDE_UPDATE_RATE, tick)) {
+    const float realAttDt = measureClampedDtSec(
+        &lastCompAttUs, COMP_ATTITUDE_UPDATE_DT, 0.001f, 0.020f, 60000ULL);
     Axis3f gyroAvg = sensorData->gyro;
     Axis3f accAvg = sensorData->acc;
     if (imuAccumCount > 0U) {
@@ -225,7 +257,7 @@ void estimatorComplementary(state_t *state, sensorData_t *sensorData, control_t 
           compGndGyroBiasDegS.z = constrain(gyroAvg.z, -COMP_GYRO_BIAS_MAX_DPS, COMP_GYRO_BIAS_MAX_DPS);
           compGndGyroBiasSeeded = true;
         } else {
-          const float alpha = constrain(COMP_ATTITUDE_UPDATE_DT / COMP_GYRO_GND_TAU_S, 0.0f, 0.05f);
+          const float alpha = constrain(realAttDt / COMP_GYRO_GND_TAU_S, 0.0f, 0.05f);
           compGndGyroBiasDegS.x = constrain(
               compGndGyroBiasDegS.x + alpha * (gyroAvg.x - compGndGyroBiasDegS.x),
               -COMP_GYRO_BIAS_MAX_DPS, COMP_GYRO_BIAS_MAX_DPS);
@@ -237,7 +269,7 @@ void estimatorComplementary(state_t *state, sensorData_t *sensorData, control_t 
               -COMP_GYRO_BIAS_MAX_DPS, COMP_GYRO_BIAS_MAX_DPS);
         }
         sensfusion6RefineStationaryGround(accAvg.x, accAvg.y, accAvg.z,
-                                          constrain(COMP_ATTITUDE_UPDATE_DT / 0.60f, 0.0f, 0.02f));
+                                          constrain(realAttDt / 0.60f, 0.0f, 0.02f));
       }
       gyroAvg.x -= compGndGyroBiasDegS.x;
       gyroAvg.y -= compGndGyroBiasDegS.y;
@@ -246,7 +278,7 @@ void estimatorComplementary(state_t *state, sensorData_t *sensorData, control_t 
 
     sensfusion6UpdateQ(gyroAvg.x, gyroAvg.y, gyroAvg.z,
                        accAvg.x, accAvg.y, accAvg.z,
-                       COMP_ATTITUDE_UPDATE_DT);
+                       realAttDt);
 
     sensfusion6GetEulerRPY(&state->attitude.roll, &state->attitude.pitch, &state->attitude.yaw);
     sensfusion6GetQuaternion(
@@ -257,18 +289,38 @@ void estimatorComplementary(state_t *state, sensorData_t *sensorData, control_t 
 
     if (postCalibResetDone) {
       state->acc.z = sensfusion6GetAccZWithoutGravity(accAvg.x, accAvg.y, accAvg.z);
-      positionUpdateVelocity(state->acc.z, COMP_ATTITUDE_UPDATE_DT);
+      positionUpdateVelocity(state->acc.z, realAttDt);
     } else {
       state->acc.z = 0.0f;
-      positionUpdateVelocity(0.0f, COMP_ATTITUDE_UPDATE_DT);
+      positionUpdateVelocity(0.0f, realAttDt);
+    }
+
+    /* Fuse fresh ToF measurements immediately on arrival (<=4ms latency instead of waiting
+     * for the ~47 Hz POS_UPDATE_RATE tick) while still running periodic baro/housekeeping. */
+    tofMeasurement_t tofMeasurement = {0};
+    const bool hasTofSample = latestTofMeasurement(&tofMeasurement);
+    const bool tofArrived = hasTofSample &&
+                            tofMeasurement.timestamp != 0U &&
+                            tofMeasurement.timestamp != lastDispatchedTofTs;
+    if (tofArrived || RATE_DO_EXECUTE(POS_UPDATE_RATE, tick)) {
+      if (tofArrived) {
+        lastDispatchedTofTs = tofMeasurement.timestamp;
+      }
+      const float realPosDt = measureClampedDtSec(
+          &lastCompPosUs, POS_UPDATE_DT, 0.002f, 0.050f, 120000ULL);
+      positionEstimate(state, sensorData, &tofMeasurement, realPosDt, tick);
+      posRanThisTick = true;
     }
   }
 
-  if (RATE_DO_EXECUTE(POS_UPDATE_RATE, tick)) {
+  if (!posRanThisTick && RATE_DO_EXECUTE(POS_UPDATE_RATE, tick)) {
     tofMeasurement_t tofMeasurement = {0};
-
-    latestTofMeasurement(&tofMeasurement);
-    positionEstimate(state, sensorData, &tofMeasurement, POS_UPDATE_DT, tick);
+    if (latestTofMeasurement(&tofMeasurement) && tofMeasurement.timestamp != 0U) {
+      lastDispatchedTofTs = tofMeasurement.timestamp;
+    }
+    const float realPosDt = measureClampedDtSec(
+        &lastCompPosUs, POS_UPDATE_DT, 0.002f, 0.050f, 120000ULL);
+    positionEstimate(state, sensorData, &tofMeasurement, realPosDt, tick);
   }
 }
 
