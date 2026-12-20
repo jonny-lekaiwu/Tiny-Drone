@@ -274,6 +274,15 @@ esp_err_t esp_camera_reconfigure(const camera_config_t *config);
  */
 bool esp_camera_get_psram_mode(void);
 
+/**
+ * @brief Pause or resume camera capture and XCLK generation without deinit.
+ *
+ * When standby is true, VSYNC/GDMA interrupts and XCLK output are gated off
+ * cleanly so idle Wi-Fi SoftAP operation experiences zero camera EMI, zero
+ * Core-0 ISR load, and minimal power/heat.
+ */
+void esp_camera_set_standby(bool standby);
+
 
 #ifdef __cplusplus
 }

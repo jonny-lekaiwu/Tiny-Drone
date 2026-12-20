@@ -122,6 +122,8 @@ typedef struct {
     uint8_t jpeg_mode;
     uint8_t vsync_pin;
     uint8_t vsync_invert;
+    int xclk_pin;
+    uint32_t xclk_freq_hz;
     uint32_t frame_cnt;
     uint32_t recv_size;
     bool swap_data;
@@ -159,6 +161,7 @@ esp_err_t ll_cam_set_sample_mode(cam_obj_t *cam, pixformat_t pix_format, uint32_
 #if CONFIG_IDF_TARGET_ESP32S3
 void ll_cam_dma_print_state(cam_obj_t *cam);
 void ll_cam_dma_reset(cam_obj_t *cam);
+void ll_cam_set_xclk_enable(cam_obj_t *cam, bool en);
 #endif
 
 // implemented in cam_hal

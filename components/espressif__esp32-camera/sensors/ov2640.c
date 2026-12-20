@@ -159,9 +159,10 @@ static int set_window(sensor_t *sensor, ov2640_sensor_mode_t mode, int offset_x,
     };
 
     if (sensor->pixformat == PIXFORMAT_JPEG) {
-        /* Use SVGA (800x600 2x2 analog-binned) + clk_2x=1 at 16 MHz XCLK
-         * for 4x sharper QVGA (320x240) optical clarity at ~33-36 FPS. */
-        c.clk_2x = (sensor->xclk_freq_hz == 16000000 && mode == OV2640_MODE_SVGA) ? 1 : 0;
+        /* At 12 MHz XCLK (actual 12.31 MHz), clk_2x=1 in SVGA yields 24.6 MHz
+         * internal clock — right on OV2640's rated 24 MHz spec (~27-29 FPS)
+         * without 32 MHz overclocking stripes or 50 Hz banding mismatch. */
+        c.clk_2x = (sensor->xclk_freq_hz <= 12000000 && mode == OV2640_MODE_SVGA) ? 1 : 0;
         c.clk_div = 0;
         c.pclk_auto = 0;
         c.pclk_div = 8;
@@ -225,7 +226,7 @@ static int set_framesize(sensor_t *sensor, framesize_t framesize)
 
     const bool fast_qvga = (framesize == FRAMESIZE_QVGA &&
                             sensor->pixformat == PIXFORMAT_JPEG &&
-                            sensor->xclk_freq_hz == 16000000);
+                            sensor->xclk_freq_hz >= 12000000);
     if (framesize <= FRAMESIZE_CIF && !fast_qvga) {
         mode = OV2640_MODE_CIF;
         max_x /= 4;

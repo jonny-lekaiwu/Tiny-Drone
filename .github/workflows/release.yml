@@ -9,12 +9,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v01.00.05)"
+        description: "Release tag (e.g. v01.00.06)"
         required: true
-        default: "v01.00.05"
+        default: "v01.00.06"
 
 permissions:
   contents: write
+
+concurrency:
+  group: publish-tiny-drone-release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -47,44 +51,38 @@ jobs:
           import pathlib
 
           ver = pathlib.Path("version.txt").read_text(encoding="utf-8").strip()
-          for path_str in ("flash_all.bin", "flash_all_rid.bin"):
-              p = pathlib.Path(path_str)
-              if not p.is_file():
-                  raise SystemExit(f"Missing {path_str}")
-              data = p.read_bytes()
-              if len(data) < 0x10070 or data[0] != 0xE9 or data[0x10000] != 0xE9:
-                  raise SystemExit(f"{path_str} is not a valid merged ESP32-S3 flash image")
-              magic = int.from_bytes(data[0x10020:0x10024], "little")
-              if magic != 0xABCD5432:
-                  raise SystemExit(f"{path_str} missing esp_app_desc_t magic")
-              emb_ver = data[0x10030:0x10050].split(b"\x00", 1)[0].decode("utf-8")
-              emb_proj = data[0x10050:0x10070].split(b"\x00", 1)[0].decode("utf-8")
-              if emb_ver != ver:
-                  raise SystemExit(f"{path_str} embedded version {emb_ver!r} != {ver!r}")
-              print(f"Verified {path_str}: project={emb_proj} version={emb_ver} size={len(data)} sha256={hashlib.sha256(data).hexdigest()}")
+          p = pathlib.Path("flash_all.bin")
+          if not p.is_file():
+              raise SystemExit("Missing flash_all.bin")
+          data = p.read_bytes()
+          if len(data) < 0x10070 or data[0] != 0xE9 or data[0x10000] != 0xE9:
+              raise SystemExit("flash_all.bin is not a valid merged ESP32-S3 flash image")
+          magic = int.from_bytes(data[0x10020:0x10024], "little")
+          if magic != 0xABCD5432:
+              raise SystemExit("flash_all.bin missing esp_app_desc_t magic")
+          emb_ver = data[0x10030:0x10050].split(b"\x00", 1)[0].decode("utf-8")
+          emb_proj = data[0x10050:0x10070].split(b"\x00", 1)[0].decode("utf-8")
+          if emb_ver != ver:
+              raise SystemExit(f"flash_all.bin embedded version {emb_ver!r} != {ver!r}")
+          print(f"Verified flash_all.bin: project={emb_proj} version={emb_ver} size={len(data)} sha256={hashlib.sha256(data).hexdigest()}")
           PY
 
           MAIN_ASSET="Tiny-Drone-${VER}-main-flash_all.bin"
-          RID_ASSET="Tiny-Drone-${VER}-rid-flash_all.bin"
           cp flash_all.bin "${MAIN_ASSET}"
-          cp flash_all_rid.bin "${RID_ASSET}"
 
           cat > release_notes.md <<EOF
-          - 优化定点悬停与定高模式稳定性（兼容纯气压计、纯 ToF 及气压计+ToF 融合）
-          - 优化高清图传帧率与连接流畅度
-          - 全局柔化前后左右摇杆操控手感，防误触冲撞
-          - 新增一键电机体检、陀螺仪静止校准提示及起飞抖动/机头偏转提示
+          - 修复部分设备（含 N16R8）Wi-Fi 热点偶发搜不到或时隐时现的问题（空闲自动停采与关停 XCLK、恢复并加宽 Wi-Fi RX/管理帧缓冲、降低摄像头任务优先级避免抢占 Wi-Fi）
+          - 显著减少图传横纹（取消 OV2640 32 MHz 超频回归额定 24 MHz、启用 50 Hz 抗频闪、恢复 2x 模拟增益并优化发射功率与 XCLK 驱动强度）
+          - 包含 01.00.05 全部飞控与操控优化（定点悬停/定高稳定、全局摇杆柔化、一键电机体检与陀螺仪静止校准提示）
 
-          两份附件均为完整烧录包（烧录地址 \`0x0\`）：
+          附件为完整烧录包（烧录地址 \`0x0\`）：
           - \`${MAIN_ASSET}\`：无 RID 版
-          - \`${RID_ASSET}\`：标准版（RID）
           EOF
           sed -i 's/^          //' release_notes.md
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "ver=${VER}" >> "$GITHUB_OUTPUT"
           echo "main_asset=${MAIN_ASSET}" >> "$GITHUB_OUTPUT"
-          echo "rid_asset=${RID_ASSET}" >> "$GITHUB_OUTPUT"
 
       - name: Create or update GitHub Release
         env:
@@ -94,12 +92,11 @@ jobs:
           TAG="${{ steps.prep.outputs.tag }}"
           VER="${{ steps.prep.outputs.ver }}"
           MAIN_ASSET="${{ steps.prep.outputs.main_asset }}"
-          RID_ASSET="${{ steps.prep.outputs.rid_asset }}"
 
           for rel_id in $(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\" or .name == \"Tiny-Drone 固件 ${VER}\") | .id"); do
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rel_id}"
           done
-          gh release create "${TAG}" "${MAIN_ASSET}" "${RID_ASSET}" \
+          gh release create "${TAG}" "${MAIN_ASSET}" \
             --verify-tag \
             --latest \
             --title "Tiny-Drone 固件 ${VER}" \

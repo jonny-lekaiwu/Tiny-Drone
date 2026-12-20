@@ -548,3 +548,11 @@ bool esp_camera_get_psram_mode(void)
 {
     return cam_get_psram_mode();
 }
+
+void esp_camera_set_standby(bool standby)
+{
+    if (s_state == NULL) {
+        return;
+    }
+    cam_set_standby(standby);
+}

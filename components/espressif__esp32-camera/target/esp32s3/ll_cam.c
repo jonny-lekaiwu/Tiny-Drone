@@ -200,6 +200,7 @@ esp_err_t ll_cam_deinit(cam_obj_t *cam)
     LCD_CAM.cam_ctrl1.cam_start = 0;
     LCD_CAM.cam_ctrl1.cam_reset = 1;
     LCD_CAM.cam_ctrl1.cam_reset = 0;
+    ll_cam_set_xclk_enable(cam, false);
     return ESP_OK;
 }
 
@@ -411,10 +412,40 @@ esp_err_t ll_cam_set_pin(cam_obj_t *cam, const camera_config_t *config)
         PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[config->pin_xclk], PIN_FUNC_GPIO);
         gpio_set_direction(config->pin_xclk, GPIO_MODE_OUTPUT);
         gpio_set_pull_mode(config->pin_xclk, GPIO_FLOATING);
+        gpio_set_drive_capability(config->pin_xclk, GPIO_DRIVE_CAP_0);
         gpio_matrix_out(config->pin_xclk, CAM_CLK_IDX, false, false);
     }
 
     return ESP_OK;
+}
+
+void ll_cam_set_xclk_enable(cam_obj_t *cam, bool en)
+{
+    if (cam == NULL) {
+        return;
+    }
+    if (en) {
+        LCD_CAM.cam_ctrl.cam_clkm_div_b = 0;
+        LCD_CAM.cam_ctrl.cam_clkm_div_a = 0;
+        LCD_CAM.cam_ctrl.cam_clkm_div_num = (cam->xclk_freq_hz > 0) ? (160000000 / cam->xclk_freq_hz) : 13;
+        LCD_CAM.cam_ctrl.cam_clk_sel = 3; // PLL_F160M_CLK
+        LCD_CAM.cam_ctrl.cam_update = 1;
+        if (cam->xclk_pin >= 0) {
+            PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[cam->xclk_pin], PIN_FUNC_GPIO);
+            gpio_set_direction(cam->xclk_pin, GPIO_MODE_OUTPUT);
+            gpio_set_pull_mode(cam->xclk_pin, GPIO_FLOATING);
+            gpio_set_drive_capability(cam->xclk_pin, GPIO_DRIVE_CAP_0);
+            gpio_matrix_out(cam->xclk_pin, CAM_CLK_IDX, false, false);
+        }
+    } else {
+        LCD_CAM.cam_ctrl.cam_clk_sel = 0; // Clock source disabled
+        LCD_CAM.cam_ctrl.cam_update = 1;
+        if (cam->xclk_pin >= 0) {
+            gpio_matrix_out(cam->xclk_pin, SIG_GPIO_OUT_IDX, false, false);
+            gpio_set_direction(cam->xclk_pin, GPIO_MODE_OUTPUT);
+            gpio_set_level(cam->xclk_pin, 0);
+        }
+    }
 }
 
 esp_err_t ll_cam_init_isr(cam_obj_t *cam)

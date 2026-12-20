@@ -1394,6 +1394,32 @@ static inline uint8_t adaptive_profile_max_qs(bool widescreen)
     return widescreen ? ADAPTIVE_QS_WIDE_MAX : ADAPTIVE_QS_QVGA_MAX;
 }
 
+static bool s_camInStandby = false;
+
+static void camera_apply_sensor_tuning(sensor_t *s, uint8_t qs)
+{
+    if (s == NULL)
+    {
+        return;
+    }
+    if (s->set_gainceiling != NULL)
+    {
+        /* Keep 2x analog gain ceiling (matching stable 01.00.04 baseline)
+         * so Wi-Fi TX power-rail ripple is not amplified into horizontal bands. */
+        (void)s->set_gainceiling(s, GAINCEILING_2X);
+    }
+    if (s->set_reg != NULL)
+    {
+        /* Select 50 Hz mains anti-banding (BD50=0xCA @ 24 MHz) in sensor bank
+         * COM3 (0x0C): bit 2 = COM3_BAND_50Hz, bit 1 = COM3_BAND_AUTO (0). */
+        (void)s->set_reg(s, 0x10C, 0x06, 0x04);
+    }
+    if (s->set_quality != NULL)
+    {
+        (void)s->set_quality(s, (int)qs);
+    }
+}
+
 static bool camera_sync_resolution_profile(bool wantWidescreen)
 {
     const bool curWide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
@@ -1444,15 +1470,8 @@ static bool camera_sync_resolution_profile(bool wantWidescreen)
     s_adaptiveLastStepTick = xTaskGetTickCount();
 
     /* Mandatory re-latch: ov2640 set_window() invokes set_pixformat(), which
-     * resets GAINCEILING and DSP QS registers to table defaults. */
-    if (s->set_gainceiling != NULL)
-    {
-        (void)s->set_gainceiling(s, GAINCEILING_4X);
-    }
-    if (s->set_quality != NULL)
-    {
-        (void)s->set_quality(s, (int)baseQs);
-    }
+     * resets GAINCEILING, banding, and DSP QS registers to table defaults. */
+    camera_apply_sensor_tuning(s, baseQs);
 
     /* Drain 1 pre-transition framebuffer if already queued in cam_hal so the
      * consumer immediately receives clean new-profile dimensions. */
@@ -2736,7 +2755,7 @@ static camera_config_t camera_config = {
     .pin_href = CAM_PIN_HREF,
     .pin_pclk = CAM_PIN_PCLK,
 
-    .xclk_freq_hz = 16000000,
+    .xclk_freq_hz = 12000000,
     .ledc_timer = LEDC_TIMER_1,
     .ledc_channel = LEDC_CHANNEL_1,
     .pixel_format = PIXFORMAT_JPEG,
@@ -2758,18 +2777,10 @@ esp_err_t camera_init(void)
     }
 
     sensor_t *s = esp_camera_sensor_get();
-    if (s != NULL && s->set_gainceiling)
-    {
-        /* Allow 4x pure analog gain (still zero digital noise, bpc=false
-         * untouched) so indoor dim scenes keep shutter <=27 ms (>=36 FPS). */
-        s->set_gainceiling(s, GAINCEILING_4X);
-    }
     __atomic_store_n(&s_activeCamWidescreen, false, __ATOMIC_RELEASE);
+    s_camInStandby = false;
     s_adaptiveJpegQs = ADAPTIVE_QS_QVGA_INIT;
-    if (s != NULL && s->set_quality)
-    {
-        (void)s->set_quality(s, (int)s_adaptiveJpegQs);
-    }
+    camera_apply_sensor_tuning(s, s_adaptiveJpegQs);
     s_adaptiveLastStepTick = 0;
     s_adaptiveHighStreak = 0U;
     s_adaptiveClearStreak = 0U;
@@ -2827,7 +2838,7 @@ static void ram_diag_periodic_log(TickType_t *lastLogTick)
         return;
     }
     const uint32_t elapsedMs = (uint32_t)T2M(now - *lastLogTick);
-    if (elapsedMs < 3000U)
+    if (elapsedMs < 30000U)
     {
         return;
     }
@@ -2939,6 +2950,28 @@ bool e_wifi_ap_any_connected(void)
 
 static uint8_t s_udpVideoPacket[MAX_PACKET_SIZE];
 
+static void camera_enter_standby_if_needed(void)
+{
+    if (!s_camInStandby)
+    {
+        /* Reset to 320x240 while XCLK is still active so SCCB writes succeed,
+         * then gate off VSYNC/GDMA and XCLK to eliminate idle EMI & heat. */
+        (void)camera_sync_resolution_profile(false);
+        esp_camera_set_standby(true);
+        s_camInStandby = true;
+    }
+}
+
+static void camera_exit_standby_if_needed(void)
+{
+    if (s_camInStandby)
+    {
+        esp_camera_set_standby(false);
+        s_camInStandby = false;
+        adaptive_video_quality_sync_idle();
+    }
+}
+
 static void udp_send_camera_fb_task(void *pvParameters)
 {
     int sock = -1;
@@ -3000,8 +3033,9 @@ static void udp_send_camera_fb_task(void *pvParameters)
             }
             raw_video_ws_stop_all();
             raw_video_ws_free_scratch();
+            camera_enter_standby_if_needed();
 
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 
@@ -3066,7 +3100,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
         static TickType_t s_webIdleSinceTick = 0;
         const bool hasWebConsumer = (raw_video_ws_active_lanes(NULL) > 0U);
         const bool hasUdpConsumer = current_client.valid && (sock >= 0);
-        if (hasWebConsumer)
+        if (hasUdpConsumer || hasWebConsumer)
         {
             s_webIdleSinceTick = 0;
         }
@@ -3077,21 +3111,29 @@ static void udp_send_camera_fb_task(void *pvParameters)
             {
                 s_webIdleSinceTick = idleNow;
             }
-            else if (s_rawWsScratch != NULL &&
-                     (idleNow - s_webIdleSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_SCRATCH_IDLE_FREE_MS))
+            else if ((idleNow - s_webIdleSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_SCRATCH_IDLE_FREE_MS))
             {
-                raw_video_ws_free_scratch();
+                if (s_rawWsScratch != NULL)
+                {
+                    raw_video_ws_free_scratch();
+                }
+                camera_enter_standby_if_needed();
             }
-            if (!wantRawWs)
+            if (!s_camInStandby)
             {
-                raw_video_ws_free_scratch();
-                (void)camera_sync_resolution_profile(false);
+                if (!wantRawWs)
+                {
+                    raw_video_ws_free_scratch();
+                    (void)camera_sync_resolution_profile(false);
+                }
+                adaptive_video_quality_sync_idle();
             }
-            adaptive_video_quality_sync_idle();
             s_prevCapTick = 0;
-            vTaskDelay(pdMS_TO_TICKS(wantRawWs ? 8 : 30));
+            vTaskDelay(pdMS_TO_TICKS(wantRawWs ? 10 : 40));
             continue;
         }
+
+        camera_exit_standby_if_needed();
 
         /* Client-Aware Dual-Profile Auto-Switch:
          * - Physical 320x240 UDP Controller (udp_app_widescreen_client == false):
@@ -3405,21 +3447,6 @@ void wifiInit(void)
     uint8_t mac[6];
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    /* Tiny-Drone operates purely as a SoftAP whose RX traffic during flight is
-     * <1.5 KB/s of 15-32 B control packets. Right-size RX DMA & Block-ACK reorder
-     * buffers while keeping TX buffers untouched for full video throughput. */
-    if (cfg.static_rx_buf_num > 6)
-    {
-        cfg.static_rx_buf_num = 6;
-    }
-    if (cfg.dynamic_rx_buf_num > 16)
-    {
-        cfg.dynamic_rx_buf_num = 16;
-    }
-    if (cfg.rx_ba_win > 4)
-    {
-        cfg.rx_ba_win = 4;
-    }
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
@@ -3451,6 +3478,10 @@ void wifiInit(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
     (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    /* Trim max Wi-Fi TX power from 20 dBm (80) to 18 dBm (72 * 0.25 dBm):
+     * cuts peak RF current pulses by ~37% to suppress Wi-Fi-coupled OV2640
+     * horizontal stripes and 3.3V rail sag while keeping ample control range. */
+    (void)esp_wifi_set_max_tx_power(72);
     esp_wifi_set_channel(WIFI_CH, WIFI_SECOND_CHAN_NONE);   
     esp_netif_ip_info_t ip_info = {
         .ip.addr = ipaddr_addr("192.168.26.28"),
