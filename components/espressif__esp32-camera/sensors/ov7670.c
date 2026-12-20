@@ -37,7 +37,7 @@ struct regval_list {
 	uint8_t value;
 };
 
-static struct regval_list ov7670_default_regs[] = {
+static const struct regval_list ov7670_default_regs[] = {
     /* Sensor automatically sets output window when resolution changes. */    
     {TSLB, 0x04}, 
     
@@ -81,7 +81,7 @@ static struct regval_list ov7670_default_regs[] = {
     {0xFF, 0xFF},  
 };
 
-static struct regval_list ov7670_fmt_yuv422[] = {
+static const struct regval_list ov7670_fmt_yuv422[] = {
 	{ COM7,     0x0                         },  /* Selects YUV mode */
 	{ RGB444,   0                           },  /* No RGB444 please */
 	{ COM1,     0                           },  /* CCIR601 */
@@ -98,7 +98,7 @@ static struct regval_list ov7670_fmt_yuv422[] = {
 	{ 0xff,     0xff                        },  /* END MARKER */
 };
 
-static struct regval_list ov7670_fmt_rgb565[] = {
+static const struct regval_list ov7670_fmt_rgb565[] = {
 	{ COM7,     COM7_FMT_RGB565             },	/* Selects RGB mode */
 	{ RGB444,   0                           },	/* No RGB444 please */
 	{ COM1,     0x0                         },	/* CCIR601 */
@@ -116,7 +116,7 @@ static struct regval_list ov7670_fmt_rgb565[] = {
 };
 
 
-static struct regval_list ov7670_vga[] = {
+static const struct regval_list ov7670_vga[] = {
     { COM3,                 0x00 },
     { COM14,                0x00 },
     { SCALING_XSC,          0x3A },
@@ -127,7 +127,7 @@ static struct regval_list ov7670_vga[] = {
     { 0xff, 0xff },
 };
 
-static struct regval_list ov7670_qvga[] = {
+static const struct regval_list ov7670_qvga[] = {
     { COM3,                 0x04 },
     { COM14,                0x19 },
     { SCALING_XSC,          0x3A },
@@ -138,7 +138,7 @@ static struct regval_list ov7670_qvga[] = {
     { 0xff, 0xff },
 };
 
-static struct regval_list ov7670_qqvga[] = {
+static const struct regval_list ov7670_qqvga[] = {
 	{ COM3,                 0x04 }, //DCW enable	
 	{ COM14,                0x1a }, //pixel clock divided by 4, manual scaling enable, DCW and PCLK controlled by register	
 	{ SCALING_XSC,          0x3a },	
@@ -152,7 +152,7 @@ static struct regval_list ov7670_qqvga[] = {
 /*
  * Write a list of register settings; ff/ff stops the process.
  */
-static int ov7670_write_array(sensor_t *sensor, struct regval_list *vals)
+static int ov7670_write_array(sensor_t *sensor, const struct regval_list *vals)
 {
 int ret = 0;
 	

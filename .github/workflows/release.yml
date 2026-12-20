@@ -1,0 +1,103 @@
+name: Publish Tiny-Drone Firmware Release
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - "release/v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v01.00.06)"
+        required: true
+        default: "v01.00.06"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-tiny-drone-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v4
+
+      - name: Verify merged firmware binaries and prepare release assets
+        id: prep
+        run: |
+          set -euo pipefail
+          VER="$(tr -d '[:space:]' < version.txt)"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="v${VER}"
+          fi
+          if [ "v${VER}" != "${TAG}" ]; then
+            echo "::error::Tag ${TAG} does not match version.txt (${VER})"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+
+          ver = pathlib.Path("version.txt").read_text(encoding="utf-8").strip()
+          p = pathlib.Path("flash_all.bin")
+          if not p.is_file():
+              raise SystemExit("Missing flash_all.bin")
+          data = p.read_bytes()
+          if len(data) < 0x10070 or data[0] != 0xE9 or data[0x10000] != 0xE9:
+              raise SystemExit("flash_all.bin is not a valid merged ESP32-S3 flash image")
+          magic = int.from_bytes(data[0x10020:0x10024], "little")
+          if magic != 0xABCD5432:
+              raise SystemExit("flash_all.bin missing esp_app_desc_t magic")
+          emb_ver = data[0x10030:0x10050].split(b"\x00", 1)[0].decode("utf-8")
+          emb_proj = data[0x10050:0x10070].split(b"\x00", 1)[0].decode("utf-8")
+          if emb_ver != ver:
+              raise SystemExit(f"flash_all.bin embedded version {emb_ver!r} != {ver!r}")
+          print(f"Verified flash_all.bin: project={emb_proj} version={emb_ver} size={len(data)} sha256={hashlib.sha256(data).hexdigest()}")
+          PY
+
+          MAIN_ASSET="Tiny-Drone-${VER}-main-flash_all.bin"
+          cp flash_all.bin "${MAIN_ASSET}"
+
+          cat > release_notes.md <<EOF
+          - 修复部分设备（含 N16R8）Wi-Fi 热点偶发搜不到或时隐时现的问题（空闲自动停采与关停 XCLK、恢复并加宽 Wi-Fi RX/管理帧缓冲、降低摄像头任务优先级避免抢占 Wi-Fi）
+          - 显著减少图传横纹（取消 OV2640 32 MHz 超频回归额定 24 MHz、启用 50 Hz 抗频闪、恢复 2x 模拟增益并优化发射功率与 XCLK 驱动强度）
+          - 包含 01.00.05 全部飞控与操控优化（定点悬停/定高稳定、全局摇杆柔化、一键电机体检与陀螺仪静止校准提示）
+
+          附件为完整烧录包（烧录地址 \`0x0\`）：
+          - \`${MAIN_ASSET}\`：无 RID 版
+          EOF
+          sed -i 's/^          //' release_notes.md
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "main_asset=${MAIN_ASSET}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.prep.outputs.tag }}"
+          VER="${{ steps.prep.outputs.ver }}"
+          MAIN_ASSET="${{ steps.prep.outputs.main_asset }}"
+
+          for rel_id in $(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\" or .name == \"Tiny-Drone 固件 ${VER}\") | .id"); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rel_id}"
+          done
+          gh release create "${TAG}" "${MAIN_ASSET}" \
+            --verify-tag \
+            --latest \
+            --title "Tiny-Drone 固件 ${VER}" \
+            --notes-file release_notes.md

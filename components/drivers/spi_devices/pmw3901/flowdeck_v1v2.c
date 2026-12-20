@@ -29,12 +29,15 @@
 #include "freertos/task.h"
 
 #include "pmw3901.h"
+#include "flowdeck_v1v2.h"
 #include "system.h"
 #include "log.h"
 #include "param.h"
 #include "sleepus.h"
 #include "config.h"
 #include "stabilizer_types.h"
+#include "crtp_commander.h"
+#include "poshold_state.h"
 #include "estimator.h"
 #include "cf_math.h"
 #define DEBUG_MODULE "FLOW"
@@ -59,17 +62,34 @@ float dpixely_previous = 0;
 
 static uint8_t outlierCount = 0;
 static float stdFlow = 2.0f;
+static uint64_t posholdLastEnqueuedFlowUs = 0ULL;
+static uint8_t posholdZeroFlowStreak = 0U;
+
+#define POSHOLD_FLOW_STD_BASE_XY      1.65f
+#define POSHOLD_FLOW_ZERO_STD_ADD     0.95f
 
 static bool isInit1 = false;
 static bool isInit2 = false;
 
 motionBurst_t currentMotion;
+static portMUX_TYPE flowDiagMux = portMUX_INITIALIZER_UNLOCKED;
+static flowdeck_diag_t flowDiag;
+
+void flowdeckGetDiag(flowdeck_diag_t *out)
+{
+    if (!out) {
+        return;
+    }
+    portENTER_CRITICAL(&flowDiagMux);
+    *out = flowDiag;
+    portEXIT_CRITICAL(&flowDiagMux);
+}
 
 // Disables pushing the flow measurement in the EKF
 static bool useFlowDisabled = false;
 
-// Turn on adaptive standard deviation for the kalman filter
-static bool useAdaptiveStd = true;
+// Turn on adaptive standard deviation for the kalman filter (1:1 Crazyflie default: false, fixed 2.0f)
+static bool useAdaptiveStd = false;
 
 // Set standard deviation flow 
 // (will not work if useAdaptiveStd is on)
@@ -86,13 +106,32 @@ static void flowdeckTask(void *param)
 
     while (1) {
 // if task watchdog triggered,flow frequency should set lower
+        if (get_flight_mode() == POSHOLD_MODE) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        } else {
 #if CONFIG_FREERTOS_UNICORE
-        vTaskDelay(10);
+            vTaskDelay(10);
 #else
-        vTaskDelay(5);
+            vTaskDelay(5);
 #endif
+        }
 
         pmw3901ReadMotion(NCS_PIN, &currentMotion);
+        uint64_t nowUs = usecTimestamp();
+        float measuredDt = (float)(nowUs - lastTime) / 1000000.0f;
+        lastTime = nowUs;
+        if (measuredDt < 0.001f) measuredDt = 0.005f;
+        if (measuredDt > 0.050f) measuredDt = 0.050f;
+        TickType_t nowTick = xTaskGetTickCount();
+
+        portENTER_CRITICAL(&flowDiagMux);
+        flowDiag.lastPollTick = (uint32_t)nowTick;
+        flowDiag.motion = currentMotion.motion;
+        flowDiag.squal = currentMotion.squal;
+        flowDiag.shutter = currentMotion.shutter;
+        flowDiag.deltaX = currentMotion.deltaX;
+        flowDiag.deltaY = currentMotion.deltaY;
+        portEXIT_CRITICAL(&flowDiagMux);
 
         // Flip motion information to comply with sensor mounting
         // (might need to be changed if mounted differently)
@@ -155,14 +194,94 @@ static void flowdeckTask(void *param)
             flowData.dpixely = (float)accpy;
 #endif
 
-            // Push measurements into the estimator
-            if (!useFlowDisabled && currentMotion.motion == 0xB0) {
-                flowData.dt = (float)(usecTimestamp()-lastTime)/1000000.0f;
-                lastTime = usecTimestamp();
+            // Push measurements into the estimator (100 Hz continuous flow in POSHOLD_MODE).
+            const bool isPosHold = (get_flight_mode() == POSHOLD_MODE);
+            if (!isPosHold) {
+                posholdLastEnqueuedFlowUs = 0ULL;
+                posholdZeroFlowStreak = 0U;
+            } else if (posholdRuntimeGetPhase() == POSHOLD_PHASE_GROUND) {
+                posholdCalibServiceBackground();
+            }
+            const bool posholdMotionValid =
+                (isPosHold && currentMotion.motion == 0xB0U && currentMotion.squal >= 12U);
+            const bool dimActiveStickBlur =
+                (isPosHold && posholdRuntimeIsXYStickActive() &&
+                 currentMotion.shutter >= 7200U && currentMotion.squal < 30U);
+            bool posholdZeroFlowValid = false;
+            if (isPosHold && ((currentMotion.motion & 0x80U) == 0U)) {
+                if (currentMotion.squal >= 14U) {
+                    if (posholdZeroFlowStreak < 250U) {
+                        posholdZeroFlowStreak++;
+                    }
+                    if (!dimActiveStickBlur &&
+                        currentMotion.squal >= 18U &&
+                        posholdZeroFlowStreak >= 6U &&
+                        posholdEstimatorAllowSubpixelZeroFlow(posholdZeroFlowStreak)) {
+                        /* Only anchor zero-flow after >=60ms without integer sub-pixel rollover
+                         * (<1.9 cm/s at 0.50m) while stationary and non-rotating. */
+                        posholdZeroFlowValid = true;
+                    }
+                } else {
+                    posholdZeroFlowStreak = 0U;
+                }
+            } else if (isPosHold) {
+                posholdZeroFlowStreak = 0U;
+            }
+            const bool legacyMotionValid =
+                (!isPosHold && currentMotion.motion == 0xB0U);
+            if (!useFlowDisabled &&
+                (legacyMotionValid || posholdMotionValid || posholdZeroFlowValid)) {
+                if (isPosHold) {
+                    /* Pair flowData.dt 1:1 with estimator_kalman.c's 10ms rolling gyro exposure
+                     * window (which rolls posholdFlowWinGyroSum forward every 12ms across skipped
+                     * 0x30 polls), preventing 2x..6x omega*dt velocity slams after 0x30 polls. */
+                    float accumDt = measuredDt;
+                    if (accumDt < 0.005f) accumDt = 0.005f;
+                    if (accumDt > 0.030f) accumDt = 0.030f;
+                    if (posholdZeroFlowValid) {
+                        posholdZeroFlowStreak = 0U;
+                    }
+                    posholdLastEnqueuedFlowUs = nowUs;
+                    flowData.dt = accumDt;
+
+                    float dimFrac = 0.0f;
+                    if (currentMotion.shutter > 4200U) {
+                        dimFrac = (float)(currentMotion.shutter - 4200U) / 3991.0f;
+                        if (dimFrac > 1.0f) dimFrac = 1.0f;
+                    }
+                    flowData.dpixelx = posholdZeroFlowValid ? 0.0f : (float)accpx;
+                    flowData.dpixely = posholdZeroFlowValid ? 0.0f : (float)accpy;
+
+                    const float dimPenalty = 1.15f * dimFrac;
+                    float squalPenalty = 0.0f;
+                    if (currentMotion.squal < 35U) {
+                        squalPenalty = 0.85f * ((float)(35U - currentMotion.squal) / 23.0f);
+                        if (squalPenalty > 0.85f) squalPenalty = 0.85f;
+                    }
+                    const float zeroPenalty = posholdZeroFlowValid
+                                                  ? (1.35f * POSHOLD_FLOW_ZERO_STD_ADD)
+                                                  : 0.0f;
+                    float dtScale = accumDt / 0.010f;
+                    if (dtScale < 1.0f) dtScale = 1.0f;
+                    if (dtScale > 3.0f) dtScale = 3.0f;
+                    flowData.stdDevX = (POSHOLD_FLOW_STD_BASE_XY + dimPenalty + squalPenalty + zeroPenalty) * dtScale;
+                    flowData.stdDevY = flowData.stdDevX;
+                    stdFlow = flowData.stdDevX;
+                } else {
+                    flowData.dt = measuredDt;
+                }
+                if (currentMotion.motion == 0xB0U) {
+                    portENTER_CRITICAL(&flowDiagMux);
+                    flowDiag.lastMotionTick = (uint32_t)nowTick;
+                    portEXIT_CRITICAL(&flowDiagMux);
+                }
                 estimatorEnqueueFlow(&flowData);
             }
         } else {
             outlierCount++;
+            if (get_flight_mode() == POSHOLD_MODE) {
+                posholdZeroFlowStreak = 0U;
+            }
         }
     }
 }
@@ -208,10 +327,17 @@ void flowdeck2Init()
     // const DeckDriver *zRanger = deckFindDriverByName("bcZRanger2");
     // zRanger->init(NULL);
 
-    if (pmw3901Init(NCS_PIN)) {
-        xTaskCreate(flowdeckTask, FLOW_TASK_NAME, FLOW_TASK_STACKSIZE, NULL, FLOW_TASK_PRI, NULL);
-
-        isInit2 = true;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (pmw3901Init(NCS_PIN)) {
+#if !CONFIG_FREERTOS_UNICORE
+            xTaskCreatePinnedToCore(flowdeckTask, FLOW_TASK_NAME, FLOW_TASK_STACKSIZE, NULL, FLOW_TASK_PRI, NULL, 1);
+#else
+            xTaskCreate(flowdeckTask, FLOW_TASK_NAME, FLOW_TASK_STACKSIZE, NULL, FLOW_TASK_PRI, NULL);
+#endif
+            isInit2 = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
 }
 

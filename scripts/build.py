@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import hashlib
 import zipfile
 import argparse
 import re
@@ -361,6 +362,225 @@ def _get_idf_target_from_kconfig(config_symbol: str) -> str:
     )
 
 
+_EXCLUSIVE_CHOICE_GROUPS: tuple[tuple[str, ...], ...] = (
+    (
+        "CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY",
+        "CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0",
+        "CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1",
+    ),
+)
+
+
+def _parse_sdkconfig_entries(paths: list[Path]) -> dict[str, str]:
+    """Collect canonical Kconfig lines from defaults files in precedence order."""
+    entries: dict[str, str] = {}
+    set_re = re.compile(r"^(CONFIG_[A-Z0-9_]+)=(.*)$")
+    unset_re = re.compile(r"^#\s*(CONFIG_[A-Z0-9_]+)\s+is not set$")
+    for path in paths:
+        if not path.exists():
+            continue
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m_set = set_re.match(line)
+            if m_set:
+                key, val = m_set.group(1), m_set.group(2).strip()
+                if val == "n":
+                    entries[key] = f"# {key} is not set"
+                else:
+                    entries[key] = f"{key}={val}"
+                    if val == "y":
+                        for group in _EXCLUSIVE_CHOICE_GROUPS:
+                            if key in group:
+                                for sibling in group:
+                                    if sibling != key:
+                                        entries[sibling] = f"# {sibling} is not set"
+                continue
+            m_unset = unset_re.match(line)
+            if m_unset:
+                key = m_unset.group(1)
+                entries[key] = f"# {key} is not set"
+    return entries
+
+
+def _compute_defaults_digest(paths: list[Path]) -> str:
+    """Compute a deterministic SHA-256 over the active sdkconfig.defaults files."""
+    h = hashlib.sha256()
+    for path in paths:
+        h.update(path.name.encode("utf-8"))
+        h.update(b"\0")
+        if path.exists():
+            h.update(path.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _sync_profile_sdkconfig_defaults(profile_sdkconfig: Path,
+                                     defaults: list[Path],
+                                     target: str) -> int:
+    """Sync updated sdkconfig.defaults keys once per defaults change into incremental sdkconfig."""
+    if not profile_sdkconfig.exists():
+        return 0
+    ordered_paths: list[Path] = []
+    for path in defaults:
+        ordered_paths.append(path)
+        target_specific = Path(f"{path}.{target}")
+        if target_specific.exists():
+            ordered_paths.append(target_specific)
+
+    digest = _compute_defaults_digest(ordered_paths)
+    stamp_file = profile_sdkconfig.parent / ".sdkconfig-defaults.sha256"
+    if stamp_file.exists() and stamp_file.read_text(encoding="utf-8").strip() == digest:
+        return 0
+
+    desired = _parse_sdkconfig_entries(ordered_paths)
+    if not desired:
+        return 0
+
+    existing_lines = profile_sdkconfig.read_text(encoding="utf-8").splitlines()
+    current = _parse_sdkconfig_entries([profile_sdkconfig])
+    changed_keys = {
+        k for k, canonical in desired.items()
+        if current.get(k) != canonical
+    }
+    if not changed_keys:
+        stamp_file.write_text(digest + "\n", encoding="utf-8")
+        return 0
+
+    set_re = re.compile(r"^(CONFIG_[A-Z0-9_]+)=")
+    unset_re = re.compile(r"^#\s*(CONFIG_[A-Z0-9_]+)\s+is not set$")
+    updated_lines: list[str] = []
+    emitted: set[str] = set()
+    for raw_line in existing_lines:
+        stripped = raw_line.strip()
+        m_set = set_re.match(stripped)
+        m_unset = unset_re.match(stripped)
+        key = m_set.group(1) if m_set else (m_unset.group(1) if m_unset else None)
+        if key and key in changed_keys:
+            if key not in emitted:
+                updated_lines.append(desired[key])
+                emitted.add(key)
+            continue
+        updated_lines.append(raw_line)
+
+    for key, canonical in desired.items():
+        if key in changed_keys and key not in emitted:
+            updated_lines.append(canonical)
+            emitted.add(key)
+
+    profile_sdkconfig.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    stamp_file.write_text(digest + "\n", encoding="utf-8")
+    print(f"Synced {len(changed_keys)} sdkconfig default(s) into {profile_sdkconfig}")
+    return len(changed_keys)
+
+
+def _norm_tool_path(path_str: str) -> str:
+    """Case- and slash-insensitive path normalization across Windows & POSIX."""
+    return path_str.strip().strip('"').replace("\\", "/").lower()
+
+
+def _cached_cmake_var(build_dir: Path, var_name: str) -> Optional[str]:
+    """Read a cached CMake variable (e.g. CMAKE_C_COMPILER) from CMakeCache.txt."""
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.exists():
+        return None
+    pattern = re.compile(rf"^{re.escape(var_name)}:[^=]*=(.+)$")
+    for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = pattern.match(line.strip())
+        if m:
+            val = m.group(1).strip()
+            if val and not val.endswith("-NOTFOUND"):
+                return val
+    return None
+
+
+def _get_idf_tools_root() -> Path:
+    """Locate the ESP-IDF tools installation directory."""
+    env_root = os.environ.get("IDF_TOOLS_PATH", "").strip()
+    if env_root:
+        return Path(env_root) / "tools"
+    return Path.home() / ".espressif" / "tools"
+
+
+def _get_idf_supported_tool_versions(idf_path: Optional[Path], tool_name: str) -> list[str]:
+    """Read %IDF_PATH%/tools/tools.json so multi-IDF hosts pick the exact supported toolchain."""
+    if idf_path is None:
+        return []
+    manifest_path = idf_path / "tools" / "tools.json"
+    if not manifest_path.is_file():
+        return []
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+    for tool in manifest.get("tools", []):
+        if tool.get("name") != tool_name:
+            continue
+        recommended: list[str] = []
+        supported: list[str] = []
+        others: list[str] = []
+        for ver_info in tool.get("versions", []):
+            ver_name = ver_info.get("name")
+            if not isinstance(ver_name, str) or not ver_name.strip():
+                continue
+            status = str(ver_info.get("status", "")).lower()
+            if status == "recommended":
+                recommended.append(ver_name.strip())
+            elif status == "supported":
+                supported.append(ver_name.strip())
+            elif status not in ("deprecated", "unsupported"):
+                others.append(ver_name.strip())
+        return recommended + supported + others
+    return []
+
+
+def _resolve_idf_tool_executable(tool_name: str,
+                                 rel_subpath: str,
+                                 exe_names: tuple[str, ...],
+                                 *,
+                                 idf_path: Optional[Path] = None,
+                                 tools_root: Optional[Path] = None) -> Optional[Path]:
+    """Resolve an ESP-IDF tool binary strictly matching active IDF_PATH/tools/tools.json."""
+    if idf_path is None:
+        idf_env = os.environ.get("IDF_PATH", "").strip()
+        idf_path = Path(idf_env) if idf_env else None
+    if tools_root is None:
+        tools_root = _get_idf_tools_root()
+
+    supported_versions = _get_idf_supported_tool_versions(idf_path, tool_name)
+
+    # 1. Exact version match from active IDF_PATH/tools/tools.json under IDF_TOOLS_PATH/tools
+    if tools_root.is_dir() and supported_versions:
+        for ver in supported_versions:
+            candidate = tools_root / tool_name / ver / rel_subpath
+            if candidate.is_file():
+                return candidate
+
+    # 2. Active PATH exported by %IDF_PATH%/export.bat (verified against supported_versions if present)
+    for exe in exe_names:
+        found = shutil.which(exe)
+        if found:
+            found_path = Path(found)
+            if not supported_versions or any(ver in found_path.parts for ver in supported_versions):
+                return found_path
+
+    # 3. Fallback glob only when neither tools.json nor export.bat resolved the executable
+    if tools_root.is_dir():
+        candidates = sorted(
+            p for p in (tools_root / tool_name).glob(f"*/{rel_subpath}") if p.is_file()
+        )
+        if supported_versions:
+            matched = [c for c in candidates if any(ver in c.parts for ver in supported_versions)]
+            if matched:
+                return matched[-1]
+        elif candidates:
+            return candidates[-1]
+
+    return None
+
+
 def _sdkconfig_target(sdkconfig: Path) -> Optional[str]:
     """Return CONFIG_IDF_TARGET from a profile sdkconfig, if available."""
     if not sdkconfig.exists():
@@ -385,31 +605,59 @@ def _cached_build_directory(build_dir: Path) -> Optional[Path]:
     return None
 
 
+def _sanitize_and_prepend_idf_tool_paths(idf_root: Path) -> None:
+    """Keep PATH aligned with active IDF_PATH/tools/tools.json when multiple IDFs share IDF_TOOLS_PATH."""
+    tools_root = _get_idf_tools_root()
+    tool_specs = (
+        ("cmake", "bin/cmake.exe", ("cmake.exe", "cmake")),
+        ("ninja", "ninja.exe", ("ninja.exe", "ninja")),
+        ("xtensa-esp-elf", "xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc.exe", ("xtensa-esp32s3-elf-gcc.exe", "xtensa-esp32s3-elf-gcc")),
+        ("riscv32-esp-elf", "riscv32-esp-elf/bin/riscv32-esp-elf-gcc.exe", ("riscv32-esp-elf-gcc.exe", "riscv32-esp-elf-gcc")),
+    )
+
+    preferred_dirs: list[str] = []
+    disallowed_prefixes: list[str] = []
+    for tool_name, rel_subpath, exe_names in tool_specs:
+        supported = _get_idf_supported_tool_versions(idf_root, tool_name)
+        exe = _resolve_idf_tool_executable(
+            tool_name, rel_subpath, exe_names, idf_path=idf_root, tools_root=tools_root
+        )
+        if exe is not None:
+            preferred_dirs.append(str(exe.parent))
+        if supported and (tools_root / tool_name).is_dir():
+            for child in (tools_root / tool_name).iterdir():
+                if child.is_dir() and child.name not in supported:
+                    disallowed_prefixes.append(_norm_tool_path(str(child)) + "/")
+
+    raw_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    filtered_entries: list[str] = []
+    for entry in raw_entries:
+        norm_entry = _norm_tool_path(entry) + "/"
+        if any(norm_entry.startswith(bad) for bad in disallowed_prefixes):
+            continue
+        filtered_entries.append(entry)
+
+    seen: set[str] = set()
+    merged: list[str] = []
+    for entry in preferred_dirs + filtered_entries:
+        key = _norm_tool_path(entry)
+        if key not in seen:
+            seen.add(key)
+            merged.append(entry)
+    os.environ["PATH"] = os.pathsep.join(merged)
+
+
 def _idf_py_command() -> list[str]:
     """Use the same Python environment as build.bat to run ESP-IDF."""
     idf_path = os.environ.get("IDF_PATH")
     if not idf_path:
         raise EnvironmentError("IDF_PATH is not set; run build.bat from an ESP-IDF shell")
-    idf_py = Path(idf_path) / "tools" / "idf.py"
+    idf_root = Path(idf_path)
+    idf_py = idf_root / "tools" / "idf.py"
     if not idf_py.exists():
         raise FileNotFoundError(f"Cannot find {idf_py}")
 
-    # Be tolerant of Windows installations where export.bat activates the
-    # compiler but omits locally installed CMake/Ninja directories.
-    tools_path = Path(os.environ.get("IDF_TOOLS_PATH", "")) / "tools"
-    extra_path: list[str] = []
-    for pattern in (
-        "cmake/*/bin",
-        "ninja/*",
-        "xtensa-esp-elf/*/xtensa-esp-elf/bin",
-        "riscv32-esp-elf/*/riscv32-esp-elf/bin",
-    ):
-        matches = sorted(path for path in tools_path.glob(pattern) if path.is_dir())
-        if matches:
-            extra_path.append(str(matches[-1]))
-    if extra_path:
-        os.environ["PATH"] = os.pathsep.join(extra_path + [os.environ.get("PATH", "")])
-
+    _sanitize_and_prepend_idf_tool_paths(idf_root)
     return [sys.executable, str(idf_py)]
 
 
@@ -484,39 +732,57 @@ def build_tiny_drone(board_name: str, variant: str) -> None:
         f"-DSDKCONFIG_DEFAULTS={';'.join(str(path) for path in defaults)}",
     ]
 
-    ninja_candidates = sorted(
-        (Path(os.environ.get("IDF_TOOLS_PATH", "")) / "tools" / "ninja").glob("*/ninja.exe")
-    )
-    if ninja_candidates:
-        common_args.append(f"-DCMAKE_MAKE_PROGRAM={ninja_candidates[-1]}")
+    os.environ.pop("IDF_TARGET", None)
+    idf_py = _idf_py_command()
 
-    tool_root = Path(os.environ.get("IDF_TOOLS_PATH", "")) / "tools"
+    ninja_exe = _resolve_idf_tool_executable("ninja", "ninja.exe", ("ninja.exe", "ninja"))
+    if ninja_exe is not None:
+        common_args.append(f"-DCMAKE_MAKE_PROGRAM={ninja_exe}")
+
+    gcc: Optional[Path] = None
+    compiler_prefix = ""
     if target == "esp32s3":
         compiler_prefix = "xtensa-esp32s3-elf"
-        compiler_candidates = sorted(
-            (tool_root / "xtensa-esp-elf").glob(
-                f"*/xtensa-esp-elf/bin/{compiler_prefix}-gcc.exe"
-            )
+        gcc = _resolve_idf_tool_executable(
+            "xtensa-esp-elf",
+            f"xtensa-esp-elf/bin/{compiler_prefix}-gcc.exe",
+            (f"{compiler_prefix}-gcc.exe", f"{compiler_prefix}-gcc"),
         )
     elif target == "esp32c3":
         compiler_prefix = "riscv32-esp-elf"
-        compiler_candidates = sorted(
-            (tool_root / "riscv32-esp-elf").glob(
-                f"*/riscv32-esp-elf/bin/{compiler_prefix}-gcc.exe"
-            )
+        gcc = _resolve_idf_tool_executable(
+            "riscv32-esp-elf",
+            f"riscv32-esp-elf/bin/{compiler_prefix}-gcc.exe",
+            (f"{compiler_prefix}-gcc.exe", f"{compiler_prefix}-gcc"),
         )
-    else:
-        compiler_candidates = []
 
-    if compiler_candidates:
-        gcc = compiler_candidates[-1]
+    if gcc is not None:
         compiler_bin = gcc.parent
+        gxx_name = f"{compiler_prefix}-g++.exe" if gcc.suffix.lower() == ".exe" else f"{compiler_prefix}-g++"
+        prog_paths = [str(compiler_bin)]
+        if ninja_exe is not None:
+            prog_paths.append(str(ninja_exe.parent))
         common_args.extend([
-            f"-DCMAKE_PROGRAM_PATH={compiler_bin};{ninja_candidates[-1].parent if ninja_candidates else ''}",
+            f"-DCMAKE_PROGRAM_PATH={';'.join(prog_paths)}",
             f"-DCMAKE_C_COMPILER={gcc}",
-            f"-DCMAKE_CXX_COMPILER={compiler_bin / (compiler_prefix + '-g++.exe')}",
+            f"-DCMAKE_CXX_COMPILER={compiler_bin / gxx_name}",
             f"-DCMAKE_ASM_COMPILER={gcc}",
         ])
+
+        # Self-heal if a previous run cached a mismatched compiler (e.g. esp-15.2.0 under IDF 5.5.3)
+        for cache_var, expected in (
+            ("CMAKE_C_COMPILER", gcc),
+            ("CMAKE_CXX_COMPILER", compiler_bin / gxx_name),
+            ("CMAKE_ASM_COMPILER", gcc),
+        ):
+            cached_val = _cached_cmake_var(build_dir, cache_var)
+            if cached_val and _norm_tool_path(cached_val) != _norm_tool_path(str(expected)):
+                print(
+                    f"Cached {cache_var} ({cached_val}) mismatches active ESP-IDF toolchain ({expected}); "
+                    f"regenerating {build_dir}"
+                )
+                shutil.rmtree(build_dir)
+                break
 
     print(f"Board:  {board_name}")
     print(f"Target: {target}")
@@ -524,9 +790,6 @@ def build_tiny_drone(board_name: str, variant: str) -> None:
     print(f"Config: CONFIG_{config_symbol}=y")
     print(f"Profile: {profile_root}")
     print(f"Build:   {build_dir}")
-
-    os.environ.pop("IDF_TARGET", None)
-    idf_py = _idf_py_command()
 
     # set-target invalidates the CMake cache, so only run it for a new profile
     # or when the profile was previously created for a different chip.
@@ -538,6 +801,8 @@ def build_tiny_drone(board_name: str, variant: str) -> None:
         if build_dir.exists() and not (build_dir / "CMakeCache.txt").exists():
             shutil.rmtree(build_dir)
         subprocess.run(idf_py + common_args + ["set-target", target], check=True)
+    else:
+        _sync_profile_sdkconfig_defaults(profile_sdkconfig, defaults, target)
 
     subprocess.run(idf_py + common_args + ["build"], check=True)
     _activate_build_profile(project_root, profile_root, build_dir, board_name)

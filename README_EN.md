@@ -52,6 +52,17 @@ The software is released under the [GPL-3.0 License](LICENSE), and the [hardware
 
 Watch the drone in action, then choose the tutorial that matches your current stage of assembly.
 
+<a name="position-hold-demo"></a>
+<a name="video-position-hold"></a>
+<details open>
+<summary><strong>Tiny-Drone Position-Hold Improvement (Chinese video)</strong></summary>
+
+[Play video](https://www.lekaiwu.cn/tiny-drone/#video-position-hold) · [Watch on Bilibili](https://www.bilibili.com/video/BV1MkmUzREvT/)
+
+</details>
+
+### Phone and Remote Controller Demo
+
 <p align="center">
   <img src="assets/tiny-drone/demo.webp" alt="Tiny-Drone indoor flight, browser control and dedicated controller demonstrations" width="798">
 </p>
@@ -881,6 +892,7 @@ The firmware is based on Espressif's [ESP-Drone](https://github.com/espressif/es
 
 | Date | Update |
 | --- | --- |
+| 2026-12-20 | Released firmware 01.00.06 (No-RID): fixed intermittent Wi-Fi hotspot visibility on some modules (including N16R8), reduced video horizontal banding, and synced position-hold/altitude-hold stability, softer stick expo, and one-tap motor check |
 | 2026-12-03 | Updated the recommended battery and expanded troubleshooting |
 | 2026-10-28 | Improved documentation layout |
 | 2026-10-08 | Added the online firmware flasher |

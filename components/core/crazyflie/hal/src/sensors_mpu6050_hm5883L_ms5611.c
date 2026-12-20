@@ -156,6 +156,8 @@ STATIC_MEM_QUEUE_ALLOC(barometerDataQueue, 1, sizeof(baro_t));
 
 static xSemaphoreHandle sensorsDataReady;
 static xSemaphoreHandle dataReady;
+static StaticSemaphore_t dataReadyStaticBuffer;
+static volatile bool sensorsLoopActive = false;
 
 static bool isInit = false;
 static sensorData_t sensorData;
@@ -284,9 +286,17 @@ static void sensorsTask(void *param)
     sensorsSetupSlaveRead(); //
     DEBUG_PRINTD("xTaskCreate sensorsTask SetupSlave done");
 
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    sensorsLoopActive = true;
+
     while (1) {
         #if !CONFIG_USING_DATA_READY_CHECK
-        vTaskDelay(M2T(1));
+        const TickType_t nowTick = xTaskGetTickCount();
+        if ((TickType_t)(nowTick - lastWakeTime) >= M2T(3)) {
+            lastWakeTime = nowTick;
+        }
+        vTaskDelayUntil(&lastWakeTime, M2T(1));
+        imuIntTimestamp = usecTimestamp();
         #else
         /* mpu6050 interrupt trigger: data is ready to be read */
         if (pdTRUE == xSemaphoreTake(sensorsDataReady, portMAX_DELAY)) 
@@ -327,10 +337,10 @@ static void sensorsTask(void *param)
                 xQueueOverwrite(barometerDataQueue, &sensorData.baro);
             }
 
-            #if CONFIG_USING_DATA_READY_CHECK
-            /* sensors step 4- Unlock stabilizer task */
-            xSemaphoreGive(dataReady);
-            #endif
+            /* sensors step 4- Unlock stabilizer task in deterministic 1.000 kHz lockstep */
+            if (dataReady != NULL) {
+                xSemaphoreGive(dataReady);
+            }
 #ifdef DEBUG_EP2
             DEBUG_PRINT_LOCAL("ax = %f,  ay = %f,  az = %f,  gx = %f,  gy = %f,  gz = %f , hx = %f , hy = %f, hz =%f \n", sensorData.acc.x, sensorData.acc.y, sensorData.acc.z, sensorData.gyro.x, sensorData.gyro.y, sensorData.gyro.z, sensorData.mag.x, sensorData.mag.y, sensorData.mag.z);
 #endif
@@ -343,7 +353,11 @@ void sensorsMpu6050Hmc5883lMs5611WaitDataReady(void)
     #if CONFIG_USING_DATA_READY_CHECK
     xSemaphoreTake(dataReady, portMAX_DELAY);
     #else
-    vTaskDelay(M2T(1));
+    if (sensorsLoopActive && dataReady != NULL) {
+        xSemaphoreTake(dataReady, M2T(2));
+    } else {
+        vTaskDelay(M2T(1));
+    }
     #endif
 }
 
@@ -361,12 +375,16 @@ void processBarometerMeasurements(const uint8_t *buffer)
         {
             float pressurePa = 0.0f;
             float temperatureC = 0.0f;
-            nextBarometerRead = now + M2T(80);
+            const bool fastAltBaro = (get_flight_mode() == ALTHOLD_MODE);
+            nextBarometerRead = now + (fastAltBaro ? M2T(15) : M2T(80));
 
             if (barometerRead(&barometer, &pressurePa, &temperatureC)) 
             {
                 const float asl = 44330.0f * (1.0f - powf(pressurePa / 101325.0f, 0.19029495f));
                 if (isfinite(asl)) {
+                    if (fastAltBaro) {
+                        nextBarometerRead = now + M2T(58);
+                    }
                     sensorData.baro.pressure = pressurePa * 0.01f;
                     sensorData.baro.temperature = temperatureC;
                     sensorData.baro.asl = asl;
@@ -459,6 +477,7 @@ void processAccGyroMeasurements(const uint8_t *buffer)
 
     sensorData.gyro.y = (gyroRaw.y - gyroBias.y) * SENSORS_DEG_PER_LSB_CFG;
     sensorData.gyro.z = (gyroRaw.z - gyroBias.z) * SENSORS_DEG_PER_LSB_CFG;
+    const Axis3f preLpfGyro = sensorData.gyro;
     /* sensors step 2.5 low pass filter */
     applyAxis3fLpf((lpf2pData *)(&gyroLpf), &sensorData.gyro);
  
@@ -469,6 +488,7 @@ void processAccGyroMeasurements(const uint8_t *buffer)
 
     /* sensors step 2.6 Compensate for a miss-aligned accelerometer. */
     sensorsAccAlignToGravity(&accScaled, &sensorData.acc);
+    sensorsPublishPreLpfSample(&sensorData.acc, &preLpfGyro);
     applyAxis3fLpf((lpf2pData *)(&accLpf), &sensorData.acc);
 }
 
@@ -476,7 +496,7 @@ static void sensorsDeviceInit(void)
 {
     isMagnetometerPresent = false;
     isBarometerPresent = false;
-    positionEstimatorAltitudeEnableRobustFusion(false);
+    positionEstimatorAltitudeConfigureSensors(false, false);
 
     // Wait for sensors to startup
     while (xTaskGetTickCount() < 2000){
@@ -667,14 +687,24 @@ static void sensorsDeviceInit(void)
     }
 #endif
 
+    {
+        bool hasTofSensor = false;
+#ifdef SENSORS_ENABLE_RANGE_VL53L1X
+        hasTofSensor = hasTofSensor || isVl53l1xPresent;
+#endif
+#ifdef SENSORS_ENABLE_RANGE_VL53L0X
+        hasTofSensor = hasTofSensor || isVl53l0xPresent;
+#endif
+        positionEstimatorAltitudeConfigureSensors(isBarometerPresent, hasTofSensor);
+    }
+
     if (isVl53l1xPresent) {
         setCommandermode(isPmw3901Present ? POSHOLD_MODE : ALTHOLD_MODE);
     }
 #ifdef SENSORS_ENABLE_PRESSURE_BAROMETER
     else if (isBarometerPresent) {
-        /* The existing altitude estimator fuses barometer height with the
-         * gravity-compensated accelerometer vertical velocity. The existing
-         * position PID then supplies altitude and vertical-speed cascades. */
+        /* The altitude estimator fuses barometer height (and ToF when present)
+         * with gravity-compensated accelerometer vertical velocity. */
         setCommandermode(ALTHOLD_MODE);
     }
 #endif
@@ -765,7 +795,11 @@ static void sensorsTaskInit(void)
   magnetometerDataQueue = STATIC_MEM_QUEUE_CREATE(magnetometerDataQueue);
   barometerDataQueue = STATIC_MEM_QUEUE_CREATE(barometerDataQueue);
 
-  STATIC_MEM_TASK_CREATE(sensorsTask, sensorsTask, SENSORS_TASK_NAME, NULL, SENSORS_TASK_PRI);
+  if (dataReady == NULL) {
+    dataReady = xSemaphoreCreateBinaryStatic(&dataReadyStaticBuffer);
+  }
+
+  STATIC_MEM_TASK_CREATE_PINNED(sensorsTask, sensorsTask, SENSORS_TASK_NAME, NULL, SENSORS_TASK_PRI, 1);
   DEBUG_PRINTD("xTaskCreate sensorsTask \n");
 }
 
@@ -806,7 +840,9 @@ static void sensorsInterruptInit(void)
     };
 
     sensorsDataReady = xSemaphoreCreateBinary();
-    dataReady = xSemaphoreCreateBinary();
+    if (dataReady == NULL) {
+        dataReady = xSemaphoreCreateBinaryStatic(&dataReadyStaticBuffer);
+    }
     gpio_config(&io_conf);
     //install gpio isr service
     //portDISABLE_INTERRUPTS();
@@ -824,6 +860,16 @@ static void sensorsInterruptInit(void)
 
 }
 
+#if !CONFIG_FREERTOS_UNICORE
+static void sensors_init_core1_task(void *arg)
+{
+    SemaphoreHandle_t doneSem = (SemaphoreHandle_t)arg;
+    sensorsDeviceInit();
+    xSemaphoreGive(doneSem);
+    vTaskDelete(NULL);
+}
+#endif
+
 void sensorsMpu6050Hmc5883lMs5611Init(void)
 {
     if (isInit) {
@@ -831,7 +877,29 @@ void sensorsMpu6050Hmc5883lMs5611Init(void)
     }
 
     sensorsBiasObjInit(&gyroBiasRunning);
+#if !CONFIG_FREERTOS_UNICORE
+    /* Execute sensorsDeviceInit() on Core 1 so I2C0 (MPU6050 400 kHz), I2C1 (VL53L1X),
+     * and SPI (PMW3901) hardware interrupts are allocated strictly on Core 1,
+     * completely isolated from Core 0 Wi-Fi MAC, lwIP, and OV2640 Camera DMA ISRs. */
+    if (xPortGetCoreID() != 1) {
+        SemaphoreHandle_t initSem = xSemaphoreCreateBinary();
+        if (initSem != NULL &&
+            xTaskCreatePinnedToCore(sensors_init_core1_task, "sens_init1", 4096U,
+                                    initSem, 6, NULL, 1) == pdPASS) {
+            xSemaphoreTake(initSem, portMAX_DELAY);
+            vSemaphoreDelete(initSem);
+        } else {
+            if (initSem != NULL) {
+                vSemaphoreDelete(initSem);
+            }
+            sensorsDeviceInit();
+        }
+    } else {
+        sensorsDeviceInit();
+    }
+#else
     sensorsDeviceInit();
+#endif
     sensorsInterruptInit();
     sensorsTaskInit();
     isInit = true;

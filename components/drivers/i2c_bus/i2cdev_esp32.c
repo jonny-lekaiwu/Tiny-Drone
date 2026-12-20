@@ -49,7 +49,40 @@
 
 
 
-static portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_lock __attribute__((unused)) = portMUX_INITIALIZER_UNLOCKED;
+#define I2CDEV_FAST_BUS_XFER_TIMEOUT_MS  8
+#define I2CDEV_SLOW_BUS_XFER_TIMEOUT_MS  25
+#define I2CDEV_MUTEX_WAIT_MS             60
+
+static inline int i2cdev_hw_xfer_timeout_ms(const I2C_Dev *dev)
+{
+    /* 400 kHz IMU bus (I2C0): 14-byte burst takes 0.38 ms -> 8 ms (>20x margin)
+     * ensures sub-centisecond recovery on mid-flight EMI without starving IMU.
+     * 100 kHz ToF deck bus (I2C1): multi-byte VL53L1X config + Wi-Fi/Cam ISR
+     * preemption at boot needs 25 ms so ESP-IDF 5.5 never hits a false 15 ms
+     * queue timeout that leaves the hardware FSM wedged in bus_busy. */
+    if (dev != NULL && dev->cfg != NULL && dev->cfg->i2cClockSpeed >= 400000U)
+    {
+        return I2CDEV_FAST_BUS_XFER_TIMEOUT_MS;
+    }
+    return I2CDEV_SLOW_BUS_XFER_TIMEOUT_MS;
+}
+
+static inline bool i2cdev_hw_should_recover(esp_err_t err)
+{
+    return (err == ESP_ERR_TIMEOUT) || (err == ESP_ERR_INVALID_STATE);
+}
+
+static inline void i2cdev_hw_recover_bus(I2C_Dev *dev)
+{
+    if (dev != NULL && !dev->is_sw_i2c && dev->bus_handle != NULL)
+    {
+        /* Reset ESP32 hardware I2C FSM & emit hardware I2C_SLV_RST SCL clear
+         * pulses (< 120 us) so a single transient EMI/clock-stretch timeout
+         * never wedges the bus in "I2C bus is still busy". */
+        (void)i2c_master_bus_reset(dev->bus_handle);
+    }
+}
 
 #if CONFIG_USING_GPIO_REG 
 
@@ -58,7 +91,7 @@ static portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
 #include <driver/gpio.h> 
 #include <rom/ets_sys.h> 
  
-#define i2c_hw_t I2cDef  
+#define i2c_hw_t const I2cDef  
 
 static inline void gpio_enable(uint8_t pin)
 {
@@ -300,7 +333,7 @@ bool i2cdevReadReg8(I2C_Dev *dev, uint8_t devAddress, uint8_t memAddress,
         return false;
     }
 
-    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2C_TIMEOUT)) == pdFALSE) {
+    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2CDEV_MUTEX_WAIT_MS)) == pdFALSE) {
         return false;
     }
 
@@ -315,23 +348,32 @@ bool i2cdevReadReg8(I2C_Dev *dev, uint8_t devAddress, uint8_t memAddress,
         }
         else
         {
-            if (memAddress != I2C_NO_MEM_ADDR)
+            const int xferTimeoutMs = i2cdev_hw_xfer_timeout_ms(dev);
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                err = i2c_master_transmit_receive(
-                        handle,
-                        &memAddress,
-                        1,
-                        data,
-                        len,
-                        15);
-            }
-            else
-            {
-                err = i2c_master_receive(
-                        handle,
-                        data,
-                        len,
-                        15);
+                if (memAddress != I2C_NO_MEM_ADDR)
+                {
+                    err = i2c_master_transmit_receive(
+                            handle,
+                            &memAddress,
+                            1,
+                            data,
+                            len,
+                            xferTimeoutMs);
+                }
+                else
+                {
+                    err = i2c_master_receive(
+                            handle,
+                            data,
+                            len,
+                            xferTimeoutMs);
+                }
+                if (err == ESP_OK || !i2cdev_hw_should_recover(err))
+                {
+                    break;
+                }
+                i2cdev_hw_recover_bus(dev);
             }
         }
     }
@@ -399,7 +441,7 @@ bool i2cdevReadReg16(I2C_Dev *dev, uint8_t devAddress, uint16_t memAddress,
         return false;
     }
 
-    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2C_TIMEOUT)) == pdFALSE) {
+    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2CDEV_MUTEX_WAIT_MS)) == pdFALSE) {
         return false;
     }
 
@@ -418,30 +460,39 @@ bool i2cdevReadReg16(I2C_Dev *dev, uint8_t devAddress, uint16_t memAddress,
         }
         else
         {
-            if (memAddress != I2C_NO_MEM_ADDR)
+            const int xferTimeoutMs = i2cdev_hw_xfer_timeout_ms(dev);
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                err = i2c_master_transmit_receive(
-                        handle,
-                        memAddress8,
-                        2,
-                        data,
-                        len,
-                        15);
-            }
-            else
-            {
-                err = i2c_master_receive(
-                        handle,
-                        data,
-                        len,
-                        15);
+                if (memAddress != I2C_NO_INTERNAL_ADDRESS)
+                {
+                    err = i2c_master_transmit_receive(
+                            handle,
+                            memAddress8,
+                            2,
+                            data,
+                            len,
+                            xferTimeoutMs);
+                }
+                else
+                {
+                    err = i2c_master_receive(
+                            handle,
+                            data,
+                            len,
+                            xferTimeoutMs);
+                }
+                if (err == ESP_OK || !i2cdev_hw_should_recover(err))
+                {
+                    break;
+                }
+                i2cdev_hw_recover_bus(dev);
             }
         }
     }
     else
     {
         //portENTER_CRITICAL(&g_lock); 
-        if (memAddress != I2C_NO_MEM_ADDR) 
+        if (memAddress != I2C_NO_INTERNAL_ADDRESS) 
         {   
             sw_i2c_master_start(dev->cfg); 
             err = sw_i2c_master_write_byte(dev->cfg, (devAddress << 1) | I2C_MASTER_WRITE);  
@@ -562,7 +613,7 @@ bool i2cdevWriteReg8(I2C_Dev *dev, uint8_t devAddress, uint8_t memAddress,
         return false;
     }
 
-    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2C_TIMEOUT)) == pdFALSE) {
+    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2CDEV_MUTEX_WAIT_MS)) == pdFALSE) {
         return false;
     }
 
@@ -576,17 +627,42 @@ bool i2cdevWriteReg8(I2C_Dev *dev, uint8_t devAddress, uint8_t memAddress,
         }
         else
         {
-            uint8_t tx[len + 1];
-
-            tx[0] = memAddress;
-
-            memcpy(&tx[1], data, len);
-
-            err = i2c_master_transmit(
-                    handle,
-                    tx,
-                    len + 1,
-                    15); 
+            const int xferTimeoutMs = i2cdev_hw_xfer_timeout_ms(dev);
+            uint8_t tx[len + 1U];
+            const uint8_t *txPtr = tx;
+            size_t txLen = 0U;
+            if (memAddress != I2C_NO_MEM_ADDR)
+            {
+                tx[0] = memAddress;
+                if (len > 0U && data != NULL)
+                {
+                    memcpy(&tx[1], data, len);
+                }
+                txLen = (size_t)len + 1U;
+            }
+            else if (len > 0U && data != NULL)
+            {
+                txPtr = data;
+                txLen = (size_t)len;
+            }
+            else
+            {
+                tx[0] = 0U;
+                txLen = 0U;
+            }
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                err = i2c_master_transmit(
+                        handle,
+                        txPtr,
+                        txLen,
+                        xferTimeoutMs);
+                if (err == ESP_OK || !i2cdev_hw_should_recover(err))
+                {
+                    break;
+                }
+                i2cdev_hw_recover_bus(dev);
+            }
         }
     }
     else
@@ -641,7 +717,7 @@ bool i2cdevWriteReg16(I2C_Dev *dev, uint8_t devAddress, uint16_t memAddress,
         return false;
     }
 
-    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2C_TIMEOUT)) == pdFALSE)
+    if (xSemaphoreTake(dev->isBusFreeMutex, M2T(I2CDEV_MUTEX_WAIT_MS)) == pdFALSE)
     { 
         return false;
     }
@@ -661,17 +737,37 @@ bool i2cdevWriteReg16(I2C_Dev *dev, uint8_t devAddress, uint16_t memAddress,
         }
         else
         {
-            uint8_t tx[len + 2];
-
-            memcpy(tx, memAddress8, 2);
-
-            memcpy(&tx[2], data, len);
-
-            err = i2c_master_transmit(
-                    handle,
-                    tx,
-                    len + 2,
-                    15);
+            const int xferTimeoutMs = i2cdev_hw_xfer_timeout_ms(dev);
+            uint8_t tx[len + 2U];
+            const uint8_t *txPtr = tx;
+            size_t txLen = 0U;
+            if (memAddress != I2C_NO_INTERNAL_ADDRESS)
+            {
+                memcpy(tx, memAddress8, 2U);
+                if (len > 0U && data != NULL)
+                {
+                    memcpy(&tx[2], data, len);
+                }
+                txLen = (size_t)len + 2U;
+            }
+            else if (len > 0U && data != NULL)
+            {
+                txPtr = data;
+                txLen = (size_t)len;
+            }
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                err = i2c_master_transmit(
+                        handle,
+                        txPtr,
+                        txLen,
+                        xferTimeoutMs);
+                if (err == ESP_OK || !i2cdev_hw_should_recover(err))
+                {
+                    break;
+                }
+                i2cdev_hw_recover_bus(dev);
+            }
         }
     }
     else
@@ -684,7 +780,7 @@ bool i2cdevWriteReg16(I2C_Dev *dev, uint8_t devAddress, uint16_t memAddress,
             goto end_read; 
         }
 
-        if (memAddress != I2C_NO_MEM_ADDR) 
+        if (memAddress != I2C_NO_INTERNAL_ADDRESS) 
         {  
             err = sw_i2c_master_write(dev->cfg, memAddress8, 2);
             if (err)

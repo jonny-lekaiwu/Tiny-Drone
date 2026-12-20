@@ -287,7 +287,7 @@ int motorsGetRatio(uint32_t id)
 
 void motorsBeep(int id, bool enable, uint16_t frequency, uint16_t ratio)
 {
-    uint32_t freq_hz = 15000;
+    uint32_t freq_hz = frequency_now;
     ASSERT(id < NBR_OF_MOTORS);
     if (ratio != 0) {
         ratio = (uint16_t)(0.05*(1<<16));

@@ -72,7 +72,7 @@ void infoInit()
 {
   infoPacketQueue = STATIC_MEM_QUEUE_CREATE(infoPacketQueue);
   ASSERT(infoPacketQueue);
-  STATIC_MEM_TASK_CREATE(infoTask, infoTask, INFO_TASK_NAME, NULL, INFO_TASK_PRI);
+  STATIC_MEM_TASK_CREATE_PINNED(infoTask, infoTask, INFO_TASK_NAME, NULL, INFO_TASK_PRI, 0);
   crtpRegisterPortCB(CRTP_PORT_SETPOINT_HL, infoCrtpCallback);
 }
 

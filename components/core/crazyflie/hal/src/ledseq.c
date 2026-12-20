@@ -224,7 +224,11 @@ void ledseqInit() {
   ledseqMutex = xSemaphoreCreateMutex();
 
   ledseqCmdQueue = xQueueCreate(10, sizeof(struct ledseqCmd_s));
+#if !CONFIG_FREERTOS_UNICORE
+  xTaskCreatePinnedToCore(lesdeqCmdTask, LEDSEQCMD_TASK_NAME, LEDSEQCMD_TASK_STACKSIZE, NULL, LEDSEQCMD_TASK_PRI, NULL, 0);
+#else
   xTaskCreate(lesdeqCmdTask, LEDSEQCMD_TASK_NAME, LEDSEQCMD_TASK_STACKSIZE, NULL, LEDSEQCMD_TASK_PRI, NULL);
+#endif
 
   isInit = true;
 }

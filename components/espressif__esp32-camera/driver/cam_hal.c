@@ -52,9 +52,12 @@
 #else
 #define CAM_TASK_STACK             (4*1024)
 #endif
+#define CAM_TASK_STACK_DRAM_JPEG   (3584)
+#define CAM_TASK_PRIO_CORE0        ((configMAX_PRIORITIES > 6) ? (configMAX_PRIORITIES - 6) : 1)
 
 static const char *TAG = "cam_hal";
 static cam_obj_t *cam_obj = NULL;
+static bool s_cam_standby = false;
 #if defined(CONFIG_CAMERA_PSRAM_DMA)
 #define CAMERA_PSRAM_DMA_ENABLED CONFIG_CAMERA_PSRAM_DMA
 #else
@@ -296,8 +299,10 @@ static void cam_task(void *arg)
                 if (cam_event == CAM_IN_SUC_EOF_EVENT) {
                     if(!cam_obj->psram_mode){
                         if (cam_obj->fb_size < (frame_buffer_event->len + pixels_per_dma)) {
-                            ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FB-OVF\r\n"));
+                            static uint16_t warn_fb_ovf_cnt = 0;
+                            CAM_WARN_THROTTLE(warn_fb_ovf_cnt, "FB-OVF");
                             ll_cam_stop(cam_obj);
+                            cam_obj->state = CAM_STATE_IDLE;
                             continue;
                         }
                         frame_buffer_event->len += ll_cam_memcpy(cam_obj,
@@ -374,7 +379,8 @@ static void cam_task(void *arg)
                         if (cam_obj->jpeg_mode) {
                             if (!cam_obj->psram_mode) {
                                 if (cam_obj->fb_size < (frame_buffer_event->len + pixels_per_dma)) {
-                                    ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FB-OVF\r\n"));
+                                    static uint16_t warn_vsync_fb_ovf_cnt = 0;
+                                    CAM_WARN_THROTTLE(warn_vsync_fb_ovf_cnt, "FB-OVF-VSYNC");
                                     cnt--;
                                 } else {
                                     frame_buffer_event->len += ll_cam_memcpy(cam_obj,
@@ -544,6 +550,9 @@ esp_err_t cam_init(const camera_config_t *config)
     cam_obj->swap_data = 0;
     cam_obj->vsync_pin = config->pin_vsync;
     cam_obj->vsync_invert = true;
+    cam_obj->xclk_pin = config->pin_xclk;
+    cam_obj->xclk_freq_hz = (uint32_t)config->xclk_freq_hz;
+    s_cam_standby = false;
 
     ll_cam_set_pin(cam_obj, config);
     ret = ll_cam_config(cam_obj, config);
@@ -586,6 +595,13 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
     if(cam_obj->jpeg_mode){
 #ifdef CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO
         cam_obj->recv_size = cam_obj->width * cam_obj->height / 5;
+        if (!cam_obj->psram_mode && cam_obj->width == 320 &&
+            cam_obj->height == 240) {
+            /* Size non-PSRAM JPEG framebuffer to 14 KB (14,336 B; 13,312 B max
+             * JPEG payload) so 320x240 <-> 480x272 dual-profile switching runs
+             * with zero FB-OVF while preserving +4 KB extra internal DRAM. */
+            cam_obj->recv_size = 14336;
+        }
 #else
         cam_obj->recv_size = CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE;
 #endif
@@ -615,14 +631,16 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
     ret = ll_cam_init_isr(cam_obj);
     CAM_CHECK_GOTO(ret == ESP_OK, "cam intr alloc failed", err);
 
-#define CONFIG_CAMERA_CORE1 0
-
-#if CONFIG_CAMERA_CORE0
-    xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, 0);
-#elif CONFIG_CAMERA_CORE1
-    xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, 7, &cam_obj->task_handle, 1);
+    const uint32_t camTaskStack = (!cam_obj->psram_mode && cam_obj->jpeg_mode)
+                                      ? CAM_TASK_STACK_DRAM_JPEG
+                                      : CAM_TASK_STACK;
+#if !CONFIG_FREERTOS_UNICORE
+    /* Pin cam_task to Core 0 strictly below ESP-IDF Wi-Fi (23) and sys_evt (20),
+     * above lwIP tcpip (18), so GDMA copies never preempt Wi-Fi beacons/probes
+     * or Core 1 1 kHz flight-control tasks. */
+    xTaskCreatePinnedToCore(cam_task, "cam_task", camTaskStack, NULL, CAM_TASK_PRIO_CORE0, &cam_obj->task_handle, 0);
 #else
-    xTaskCreate(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle);
+    xTaskCreate(cam_task, "cam_task", camTaskStack, NULL, CAM_TASK_PRIO_CORE0, &cam_obj->task_handle);
 #endif
 
     ESP_LOGI(TAG, "cam config ok");
@@ -670,6 +688,7 @@ esp_err_t cam_deinit(void)
 
     free(cam_obj);
     cam_obj = NULL;
+    s_cam_standby = false;
     return ESP_OK;
 }
 
@@ -682,6 +701,47 @@ void cam_stop(void)
 void cam_start(void)
 {
     ll_cam_vsync_intr_enable(cam_obj, true);
+}
+
+void cam_set_standby(bool standby)
+{
+    if (!cam_obj || standby == s_cam_standby) {
+        return;
+    }
+
+    if (standby) {
+        cam_stop();
+        vTaskDelay(pdMS_TO_TICKS(3));
+        cam_obj->state = CAM_STATE_IDLE;
+        if (cam_obj->event_queue) {
+            xQueueReset(cam_obj->event_queue);
+        }
+        if (cam_obj->frame_buffer_queue) {
+            camera_fb_t *stale = NULL;
+            while (xQueueReceive(cam_obj->frame_buffer_queue, &stale, 0) == pdTRUE) {
+                if (stale) {
+                    cam_give(stale);
+                }
+            }
+        }
+        cam_give_all();
+#if CONFIG_IDF_TARGET_ESP32S3
+        ll_cam_set_xclk_enable(cam_obj, false);
+#endif
+        s_cam_standby = true;
+    } else {
+#if CONFIG_IDF_TARGET_ESP32S3
+        ll_cam_set_xclk_enable(cam_obj, true);
+#endif
+        vTaskDelay(pdMS_TO_TICKS(10));
+        cam_obj->state = CAM_STATE_IDLE;
+        if (cam_obj->event_queue) {
+            xQueueReset(cam_obj->event_queue);
+        }
+        cam_give_all();
+        cam_start();
+        s_cam_standby = false;
+    }
 }
 
 camera_fb_t *cam_take(TickType_t timeout)

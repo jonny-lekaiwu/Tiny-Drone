@@ -34,5 +34,6 @@ void controllerPid(control_t *control, setpoint_t *setpoint,
                                          const sensorData_t *sensors,
                                          const state_t *state,
                                          const uint32_t tick);
+void controllerPidGetLastCommand(float *thrust, float *roll, float *pitch, float *yaw);
 
 #endif //__CONTROLLER_PID_H__

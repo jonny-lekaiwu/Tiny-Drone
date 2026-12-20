@@ -6,17 +6,33 @@
   <link rel="icon" href="data:,">
   <title>Tiny Drone</title>
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      color-scheme: dark;
+      --hud-glass: rgba(26, 28, 32, 0.50);
+      --hud-glass-strong: rgba(20, 23, 28, 0.66);
+      --hud-border: rgba(255, 255, 255, 0.30);
+      --hud-border-strong: rgba(255, 255, 255, 0.52);
+      --hud-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+      --hud-mint: #5ee6b5;
+      --hud-green: #45d47a;
+      --hud-coral: #ff6961;
+    }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #0b0e12; }
     body {
-      background: #101317;
       color: #f6f7f9;
-      font: 13px system-ui, -apple-system, "Segoe UI", sans-serif;
+      font: 13px/1.35 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
       touch-action: none;
       user-select: none;
     }
-    #app { position: relative; width: 100%; height: 100%; min-height: 300px; }
+    #app {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      min-height: 280px;
+      overflow: hidden;
+      background: #0b0e12;
+    }
     #landscapeGate {
       position: fixed;
       z-index: 20;
@@ -46,170 +62,401 @@
       font: 650 16px system-ui, sans-serif;
     }
     #landscapeHint { margin: 0; color: #aeb7c1; }
+
+    /* Fullscreen Edge-to-Edge Video Stage */
     #video {
       position: absolute;
-      left: 50%;
-      top: 50%;
-      width: 320px;
-      height: 240px;
-      transform: translate(-50%, -50%);
+      inset: 0;
+      z-index: 0;
+      width: 100%;
+      height: 100%;
       display: grid;
       place-items: center;
       overflow: hidden;
-      border: 1px solid rgba(255,255,255,.2);
-      border-radius: 8px;
-      box-shadow: 0 8px 28px rgba(0,0,0,.35);
-      background: radial-gradient(circle at center, #28313a, #101317 68%);
-      color: #8e99a5;
+      background:
+        radial-gradient(ellipse at 50% 44%, rgba(44, 54, 66, 0.72) 0%, rgba(15, 19, 24, 0.96) 66%, #0a0d11 100%);
+      color: rgba(235, 242, 248, 0.72);
     }
-    #video img {
+    #videoText {
+      padding: 10px 18px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(18, 22, 28, 0.48);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-size: 13px;
+      font-weight: 550;
+      letter-spacing: 0.3px;
+      color: rgba(240, 245, 250, 0.86);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+    }
+    #video img, #video canvas {
       display: block;
-      width: 320px;
-      height: 240px;
-      max-width: 100%;
-      max-height: 100%;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+    }
+    #app.fit-contain #video img,
+    #app.fit-contain #video canvas {
       object-fit: contain;
-      pointer-events: none;
     }
-    #videoStats {
-      position: absolute;
-      z-index: 4;
-      left: 50%;
-      top: calc(50% + 104px);
-      transform: translateX(-50%);
-      padding: 3px 7px;
-      border-radius: 9px;
-      background: rgba(0,0,0,.58);
-      color: #dce5ec;
-      font-size: 10px;
-      pointer-events: none;
-    }
-    #flightTelemetry {
-      position: absolute;
-      z-index: 4;
-      left: 50%;
-      top: calc(50% + 128px);
-      transform: translateX(-50%);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 9px;
-      width: max-content;
-      max-width: min(92vw, 620px);
-      color: #dce5ec;
-      font-size: 10px;
-      white-space: nowrap;
-      pointer-events: none;
-    }
-    #flightTelemetry span {
-      padding: 3px 7px;
-      border-radius: 9px;
-      background: rgba(0,0,0,.58);
-    }
-    #altitudeHoldStatus[hidden] { display: none; }
+
+    /* Soft Edge Scrim for Daylight / Bright-Lamp HUD Contrast */
     .shade {
       position: absolute;
       inset: 0;
+      z-index: 1;
       pointer-events: none;
-      background: linear-gradient(180deg, rgba(0,0,0,.52), transparent 25%, transparent 68%, rgba(0,0,0,.42));
+      background: linear-gradient(
+        180deg,
+        rgba(0, 0, 0, 0.34) 0%,
+        rgba(0, 0, 0, 0.08) 17%,
+        transparent 30%,
+        transparent 72%,
+        rgba(0, 0, 0, 0.12) 86%,
+        rgba(0, 0, 0, 0.34) 100%
+      );
     }
+
+    /* Top Frosted-Glass HUD Bar (2-row layout: top action row never pushed off-screen by diag bar) */
     .topbar {
       position: absolute;
-      z-index: 3;
-      top: max(8px, env(safe-area-inset-top));
-      left: max(10px, env(safe-area-inset-left));
-      right: max(10px, env(safe-area-inset-right));
+      z-index: 4;
+      top: max(12px, env(safe-area-inset-top));
+      left: max(16px, env(safe-area-inset-left));
+      right: max(16px, env(safe-area-inset-right));
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .topbar-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      width: 100%;
       pointer-events: none;
     }
-    #battery, .actions > * {
-      min-height: 32px;
+    .hud-top-sub {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 5px;
+      max-width: min(88vw, 560px);
+      min-width: 0;
+      pointer-events: none;
+    }
+    .hud-pill {
+      min-height: 36px;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 15px;
+      border-radius: 999px;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-glass);
+      color: rgba(255, 255, 255, 0.95);
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+      box-shadow: var(--hud-shadow);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      white-space: nowrap;
+    }
+    #hudModePill {
+      padding: 0 16px;
+    }
+    #hudHeightSep {
+      opacity: 0.55;
+      font-weight: 500;
+    }
+    #relativeHeight {
+      font-variant-numeric: tabular-nums;
+      color: rgba(235, 248, 255, 0.95);
+      font-weight: 600;
+    }
+    #relativeHeight[hidden], #hudHeightSep[hidden] {
+      display: none !important;
+    }
+    /* Preserve telemetry spans for internal updates while keeping HUD uncluttered */
+    #flightTelemetry {
+      display: none !important;
+    }
+    #videoStatsRow {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding-left: 4px;
+      color: rgba(255, 255, 255, 0.92);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.35px;
+      font-variant-numeric: tabular-nums;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.72);
+    }
+    #liveDot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.42);
+      box-shadow: 0 0 6px rgba(0, 0, 0, 0.4);
+      transition: background 0.2s ease, box-shadow 0.2s ease;
+    }
+    #liveDot.live {
+      background: #4ce68a;
+      box-shadow: 0 0 8px rgba(76, 230, 138, 0.85);
+    }
+    #posholdDiag[hidden], #actionDock[hidden], #phIdleBtn[hidden] {
+      display: none !important;
+    }
+    #posholdDiag {
+      margin-top: 1px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(14, 18, 23, 0.52);
+      border: 1px solid rgba(191, 228, 255, 0.24);
+      color: rgba(214, 238, 255, 0.92);
+      font: 500 10px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace;
+      white-space: nowrap;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+      pointer-events: none;
+    }
+
+    /* Top-Right Pill Cluster: [Link Connected] [Battery 3.82 V] [YAW] [Orientation] [Gear] */
+    .hud-top-right {
       display: flex;
       align-items: center;
-      border: 1px solid rgba(255,255,255,.28);
-      border-radius: 17px;
-      background: rgba(15,18,22,.58);
-      box-shadow: 0 4px 18px rgba(0,0,0,.24);
-      backdrop-filter: blur(8px);
-      -webkit-backdrop-filter: blur(8px);
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-left: auto;
+      max-width: 100%;
+      pointer-events: auto;
     }
-    #battery { padding: 0 8px; font-size: 11px; font-weight: 650; transition: color .18s ease, border-color .18s ease; }
-    #battery.low { color: #ffd166; border-color: rgba(255,209,102,.78); }
-    #battery.critical { color: #ff9b98; border-color: rgba(255,123,120,.88); }
-    .actions { display: flex; gap: 6px; pointer-events: auto; }
-    .actions button, .switch { color: white; font-size: 10px; font-weight: 650; }
-    .actions button { padding: 0 8px; cursor: pointer; }
-    .actions button:disabled {
+    #connectToggle {
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+      font: 600 13px system-ui, -apple-system, "PingFang SC", sans-serif;
+    }
+    #connectToggle:active { transform: scale(0.97); }
+    #connectToggle .link-icon {
+      width: 15px;
+      height: 15px;
+      color: rgba(255, 255, 255, 0.82);
+      flex: 0 0 auto;
+      transition: color 0.18s ease;
+    }
+    #connectToggle.connected {
+      border-color: rgba(94, 230, 181, 0.48);
+      color: rgba(255, 255, 255, 0.97);
+    }
+    #connectToggle.connected .link-icon {
+      color: var(--hud-mint);
+    }
+    #battery {
+      font-variant-numeric: tabular-nums;
+      padding: 0 14px;
+      gap: 8px;
+      transition: color 0.18s ease, border-color 0.18s ease;
+    }
+    .bat-svg {
+      width: 22px;
+      height: 12px;
+      flex: 0 0 auto;
+    }
+    .bat-outline {
+      fill: none;
+      stroke: rgba(255, 255, 255, 0.86);
+      stroke-width: 1.5;
+    }
+    .bat-cap {
+      fill: rgba(255, 255, 255, 0.82);
+    }
+    #batteryFill {
+      fill: #69e68d;
+      transition: width 0.25s ease, fill 0.2s ease;
+    }
+    #battery.low {
+      color: #ffd670;
+      border-color: rgba(255, 214, 112, 0.68);
+    }
+    #battery.low #batteryFill { fill: #ffd166; }
+    #battery.critical {
+      color: #ff9b98;
+      border-color: rgba(255, 110, 102, 0.85);
+    }
+    #battery.critical #batteryFill { fill: #ff6961; }
+
+    #yawQuickBtn, #orientationQuickBtn {
+      padding: 0 11px;
+      gap: 5px;
+      cursor: pointer;
+      font: 650 12px system-ui, -apple-system, "PingFang SC", sans-serif;
+      transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.12s ease;
+    }
+    #yawQuickBtn:active, #orientationQuickBtn:active {
+      transform: scale(0.95);
+      background: rgba(56, 60, 68, 0.66);
+    }
+    #yawQuickBtn svg, #orientationQuickBtn svg {
+      width: 15px;
+      height: 15px;
+      flex: 0 0 auto;
+      color: rgba(255, 255, 255, 0.88);
+    }
+    #yawQuickBtn.enabled {
+      border-color: rgba(94, 230, 181, 0.72);
+      background: rgba(24, 68, 54, 0.62);
+      color: #7ef2c4;
+    }
+    #yawQuickBtn.enabled svg {
+      color: #5ee6b5;
+    }
+    #settings {
+      width: 36px;
+      height: 36px;
+      min-height: 36px;
+      padding: 0;
+      display: inline-grid;
+      place-items: center;
+      border-radius: 50%;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-glass);
+      color: rgba(255, 255, 255, 0.95);
+      box-shadow: var(--hud-shadow);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      cursor: pointer;
+      transition: opacity 0.18s ease, transform 0.12s ease;
+    }
+    #settings:active { transform: scale(0.95); }
+    #settings svg { width: 18px; height: 18px; }
+    #settings:disabled {
       cursor: not-allowed;
-      opacity: .38;
-      color: #a0a6ad;
-      border-color: rgba(255,255,255,.12);
+      opacity: 0.38;
     }
-    #connectToggle.connected { border-color: #ff7b78; color: #ffb0ae; }
-    #update { border: 1px solid rgba(255,255,255,.28); }
-    .switch { gap: 6px; padding: 0 9px; cursor: pointer; }
+
+    /* Switch Component (Settings Modal) */
+    .switch {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .switch.disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
     .switch input { position: absolute; opacity: 0; pointer-events: none; }
     .track {
       position: relative;
-      width: 30px;
-      height: 18px;
-      border-radius: 10px;
-      background: #5b626b;
-      transition: .18s ease;
+      width: 34px;
+      height: 20px;
+      border-radius: 999px;
+      background: rgba(110, 120, 132, 0.65);
+      transition: 0.18s ease;
+      flex: 0 0 auto;
     }
     .track::after {
       content: "";
       position: absolute;
       top: 3px;
       left: 3px;
-      width: 12px;
-      height: 12px;
+      width: 14px;
+      height: 14px;
       border-radius: 50%;
       background: white;
-      transition: .18s ease;
+      transition: 0.18s ease;
     }
-    .switch input:checked + .track { background: #36c86b; }
-    .switch input:checked + .track::after { transform: translateX(12px); }
-    .switch input:checked ~ .switch-text { color: #36c86b; }
-    .switch-text { color: white; transition: color .18s ease; }
+    .switch input:checked ~ .track { background: #36c86b; }
+    .switch input:checked ~ .track::after { transform: translateX(14px); }
+    .switch input:checked ~ .switch-text { color: #67eba0; }
+    .switch-text { color: #e8eef4; transition: color 0.18s ease; }
+
+    /* Frosted Glass Settings Modal */
     #settingsPanel {
       position: fixed;
       z-index: 30;
       inset: 0;
       display: none;
       place-items: center;
-      padding: 24px;
-      background: rgba(0,0,0,.62);
-      touch-action: manipulation;
+      overflow-y: auto;
+      padding: max(10px, env(safe-area-inset-top))
+               max(14px, env(safe-area-inset-right))
+               max(10px, env(safe-area-inset-bottom))
+               max(14px, env(safe-area-inset-left));
+      background: rgba(5, 8, 12, 0.58);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      touch-action: pan-y;
     }
     #settingsPanel.open { display: grid; }
     .settings-card {
-      width: min(360px, 88vw);
-      padding: 22px;
+      width: min(440px, 92vw);
+      max-height: calc(100vh - 20px);
+      max-height: calc(100dvh - 20px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+      padding: 18px 20px;
       display: grid;
-      gap: 14px;
-      border: 1px solid rgba(255,255,255,.25);
-      border-radius: 18px;
-      background: #20262d;
-      box-shadow: 0 18px 60px rgba(0,0,0,.5);
+      gap: 11px;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      border-radius: 20px;
+      background: rgba(26, 31, 38, 0.90);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
     }
-    .settings-card h2 { margin: 0 0 4px; font-size: 20px; }
+    .settings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .settings-card h2 { margin: 0; font-size: 18px; font-weight: 650; }
+    .settings-header .version-setting {
+      margin-left: auto;
+      gap: 6px;
+      font-size: 12px;
+    }
+    #closeSettingsTop {
+      min-height: 30px;
+      width: 30px;
+      padding: 0;
+      border-radius: 50%;
+      background: rgba(255,255,255,.10);
+      color: #dce5ec;
+      font: 650 14px system-ui, sans-serif;
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
     .trim-setting {
       display: grid;
-      grid-template-columns: 72px 1fr 48px;
+      grid-template-columns: 74px 1fr 48px;
       align-items: center;
       gap: 10px;
-      font-size: 14px;
+      font-size: 13.5px;
     }
-    .trim-setting input { width: 100%; accent-color: #36c86b; }
+    .trim-setting input { width: 100%; accent-color: #36c86b; touch-action: pan-x; }
     .trim-setting output {
       text-align: right;
       color: #79dfa0;
       font-variant-numeric: tabular-nums;
     }
-    .settings-divider { height: 1px; background: rgba(255,255,255,.14); }
+    .settings-divider { height: 1px; background: rgba(255,255,255,.13); }
     .version-setting {
       display: flex;
       align-items: center;
@@ -221,12 +468,30 @@
       color: #dce5ec;
       font-variant-numeric: tabular-nums;
     }
-    .camera-setting {
-      min-height: 34px;
+    .settings-switches-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .setting-row {
+      min-height: 38px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0;
+      padding: 4px 11px;
+      border: 1px solid rgba(255,255,255,.12);
+      border-radius: 12px;
+      background: rgba(255,255,255,.045);
+      font-size: 12.5px;
+      touch-action: pan-y;
+    }
+    .setting-row .switch-text { font-size: 12.5px; font-weight: 600; color: #dce5ec; }
+    .setting-row-full { grid-column: 1 / -1; }
+    .setting-subhint {
+      font-size: 11px;
+      color: rgba(188, 202, 216, 0.78);
+      margin-left: 4px;
+      font-weight: 500;
     }
     .camera-options {
       display: grid;
@@ -235,7 +500,7 @@
     }
     .camera-options.hidden { display: none; }
     .flip-option {
-      min-height: 44px;
+      min-height: 38px;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -245,12 +510,13 @@
       background: rgba(255,255,255,.045);
       color: #dce5ec;
       cursor: pointer;
+      touch-action: pan-y;
     }
     .flip-option input { position: absolute; opacity: 0; pointer-events: none; }
     .flip-check {
       position: relative;
-      width: 20px;
-      height: 20px;
+      width: 19px;
+      height: 19px;
       border: 2px solid #7b858f;
       border-radius: 6px;
       background: #303841;
@@ -266,7 +532,7 @@
       left: 5px;
       top: 1px;
       width: 5px;
-      height: 10px;
+      height: 9px;
       border: solid white;
       border-width: 0 2px 2px 0;
       transform: rotate(45deg);
@@ -275,120 +541,272 @@
       border-color: rgba(54,200,107,.55);
       background: rgba(54,200,107,.10);
     }
+    .settings-actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 9px;
+    }
     .settings-card button {
-      min-height: 46px;
+      min-height: 40px;
       border: 0;
       border-radius: 12px;
       color: white;
-      background: #3b4652;
-      font: 650 15px system-ui, sans-serif;
+      background: rgba(66, 78, 92, 0.85);
+      font: 650 13.5px system-ui, sans-serif;
+      cursor: pointer;
+      touch-action: pan-y;
     }
     #firmwareUpdate { background: #258bd2; }
+    #orientationToggle { background: rgba(54, 134, 112, 0.85); }
+
+    /* Bottom Translucent Glass Virtual Joysticks */
     .controls {
       position: absolute;
-      z-index: 2;
-      left: max(3.5vw, env(safe-area-inset-left));
-      right: max(3.5vw, env(safe-area-inset-right));
-      bottom: max(4vh, env(safe-area-inset-bottom));
+      z-index: 3;
+      left: max(3.2vw, env(safe-area-inset-left));
+      right: max(3.2vw, env(safe-area-inset-right));
+      bottom: max(14px, env(safe-area-inset-bottom));
       display: flex;
       align-items: flex-end;
       justify-content: space-between;
       pointer-events: none;
     }
-    .stick-wrap { display: grid; justify-items: center; gap: 7px; }
+    .stick-wrap {
+      display: grid;
+      justify-items: center;
+      gap: 8px;
+    }
     .stick {
-      --size: clamp(180px, min(28vw, calc((100vw - 320px) / 2 - 36px)), 340px);
+      --size: clamp(148px, min(22.5vw, 41vh), 232px);
       position: relative;
       width: var(--size);
       height: var(--size);
-      border: 2px solid rgba(255,255,255,.76);
+      border: 1.6px solid rgba(255, 255, 255, 0.62);
       border-radius: 50%;
-      background: rgba(20,24,29,.17);
-      box-shadow: inset 0 0 40px rgba(0,0,0,.24), 0 6px 24px rgba(0,0,0,.22);
+      background: rgba(255, 255, 255, 0.08);
+      box-shadow:
+        inset 0 1px 18px rgba(255, 255, 255, 0.07),
+        0 8px 26px rgba(0, 0, 0, 0.22);
+      backdrop-filter: blur(3px);
+      -webkit-backdrop-filter: blur(3px);
       pointer-events: auto;
       touch-action: none;
     }
-    .stick::before, .stick::after {
-      content: "";
-      position: absolute;
-      background: rgba(255,255,255,.20);
-      pointer-events: none;
-    }
-    .stick::before { left: 16%; right: 16%; top: 50%; height: 1px; }
-    .stick::after { top: 16%; bottom: 16%; left: 50%; width: 1px; }
     .knob {
       position: absolute;
       left: 50%;
       top: 50%;
-      width: 36%;
-      height: 36%;
-      margin: -18%;
-      border: 2px solid rgba(255,255,255,.9);
+      width: 28%;
+      height: 28%;
+      margin: -14%;
+      border: 1.5px solid rgba(255, 255, 255, 0.78);
       border-radius: 50%;
-      background: rgba(216,222,228,.66);
-      box-shadow: 0 5px 18px rgba(0,0,0,.32);
+      background: rgba(226, 232, 238, 0.56);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
       pointer-events: none;
-      transform: translate(0,0);
+      transform: translate(0, 0);
     }
     #leftKnob { transform: translate(0, 88%); }
-    .stick-label { color: rgba(255,255,255,.76); font-size: 11px; text-shadow: 0 1px 4px #000; }
-    #status {
+    .stick-label {
+      color: rgba(255, 255, 255, 0.90);
+      font-size: 13px;
+      font-weight: 550;
+      letter-spacing: 0.5px;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.78);
+    }
+
+    /* Bottom-Center Frosted Pill Action Dock: [怠速] [起飞] [降落] [急停] */
+    #actionDock {
       position: absolute;
-      z-index: 3;
+      z-index: 4;
       left: 50%;
       bottom: max(18px, env(safe-area-inset-bottom));
       transform: translateX(-50%);
-      padding: 8px 15px;
-      border-radius: 18px;
-      background: rgba(15,18,22,.55);
-      color: rgba(255,255,255,.82);
-      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      pointer-events: auto;
+      touch-action: manipulation;
+    }
+    #actionDock button {
+      min-width: 88px;
+      min-height: 40px;
+      padding: 0 20px;
+      border-radius: 999px;
+      border: 1.25px solid var(--hud-border-strong);
+      background: rgba(34, 34, 38, 0.52);
+      color: rgba(255, 255, 255, 0.96);
+      font: 600 14px system-ui, -apple-system, "PingFang SC", sans-serif;
+      letter-spacing: 0.6px;
+      white-space: nowrap;
+      cursor: pointer;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      transition: transform 0.12s ease, opacity 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+    }
+    #actionDock button:active:not(:disabled) {
+      transform: scale(0.96);
+      background: rgba(56, 60, 66, 0.68);
+    }
+    #actionDock button:disabled {
+      opacity: 0.40;
+      cursor: not-allowed;
+    }
+    #phIdleBtn {
+      min-width: 78px;
+      padding: 0 16px;
+      border-color: rgba(255, 214, 112, 0.68);
+      color: #ffe29a;
+    }
+    #phIdleBtn.active {
+      background: rgba(217, 130, 15, 0.86);
+      border-color: #ffe49c;
+      color: #fff;
+      box-shadow: 0 0 16px rgba(255, 184, 48, 0.45);
+    }
+    #phEstopBtn {
+      border-color: rgba(245, 98, 88, 0.88);
+      color: var(--hud-coral);
+    }
+    #phEstopBtn.armed {
+      background: rgba(214, 40, 40, 0.90);
+      color: #fff;
+      border-color: #ffb3ae;
+      box-shadow: 0 0 18px rgba(255, 82, 82, 0.55);
+    }
+
+    /* Floating Status Toast Above Action Dock */
+    #status {
+      position: absolute;
+      z-index: 4;
+      left: 50%;
+      bottom: calc(max(18px, env(safe-area-inset-bottom)) + 52px);
+      transform: translateX(-50%);
+      max-width: min(82vw, 540px);
+      padding: 6px 15px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.20);
+      background: rgba(16, 20, 25, 0.52);
+      color: rgba(255, 255, 255, 0.90);
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
       pointer-events: none;
-      backdrop-filter: blur(6px);
-      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+      transition: opacity 0.35s ease;
     }
+    #status.toast-dim {
+      opacity: 0;
+    }
+    #status.toast-error {
+      color: #ff8a8a;
+      border-color: rgba(255, 118, 118, 0.78);
+      background: rgba(64, 16, 18, 0.78);
+    }
+    #app.manual-mode #status {
+      bottom: max(18px, env(safe-area-inset-bottom));
+    }
+
+    /* Compact Landscape Phones (height <= 500px) */
     @media (max-height: 500px) {
-      .stick { --size: clamp(140px, min(48vh, calc((100vw - 320px) / 2 - 20px)), 230px); }
-      .controls { bottom: max(12px, env(safe-area-inset-bottom)); }
-      .stick-label { display: none; }
-      #status { bottom: 10px; }
+      .topbar {
+        top: max(10px, env(safe-area-inset-top));
+        left: max(14px, env(safe-area-inset-left));
+        right: max(14px, env(safe-area-inset-right));
+      }
+      .hud-pill { min-height: 32px; padding: 0 11px; font-size: 12px; gap: 6px; }
+      .hud-top-right { gap: 7px; }
+      #yawQuickBtn, #orientationQuickBtn { padding: 0 10px; font-size: 11.5px; gap: 5px; }
+      #yawQuickBtn svg, #orientationQuickBtn svg { width: 14px; height: 14px; }
+      #settings { width: 32px; height: 32px; min-height: 32px; }
+      #settings svg { width: 16px; height: 16px; }
+      #videoStatsRow { font-size: 11px; }
+      #posholdDiag { font-size: 9px; padding: 2px 8px; }
+      .stick { --size: clamp(128px, min(21vw, 40vh), 178px); }
+      .stick-wrap { gap: 5px; }
+      .stick-label { font-size: 11.5px; }
+      .controls { bottom: max(10px, env(safe-area-inset-bottom)); }
+      #actionDock {
+        bottom: max(12px, env(safe-area-inset-bottom));
+        gap: 10px;
+      }
+      #actionDock button {
+        min-width: 74px;
+        min-height: 35px;
+        padding: 0 15px;
+        font-size: 13px;
+      }
+      #phIdleBtn { min-width: 68px; padding: 0 12px; }
+      #status {
+        bottom: calc(max(12px, env(safe-area-inset-bottom)) + 44px);
+        padding: 4px 12px;
+        font-size: 10.5px;
+      }
+      .settings-card {
+        width: min(560px, 94vw);
+        padding: 13px 16px;
+        gap: 9px;
+      }
+      .settings-card h2 { font-size: 16.5px; }
+      .trim-setting { font-size: 12.5px; gap: 8px; }
+      .setting-row { min-height: 34px; padding: 3px 9px; }
+      .setting-row .switch-text { font-size: 12px; }
+      .settings-actions {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .settings-actions button { min-height: 36px; font-size: 12.5px; padding: 0 6px; }
     }
+
+    /* Portrait Mode Adaptation (Preserves Full 16:9 / 4:3 Camera FOV Without 3.5x Crop) */
     @media (orientation: portrait) {
       #landscapeGate { display: none; }
-      #video {
-        top: 38%;
-        width: min(320px, calc(100vw - 24px));
-        height: min(240px, calc((100vw - 24px) * .75));
+      #video img, #video canvas {
+        object-fit: contain;
       }
-      #video img { width: 100%; height: 100%; }
-      #videoStats { top: calc(38% + min(108px, calc((100vw - 24px) * .34))); }
-      #flightTelemetry {
-        top: calc(38% + min(132px, calc((100vw - 24px) * .42)));
-        gap: 4px;
-        font-size: 8px;
-      }
-      #flightTelemetry span { padding: 2px 5px; }
-      .topbar { align-items: flex-start; }
-      .actions {
-        max-width: calc(100vw - 66px);
-        flex-wrap: wrap;
-        justify-content: flex-end;
-        gap: 4px;
-      }
-      .actions button, .switch { min-height: 28px; font-size: 9px; }
-      .actions button { padding: 0 6px; }
-      .switch { gap: 4px; padding: 0 6px; }
-      .track { width: 26px; height: 16px; }
-      .track::after { top: 3px; left: 3px; width: 10px; height: 10px; }
-      .switch input:checked + .track::after { transform: translateX(10px); }
-      .stick { --size: clamp(120px, 36vw, 160px); }
-      .controls {
+      .topbar {
+        top: max(10px, env(safe-area-inset-top));
         left: max(12px, env(safe-area-inset-left));
         right: max(12px, env(safe-area-inset-right));
-        bottom: max(7vh, env(safe-area-inset-bottom));
       }
-      .stick-label { font-size: 11px; }
-      #status { bottom: max(8px, env(safe-area-inset-bottom)); }
+      .topbar-row { gap: 6px; }
+      .hud-top-sub { max-width: calc(100vw - 24px); }
+      .hud-top-right { gap: 5px; }
+      .hud-pill { min-height: 30px; padding: 0 9px; font-size: 11.5px; gap: 4px; }
+      #battery { padding: 0 8px; gap: 5px; }
+      .bat-svg { width: 19px; height: 11px; }
+      #yawQuickBtn, #orientationQuickBtn { padding: 0 8px; font-size: 11.5px; gap: 4px; }
+      #yawQuickIcon { display: none; }
+      #orientationQuickBtn svg { width: 13px; height: 13px; }
+      #settings { width: 30px; height: 30px; min-height: 30px; }
+      #posholdDiag { max-width: calc(100vw - 24px); font-size: 9px; }
+      .settings-switches-grid { grid-template-columns: 1fr; }
+      .stick { --size: clamp(124px, 37vw, 162px); }
+      .controls {
+        left: max(14px, env(safe-area-inset-left));
+        right: max(14px, env(safe-area-inset-right));
+        bottom: calc(max(18px, env(safe-area-inset-bottom)) + 56px);
+      }
+      #actionDock {
+        bottom: max(14px, env(safe-area-inset-bottom));
+        gap: 8px;
+      }
+      #actionDock button {
+        min-width: 72px;
+        min-height: 36px;
+        padding: 0 14px;
+        font-size: 12.5px;
+      }
+      #status {
+        bottom: calc(max(18px, env(safe-area-inset-bottom)) + 236px);
+        max-width: 90vw;
+      }
     }
   </style>
 </head>
@@ -403,7 +821,14 @@
   </aside>
   <aside id="settingsPanel">
     <div class="settings-card">
-      <h2>设置</h2>
+      <div class="settings-header">
+        <h2>设置</h2>
+        <div class="version-setting">
+          <span>当前版本</span>
+          <output id="firmwareVersion">--</output>
+        </div>
+        <button id="closeSettingsTop" type="button" aria-label="关闭">✕</button>
+      </div>
       <label class="trim-setting">
         <span>Roll微调</span>
         <input id="rollTrim" type="range" min="-5" max="5" step="0.1" value="0">
@@ -415,11 +840,59 @@
         <output id="pitchTrimValue">+0.0°</output>
       </label>
       <div class="settings-divider"></div>
-      <label class="switch camera-setting">
-        <input id="cameraFlipSetting" type="checkbox">
-        <span class="track"></span>
-        <span class="switch-text">摄像头翻转</span>
-      </label>
+      <div class="settings-switches-grid">
+        <label class="switch setting-row">
+          <input id="widescreenSetting" type="checkbox" checked>
+          <span class="switch-text">高清宽屏<span class="setting-subhint">(480×272)</span></span>
+          <span class="track"></span>
+        </label>
+        <label id="adaptiveQsRow" class="switch setting-row">
+          <input id="adaptiveQsSetting" type="checkbox" checked>
+          <span class="switch-text">自适应图传画质</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="videoCoverSetting" type="checkbox" checked>
+          <span class="switch-text">画面铺满全屏</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="showDetailDiagSetting" type="checkbox" checked>
+          <span class="switch-text">显示详细数据</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="cameraFlipSetting" type="checkbox">
+          <span class="switch-text">摄像头翻转</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="yawLocked" type="checkbox" checked>
+          <span class="switch-text">YAW锁定</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="carefree" type="checkbox">
+          <span class="switch-text">无头模式</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="rotationLockSetting" type="checkbox" checked>
+          <span class="switch-text">锁定旋转</span>
+          <span class="track"></span>
+        </label>
+        <label class="switch setting-row">
+          <input id="autoSaveLogSetting" type="checkbox" checked>
+          <span class="switch-text">自动保存日志</span>
+          <span class="track"></span>
+        </label>
+        <label id="pdcaLearningRow" class="switch setting-row disabled">
+          <input id="pdcaLearningSetting" type="checkbox" disabled>
+          <span class="switch-text">优化悬停</span>
+          <span class="track"></span>
+        </label>
+      </div>
+      <input id="cameraFlip" type="checkbox" hidden>
       <div id="cameraFlipOptions" class="camera-options hidden">
         <label class="flip-option">
           <input id="cameraFlipHorizontal" type="checkbox" checked>
@@ -433,71 +906,116 @@
         </label>
       </div>
       <div class="settings-divider"></div>
-      <div class="version-setting">
-        <span>当前版本</span>
-        <output id="firmwareVersion">--</output>
+      <div class="settings-actions">
+        <button id="orientationToggle" type="button">切换竖屏</button>
+        <button id="resetSettings" type="button">重置设置</button>
+        <button id="firmwareUpdate" type="button">固件更新</button>
+        <button id="closeSettings" type="button">关闭</button>
       </div>
-      <button id="resetSettings" type="button">重置所有设置</button>
-      <button id="firmwareUpdate" type="button">固件更新</button>
-      <button id="closeSettings" type="button">关闭</button>
     </div>
   </aside>
   <main id="app">
-    <div id="video"><span id="videoText">点击连接开始图传</span></div>
-    <div id="videoStats">-- FPS</div>
-    <div id="flightTelemetry">
-      <span id="relativeHeight">H:--m</span>
+    <div id="video"><span id="videoText">点击右上角连接开启全屏图传</span></div>
+    <div class="shade"></div>
+    <header class="topbar">
+      <div class="topbar-row">
+        <div id="hudModePill" class="hud-pill">
+          <span id="hudModeLabel">待命</span>
+          <span id="hudHeightSep" hidden>·</span>
+          <span id="relativeHeight" hidden>--m</span>
+        </div>
+        <div class="hud-top-right">
+          <button id="connectToggle" class="hud-pill" type="button">
+            <svg class="link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+            </svg>
+            <span id="connectLabel">连接</span>
+          </button>
+          <div id="battery" class="hud-pill">
+            <svg class="bat-svg" viewBox="0 0 26 14" aria-hidden="true">
+              <rect class="bat-outline" x="1" y="1.5" width="21" height="11" rx="2.5"/>
+              <rect id="batteryFill" x="3" y="3.5" width="0" height="7" rx="1.2"/>
+              <rect class="bat-cap" x="23" y="4.5" width="2" height="5" rx="1"/>
+            </svg>
+            <span id="batteryValue">-- V</span>
+          </div>
+          <button id="yawQuickBtn" class="hud-pill" type="button" aria-label="切换YAW转向" title="切换YAW锁定/使能">
+            <svg id="yawQuickIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 12a8.5 8.5 0 0 1 14.3-6.2"/>
+              <polyline points="14.5 5.6 18.2 5.8 18 9.5"/>
+              <path d="M20.5 12a8.5 8.5 0 0 1-14.3 6.2"/>
+              <polyline points="9.5 18.4 5.8 18.2 6 14.5"/>
+            </svg>
+            <span id="yawQuickLabel">YAW锁</span>
+          </button>
+          <button id="orientationQuickBtn" class="hud-pill" type="button" aria-label="切换竖屏" title="切换横屏/竖屏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="6" y="3" width="12" height="18" rx="2.4"/>
+              <path d="M2.5 12a9.5 9.5 0 0 1 3-6.9"/>
+              <polyline points="2.5 5 5.6 5 5.6 8.1"/>
+              <path d="M21.5 12a9.5 9.5 0 0 1-3 6.9"/>
+              <polyline points="21.5 19 18.4 19 18.4 15.9"/>
+            </svg>
+            <span id="orientationQuickLabel">竖屏</span>
+          </button>
+          <button id="settings" type="button" aria-label="设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3.2"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="hud-top-sub">
+        <div id="videoStatsRow">
+          <span id="liveDot"></span>
+          <span id="videoStats">LIVE · -- FPS</span>
+        </div>
+        <div id="posholdDiag" hidden>ToF:-- | Flow:-- | M:--</div>
+      </div>
+    </header>
+    <div id="flightTelemetry" hidden>
       <span id="ridOperationStatus">运行状态-未报告</span>
       <span id="altitudeHoldStatus" hidden>定高-锁定</span>
     </div>
-    <div class="shade"></div>
-    <header class="topbar">
-      <div id="battery">
-        <span id="batteryValue">--V</span>
-      </div>
-      <div class="actions">
-        <button id="connectToggle" type="button">连接</button>
-        <label class="switch">
-          <input id="carefree" type="checkbox">
-          <span class="track"></span>
-          <span class="switch-text">无头模式</span>
-        </label>
-        <label class="switch">
-          <input id="yawLocked" type="checkbox" checked>
-          <span class="track"></span>
-          <span class="switch-text">YAW锁定</span>
-        </label>
-        <label class="switch">
-          <input id="cameraFlip" type="checkbox">
-          <span class="track"></span>
-          <span class="switch-text">翻转</span>
-        </label>
-        <button id="orientationToggle" type="button">竖屏</button>
-        <button id="settings" type="button">设置</button>
-      </div>
-    </header>
     <section class="controls">
       <div class="stick-wrap">
         <div class="stick" id="leftStick"><div class="knob" id="leftKnob"></div></div>
-        <div class="stick-label">油门 · YAW</div>
+        <div class="stick-label">升降 / 转向</div>
       </div>
       <div class="stick-wrap">
         <div class="stick" id="rightStick"><div class="knob" id="rightKnob"></div></div>
-        <div class="stick-label">前后 · 左右</div>
+        <div class="stick-label">前后 / 左右</div>
       </div>
     </section>
+    <div id="actionDock" hidden>
+      <button id="phIdleBtn" type="button" disabled>体检</button>
+      <button id="phTakeoffBtn" type="button" disabled>起飞</button>
+      <button id="phLandBtn" type="button" disabled>降落</button>
+      <button id="phEstopBtn" type="button" disabled>急停</button>
+    </div>
     <div id="status">触摸摇杆开始控制</div>
   </main>
   <script>
     const state = { throttle: 0, yaw: 0, roll: 0, pitch: 0 };
     const carefree = document.getElementById('carefree');
     const yawLocked = document.getElementById('yawLocked');
+    const yawQuickBtn = document.getElementById('yawQuickBtn');
+    const yawQuickLabel = document.getElementById('yawQuickLabel');
     const status = document.getElementById('status');
     const battery = document.getElementById('battery');
     const batteryValue = document.getElementById('batteryValue');
     const landscapeHint = document.getElementById('landscapeHint');
+    const appRoot = document.getElementById('app');
     const connectToggle = document.getElementById('connectToggle');
+    const connectLabel = document.getElementById('connectLabel');
+    const batteryFill = document.getElementById('batteryFill');
+    const hudModeLabel = document.getElementById('hudModeLabel');
+    const hudHeightSep = document.getElementById('hudHeightSep');
+    const liveDot = document.getElementById('liveDot');
     const settingsButton = document.getElementById('settings');
+    const settingsPanel = document.getElementById('settingsPanel');
     const rollTrim = document.getElementById('rollTrim');
     const pitchTrim = document.getElementById('pitchTrim');
     const rollTrimValue = document.getElementById('rollTrimValue');
@@ -507,10 +1025,28 @@
     const cameraFlipHorizontal = document.getElementById('cameraFlipHorizontal');
     const cameraFlipVertical = document.getElementById('cameraFlipVertical');
     const cameraFlipOptions = document.getElementById('cameraFlipOptions');
+    const rotationLockSetting = document.getElementById('rotationLockSetting');
+    const autoSaveLogSetting = document.getElementById('autoSaveLogSetting');
+    const widescreenSetting = document.getElementById('widescreenSetting');
+    const videoCoverSetting = document.getElementById('videoCoverSetting');
+    const showDetailDiagSetting = document.getElementById('showDetailDiagSetting');
+    const adaptiveQsRow = document.getElementById('adaptiveQsRow');
+    const adaptiveQsSetting = document.getElementById('adaptiveQsSetting');
+    const pdcaLearningRow = document.getElementById('pdcaLearningRow');
+    const pdcaLearningSetting = document.getElementById('pdcaLearningSetting');
+    const orientationToggle = document.getElementById('orientationToggle');
+    const orientationQuickBtn = document.getElementById('orientationQuickBtn');
+    const orientationQuickLabel = document.getElementById('orientationQuickLabel');
     const firmwareVersion = document.getElementById('firmwareVersion');
     const relativeHeight = document.getElementById('relativeHeight');
     const ridOperationStatus = document.getElementById('ridOperationStatus');
     const altitudeHoldStatus = document.getElementById('altitudeHoldStatus');
+    const posholdDiag = document.getElementById('posholdDiag');
+    const actionDock = document.getElementById('actionDock');
+    const phIdleBtn = document.getElementById('phIdleBtn');
+    const phTakeoffBtn = document.getElementById('phTakeoffBtn');
+    const phLandBtn = document.getElementById('phLandBtn');
+    const phEstopBtn = document.getElementById('phEstopBtn');
     const THROTTLE_SEND_MIN = 50;
     const ALT_HOLD_DESCEND_MAX = 27766;
     const ALT_HOLD_CENTER = 32767;
@@ -524,19 +1060,35 @@
       yawLocked: true,
       cameraFlipEnabled: false,
       cameraFlipHorizontal: true,
-      cameraFlipVertical: true
+      cameraFlipVertical: true,
+      rotationLocked: true,
+      autoSaveLog: true,
+      showDetailDiag: true,
+      widescreen: true,
+      adaptiveQs: true,
+      videoCover: true,
+      pdcaLearning: false
     });
     const WS_VIDEO_MAGIC = 0x44575654;
     const WS_VIDEO_HEADER_SIZE = 34;
+    const WS_POSHOLD_TELEM_MAGIC = 0x4C485054;
+    const WS_POSHOLD_TELEM_SIZE = 120;
     let enabled = false;
     let controlWorker = null;
     let controlConnected = false;
     let videoWorker = null;
     let landscapeLockRequested = false;
+    let lockedExactOrientation = '';
+    let manualOrientationSwitching = false;
     let wsVideoFrameId = -1;
     let wsVideoFrame = null;
     let wsVideoReceived = 0;
     let wsVideoImage = null;
+    let wsVideoCanvas = null;
+    let wsVideoCtx = null;
+    const MAX_VIDEO_BITMAP_QUEUE = 3;
+    const videoBitmapQueue = [];
+    let videoRafId = 0;
     let lastVideoPacketAt = 0;
     let desiredConnected = false;
     let cameraAvailable = false;
@@ -545,18 +1097,409 @@
     let videoDecodeBusy = false;
     let pendingVideoFrame = null;
     let displayedFrameCount = 0;
+    let receivedVideoFrameCount = 0;
     let fpsWindowStartedAt = 0;
     let fpsTimer = null;
     let batteryPollTimer = null;
+    let batteryPollInFlight = false;
+    let lastWsTelemetryAt = 0;
+    let preConnectProbeTimer = null;
     let currentFlightMode = 0;
+    let currentAltSensorCfg = 0;
     let altitudeHoldUnlocked = false;
     let ridAirborneObserved = false;
     let lastRidOperationState = 0;
+    let posholdPhase = 0;
+    let posholdReason = 0;
+    let posholdArmedIdleMs = 0;
+    let posholdEstopConfirmTimer = null;
+    let posholdEstopArmed = false;
+    let phAutoLogging = false;
+    let phSavedCurrentSession = false;
+    let phSawActiveFlight = false;
+    let phSessionFilename = '';
+    let phRejectSaveTimer = null;
+    let phTakeoffRetryTimer = null;
+    let phLogRows = [];
+    let phLastTelemetry = null;
+    let phPrevLoggedTgtX = null;
+    let phPrevLoggedTgtY = null;
+    let phLastManualMoveAt = 0;
+    const PH_LOG_STORAGE_KEY = 'tinyDronePosHoldLastCsv';
+    const PH_CSV_HEADER =
+      'pc_iso,uptime_ms,event,mode,phase,reason,tgt_x,tgt_y,tgt_z,' +
+      'est_x,est_y,est_z,est_vx,est_vy,est_vz,roll,pitch,yaw,' +
+      'cmd_thrust,cmd_roll,cmd_pitch,cmd_yaw,m1,m2,m3,m4,' +
+      'tof_mm,tof_raw_mm,tof_status,tof_ok,tof_poll_ms,tof_valid_ms,tof_ekf_ms,' +
+      'flow_mot,flow_squal,flow_shutter,flow_dx,flow_dy,flow_poll_ms,flow_mot_ms,' +
+      'battery_v,link_age_ms,stick_thr,stick_roll,stick_pitch,stick_yaw,' +
+      'xy_intent,err_x,err_y,err_xy,' +
+      'mc_state,mc_flags,mc_vib1,mc_vib2,mc_vib3,mc_vib4,mc_sag1,mc_sag2,mc_sag3,mc_sag4';
+
+    const POSHOLD_PHASE_LABELS = ['待命', '怠速', '起飞中', '定点悬停', '降落中', '急停锁定'];
+    const ALTHOLD_PHASE_LABELS = ['待命', '怠速', '起飞中', '定高悬停', '降落中', '急停锁定'];
+    const POSHOLD_REASON_LABELS = {
+      0: '',
+      1: '当前非定高/定点模式',
+      2: '已触发急停（空中急停将停桨坠落）',
+      3: '检测到翻滚/跌落保护',
+      4: '电机激活锁定',
+      5: '电池电量过低',
+      6: '机身倾斜过大，请放平后起飞',
+      7: 'ToF测距失效或超时',
+      8: '光流传感器无通信',
+      9: '起飞超时未离地，已安全中止',
+      10: '手动降落',
+      11: '控制链路超时，自动降落',
+      12: '已确认落地并停桨',
+      13: 'ToF传感器I2C无响应',
+      14: '离地高度过高(>0.45m)，请放平地面起飞',
+      15: '检测到桨叶/电机异常，已2ms断电保护（请检查正反桨与电机安装）',
+      16: '气压计基准采集中，请平放静置约1秒后重试',
+      17: '超过单ToF有效量程，正在自动缓降恢复测距',
+      18: 'MPU6050陀螺仪未完成静止校准（轴数据波动≥5000），请水平静置机身或更换电池后重试'
+    };
+
+    function isAssistedMode(mode = currentFlightMode) {
+      return mode === 0x01 || mode === 0x02;
+    }
+
+    function altSensorShortTag(cfg = currentAltSensorCfg) {
+      if (cfg === 3) return '气压+ToF';
+      if (cfg === 2) return 'ToF';
+      if (cfg === 1) return '气压计';
+      return '融合';
+    }
+
+    function altSensorFullTag(cfg = currentAltSensorCfg) {
+      if (cfg === 3) return '气压+ToF融合';
+      if (cfg === 2) return '单ToF';
+      if (cfg === 1) return '单气压计';
+      return '高度融合';
+    }
+
+    function formatTimestampForFile() {
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-` +
+             `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    }
+
+    function fmtNum(val, digits) {
+      const n = Number(val);
+      return Number.isFinite(n) ? n.toFixed(digits) : '';
+    }
+
+    function triggerCsvDownload(filename, csvText) {
+      const blob = new Blob(['\uFEFF' + csvText], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      try { localStorage.setItem(PH_LOG_STORAGE_KEY, csvText.slice(-120000)); } catch (_) {}
+      status.textContent = `日志已自动保存到下载目录(Downloads)：${filename}`;
+    }
+
+    function appendPhLogRow(data, eventTag = '') {
+      if (!data) return;
+      const motHex = Number.isFinite(Number(data.flowMotion))
+        ? '0x' + Number(data.flowMotion).toString(16).toUpperCase().padStart(2, '0') : '';
+      const vals = [
+        new Date().toISOString(),
+        data.uptimeMs ?? '',
+        eventTag,
+        data.flightMode ?? '',
+        data.posholdPhase ?? '',
+        data.posholdReason ?? '',
+        fmtNum(data.posholdTargetX, 3),
+        fmtNum(data.posholdTargetY, 3),
+        fmtNum(data.posholdTargetZ, 3),
+        fmtNum(data.estX, 3),
+        fmtNum(data.estY, 3),
+        fmtNum(data.estZ, 3),
+        fmtNum(data.estVx, 3),
+        fmtNum(data.estVy, 3),
+        fmtNum(data.estVz, 3),
+        fmtNum(data.roll, 2),
+        fmtNum(data.pitch, 2),
+        fmtNum(data.yaw, 2),
+        fmtNum(data.cmdThrust, 0),
+        fmtNum(data.cmdRoll, 0),
+        fmtNum(data.cmdPitch, 0),
+        fmtNum(data.cmdYaw, 0),
+        data.m1 ?? '',
+        data.m2 ?? '',
+        data.m3 ?? '',
+        data.m4 ?? '',
+        data.tofMm ?? '',
+        data.tofRawMm ?? '',
+        data.tofRawStatus ?? '',
+        data.tofOk ?? '',
+        data.tofPollAgeMs ?? '',
+        data.tofValidAgeMs ?? '',
+        data.tofEkfAgeMs ?? '',
+        motHex,
+        data.flowSqual ?? '',
+        data.flowShutter ?? '',
+        data.flowDx ?? '',
+        data.flowDy ?? '',
+        data.flowPollAgeMs ?? '',
+        data.flowMotionAgeMs ?? '',
+        fmtNum(data.battery, 3),
+        data.linkAgeMs ?? '',
+        state.throttle,
+        state.roll.toFixed(2),
+        state.pitch.toFixed(2),
+        state.yaw.toFixed(2)
+      ];
+      const phNum = Number(data.posholdPhase);
+      const txNum = Number(data.posholdTargetX);
+      const tyNum = Number(data.posholdTargetY);
+      const exNum = Number(data.estX);
+      const eyNum = Number(data.estY);
+      const nowWall = Date.now();
+      let xyIntent = 'GROUND';
+      if (phNum === 2) {
+        xyIntent = 'AUTO_TAKEOFF';
+        phPrevLoggedTgtX = txNum;
+        phPrevLoggedTgtY = tyNum;
+      } else if (phNum === 4) {
+        xyIntent = 'AUTO_LAND';
+        phPrevLoggedTgtX = txNum;
+        phPrevLoggedTgtY = tyNum;
+      } else if ((phNum === 2 || phNum === 3) && Number(data.flightMode) === 0x01) {
+        xyIntent = (Math.abs(state.roll) > 0.50 || Math.abs(state.pitch) > 0.50)
+          ? 'ALTHOLD_MANUAL' : (phNum === 2 ? 'AUTO_TAKEOFF' : 'ALTHOLD_LEVEL');
+      } else if (phNum === 3) {
+        const stickActive = (Math.abs(state.roll) > 1.20 || Math.abs(state.pitch) > 1.20);
+        const tgtMoved = Number.isFinite(txNum) && Number.isFinite(tyNum) &&
+          phPrevLoggedTgtX !== null && phPrevLoggedTgtY !== null &&
+          Math.hypot(txNum - phPrevLoggedTgtX, tyNum - phPrevLoggedTgtY) > 0.0005;
+        phPrevLoggedTgtX = txNum;
+        phPrevLoggedTgtY = tyNum;
+        if (stickActive) {
+          phLastManualMoveAt = nowWall;
+          xyIntent = 'MANUAL_MOVE';
+        } else if (tgtMoved) {
+          phLastManualMoveAt = nowWall;
+          xyIntent = 'MANUAL_BRAKE';
+        } else if (nowWall - phLastManualMoveAt < 1000) {
+          xyIntent = 'MANUAL_BRAKE';
+        } else {
+          xyIntent = 'HOLD_LOCKED';
+        }
+      } else {
+        phPrevLoggedTgtX = null;
+        phPrevLoggedTgtY = null;
+      }
+      const hasXY = Number.isFinite(txNum) && Number.isFinite(tyNum) &&
+                    Number.isFinite(exNum) && Number.isFinite(eyNum);
+      const errX = hasXY ? (exNum - txNum) : NaN;
+      const errY = hasXY ? (eyNum - tyNum) : NaN;
+      const errXY = hasXY ? Math.hypot(errX, errY) : NaN;
+      const mcVib = Array.isArray(data.mcVib) ? data.mcVib : ['', '', '', ''];
+      const mcSag = Array.isArray(data.mcSag) ? data.mcSag : ['', '', '', ''];
+      vals.push(
+        xyIntent, fmtNum(errX, 3), fmtNum(errY, 3), fmtNum(errXY, 3),
+        data.mcState ?? '', data.mcFlags ?? '',
+        mcVib[0] ?? '', mcVib[1] ?? '', mcVib[2] ?? '', mcVib[3] ?? '',
+        mcSag[0] ?? '', mcSag[1] ?? '', mcSag[2] ?? '', mcSag[3] ?? ''
+      );
+      phLogRows.push(vals.join(','));
+      if (phLogRows.length > 12000) {
+        phLogRows.splice(1, 1);
+      }
+      if ((phLogRows.length & 31) === 0) {
+        try {
+          localStorage.setItem(PH_LOG_STORAGE_KEY, phLogRows.slice(-400).join('\n') + '\n');
+        } catch (_) {}
+      }
+    }
+
+    function startAutoTakeoffLogSession() {
+      if (phAutoLogging && !phSavedCurrentSession && phLogRows.length > 1) {
+        finishAndSavePhLog('auto_save_prev_session');
+      }
+      clearTimeout(phRejectSaveTimer);
+      clearTimeout(phTakeoffRetryTimer);
+      phSessionFilename = `tiny-drone-web-${formatTimestampForFile()}.csv`;
+      phLogRows = [PH_CSV_HEADER];
+      phAutoLogging = true;
+      phSavedCurrentSession = false;
+      phSawActiveFlight = false;
+      phPrevLoggedTgtX = null;
+      phPrevLoggedTgtY = null;
+      phLastManualMoveAt = 0;
+      if (phLastTelemetry) {
+        appendPhLogRow(phLastTelemetry, 'cmd_takeoff');
+      }
+      phRejectSaveTimer = setTimeout(() => {
+        if (phAutoLogging && !phSavedCurrentSession && !phSawActiveFlight && posholdPhase === 0) {
+          finishAndSavePhLog('takeoff_blocked');
+        }
+      }, 2300);
+    }
+
+    function finishAndSavePhLog(finalEvent = '') {
+      clearTimeout(phRejectSaveTimer);
+      clearTimeout(phTakeoffRetryTimer);
+      phRejectSaveTimer = null;
+      phTakeoffRetryTimer = null;
+      if (!phAutoLogging || phSavedCurrentSession) return;
+      if (phLastTelemetry && finalEvent) {
+        appendPhLogRow(phLastTelemetry, finalEvent);
+      }
+      if (phLogRows.length <= 1) return;
+      phSavedCurrentSession = true;
+      phAutoLogging = false;
+      const name = phSessionFilename || `tiny-drone-web-${formatTimestampForFile()}.csv`;
+      triggerCsvDownload(name, phLogRows.join('\n') + '\n');
+    }
+
+    function syncPosHoldButtons() {
+      const isPosHold = currentFlightMode === 0x02;
+      const isAssisted = isAssistedMode();
+      if (pdcaLearningRow && pdcaLearningSetting) {
+        pdcaLearningRow.hidden = false;
+        pdcaLearningSetting.disabled = !isPosHold;
+        pdcaLearningRow.classList.toggle('disabled', !isPosHold);
+      }
+      appRoot.classList.toggle('manual-mode', false);
+      actionDock.hidden = false;
+      phTakeoffBtn.hidden = !isAssisted;
+      phLandBtn.hidden = !isAssisted;
+      posholdDiag.hidden = !(isAssisted && desiredConnected && showDetailDiagSetting.checked);
+      const idleActive = posholdPhase === 0 && posholdArmedIdleMs > 0;
+      const groundStandby = isAssisted
+        ? (posholdPhase === 0 && !idleActive)
+        : (posholdPhase === 0 && !idleActive && state.throttle < 1000);
+      settingsButton.disabled = desiredConnected && !groundStandby;
+      if (desiredConnected && (posholdPhase !== 0 || idleActive || (!isAssisted && state.throttle >= 1000)) &&
+          settingsPanel.classList.contains('open')) {
+        settingsPanel.classList.remove('open');
+      }
+      const carefreeWrap = carefree.closest('.switch');
+      if (isPosHold) {
+        if (carefree.checked) {
+          carefree.checked = false;
+        }
+        carefree.disabled = true;
+        if (carefreeWrap) carefreeWrap.classList.add('disabled');
+      } else {
+        carefree.disabled = false;
+        if (carefreeWrap) carefreeWrap.classList.remove('disabled');
+      }
+      syncYawQuickButtonState();
+      const ready = desiredConnected && controlConnected;
+      phIdleBtn.hidden = (posholdPhase !== 0);
+      phIdleBtn.disabled = !ready || (posholdPhase !== 0) || (!isAssisted && state.throttle >= 1000 && !idleActive);
+      phIdleBtn.classList.toggle('active', idleActive);
+      if (idleActive) {
+        const remainSec = Math.max(1, Math.min(7, Math.ceil(posholdArmedIdleMs / 1000)));
+        phIdleBtn.textContent = `停桨(${remainSec}s)`;
+      } else {
+        phIdleBtn.textContent = '体检';
+      }
+      phTakeoffBtn.disabled = !isAssisted || !ready || (posholdPhase !== 0);
+      phLandBtn.disabled = !isAssisted || !ready || (posholdPhase === 5);
+      phEstopBtn.disabled = !ready;
+      if (!posholdEstopArmed) {
+        phEstopBtn.textContent = posholdPhase === 5 ? '解除急停' : '急停';
+      }
+    }
+
+    async function sendPosHoldCmd(cmdByte) {
+      if (!desiredConnected) return false;
+      if (!isAssistedMode() && cmdByte !== 7 && cmdByte !== 3 && cmdByte !== 4) return false;
+      if (controlConnected && controlWorker) {
+        controlWorker.postMessage({ type: 'phcmd', cmd: cmdByte });
+        return true;
+      }
+      try {
+        const body = new Uint8Array([0x50, 0x48, 0x01, cmdByte]);
+        const resp = await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body
+        });
+        return resp.ok;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function syncPdcaLearningToDrone() {
+      if (currentFlightMode !== 0x02) return false;
+      const cmdByte = pdcaLearningSetting.checked ? 6 : 5;
+      if (controlConnected && controlWorker) {
+        controlWorker.postMessage({ type: 'phcmd', cmd: cmdByte });
+        return true;
+      }
+      try {
+        const body = new Uint8Array([0x50, 0x48, 0x01, cmdByte]);
+        const resp = await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body
+        });
+        return resp.ok;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function applyVideoFitMode() {
+      appRoot.classList.toggle('fit-contain', !videoCoverSetting.checked);
+    }
+
+    async function syncVideoConfigToDrone() {
+      const flagsByte = (adaptiveQsSetting.checked ? 0x01 : 0x00) |
+                        (widescreenSetting.checked ? 0x02 : 0x00);
+      if (controlConnected && controlWorker) {
+        controlWorker.postMessage({ type: 'vqcmd', ver: 2, flags: flagsByte });
+        return true;
+      }
+      try {
+        const body = new Uint8Array([0x56, 0x51, 0x02, flagsByte]);
+        const resp = await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body
+        });
+        return resp.ok;
+      } catch (_) {
+        return false;
+      }
+    }
+    const syncAdaptiveQsToDrone = syncVideoConfigToDrone;
+
+    function clearPosHoldEstopConfirm() {
+      clearTimeout(posholdEstopConfirmTimer);
+      posholdEstopConfirmTimer = null;
+      posholdEstopArmed = false;
+      phEstopBtn.classList.remove('armed');
+      phEstopBtn.textContent = posholdPhase === 5 ? '解除急停' : '急停';
+    }
+
+    function clearVideoBitmapQueue() {
+      while (videoBitmapQueue.length > 0) {
+        const bmp = videoBitmapQueue.shift();
+        if (bmp && bmp.close) bmp.close();
+      }
+    }
 
     function resetDisplayedFps(running) {
       displayedFrameCount = 0;
+      receivedVideoFrameCount = 0;
+      lastDecodedVideoWidth = 0;
+      lastDecodedVideoHeight = 0;
       fpsWindowStartedAt = performance.now();
-      document.getElementById('videoStats').textContent = running ? '等待画面' : '-- FPS';
+      liveDot.classList.remove('live');
+      document.getElementById('videoStats').textContent = running ? 'LIVE · 等待画面' : 'LIVE · -- FPS';
       clearInterval(fpsTimer);
       fpsTimer = null;
       if (!running) return;
@@ -565,8 +1508,18 @@
         const elapsed = now - fpsWindowStartedAt;
         if (elapsed < 500) return;
         const fps = displayedFrameCount * 1000 / elapsed;
-        document.getElementById('videoStats').textContent = `${fps.toFixed(1)} FPS`;
+        const rxFps = receivedVideoFrameCount * 1000 / elapsed;
+        if (fps <= 0.1) liveDot.classList.remove('live');
+        if (showDetailDiagSetting.checked && rxFps > 0) {
+          const resTag = (lastDecodedVideoWidth > 0 && lastDecodedVideoHeight > 0)
+            ? ` · ${lastDecodedVideoWidth}×${lastDecodedVideoHeight}` : '';
+          document.getElementById('videoStats').textContent =
+            `LIVE · ${fps.toFixed(1)} FPS (收${rxFps.toFixed(1)}${resTag})`;
+        } else {
+          document.getElementById('videoStats').textContent = `LIVE · ${Math.round(fps)} FPS`;
+        }
         displayedFrameCount = 0;
+        receivedVideoFrameCount = 0;
         fpsWindowStartedAt = now;
       }, 1000);
     }
@@ -575,7 +1528,9 @@
 
     function updateBattery(voltage) {
       if (!Number.isFinite(voltage) || voltage <= 0) return;
-      batteryValue.textContent = `${voltage.toFixed(2)}V`;
+      batteryValue.textContent = `${voltage.toFixed(2)} V`;
+      const pct = Math.max(0.12, Math.min(1, (voltage - 3.30) / (4.15 - 3.30)));
+      batteryFill.setAttribute('width', (17 * pct).toFixed(1));
       battery.classList.toggle('low', voltage < 3.60 && voltage >= 3.40);
       battery.classList.toggle('critical', voltage < 3.40);
     }
@@ -593,8 +1548,8 @@
 
     function updateFlightTelemetry(data) {
       const height = Number(data.relativeHeight);
-      relativeHeight.textContent = Number.isFinite(height) ?
-        `H:${height.toFixed(2)}m` : 'H:--m';
+      const hasValidHeight = Number.isFinite(height);
+      relativeHeight.textContent = hasValidHeight ? `${Math.max(0, height).toFixed(2)}m` : '--m';
 
       const ridState = Number(data.ridState);
       ridOperationStatus.textContent = `运行状态-${ridStateText(ridState)}`;
@@ -605,39 +1560,350 @@
       }
       lastRidOperationState = ridState;
 
-      const previousAltitudeMode =
-        currentFlightMode === 0x01 || currentFlightMode === 0x02;
+      const previousAltitudeMode = isAssistedMode(currentFlightMode);
+      const previousFlightMode = currentFlightMode;
       currentFlightMode = Number(data.flightMode);
-      const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
+      const reportedCfg = Number(data.altSensorCfg);
+      if (reportedCfg >= 1 && reportedCfg <= 3) {
+        currentAltSensorCfg = reportedCfg;
+      } else if (currentFlightMode === 0x01 &&
+                 Number(data.flowMotion) >= 1 && Number(data.flowMotion) <= 3) {
+        currentAltSensorCfg = Number(data.flowMotion);
+      }
+      if (controlWorker) {
+        controlWorker.postMessage({ type: 'mode', mode: currentFlightMode });
+      }
+      const isPosHold = currentFlightMode === 0x02;
+      const isAltHold = currentFlightMode === 0x01;
+      const altitudeMode = isAltHold || isPosHold;
+      if (altitudeMode && previousFlightMode !== currentFlightMode) {
+        state.throttle = ALT_HOLD_CENTER;
+        state.yaw = 0;
+        document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+        if (isPosHold) {
+          syncPdcaLearningToDrone();
+          status.textContent = desiredConnected
+            ? `定点待命：请人工检查桨叶与电机后点击一键起飞${autoSaveLogSetting.checked ? '（自动保存日志）' : ''}`
+            : '定点模式已识别：请先点击右上角连接';
+        } else {
+          status.textContent = desiredConnected
+            ? `定高待命(${altSensorFullTag()})：可点解锁怠速测桨，或直接点击一键起飞${autoSaveLogSetting.checked ? '（自动保存日志）' : ''}`
+            : `定高模式(${altSensorFullTag()})已识别：请先点击右上角连接`;
+        }
+      }
       if (previousAltitudeMode && !altitudeMode) {
         state.throttle = 0;
         state.yaw = 0;
         document.getElementById('leftKnob').style.transform = 'translate(0,88%)';
       }
+      syncPosHoldButtons();
       altitudeHoldStatus.hidden = !altitudeMode;
       if (!altitudeMode) {
         altitudeHoldUnlocked = false;
+        const prevManIdle = posholdArmedIdleMs;
+        const prevManReason = posholdReason;
+        posholdPhase = Number(data.posholdPhase) || 0;
+        posholdReason = Number(data.posholdReason) || 0;
+        posholdArmedIdleMs = (posholdPhase === 0) ? Math.max(0, Number(data.armedIdleMs) || 0) : 0;
+        handleMotorCheckTelemetryWeb(data, prevManIdle, posholdArmedIdleMs);
+        syncPosHoldButtons();
+        if (posholdPhase === 5) {
+          hudModeLabel.textContent = '急停锁定';
+        } else if (posholdArmedIdleMs > 0) {
+          const idleSec = (posholdArmedIdleMs / 1000).toFixed(1);
+          hudModeLabel.textContent = `${posholdArmedIdleMs > 4940 ? '自稳体检' : '自稳怠速'} ${idleSec}s`;
+        } else {
+          if (posholdPhase === 0 && posholdReason === 18) {
+            status.textContent = `体检失败：${POSHOLD_REASON_LABELS[18]}`;
+          } else if (prevManReason === 18 && posholdReason === 0 && posholdPhase === 0) {
+            status.textContent = '陀螺仪校准已完成，可点体检检测电机';
+          } else if (prevManIdle > 0 && posholdPhase === 0 && Date.now() >= webMildHintHoldUntilMs) {
+            status.textContent = '电机体检怠速已结束，当前处于自稳待命';
+          }
+          hudModeLabel.textContent = desiredConnected ? (state.throttle >= 1000 ? '自稳手动' : '自稳待命') : '手动待命';
+        }
+        const showManH = desiredConnected && hasValidHeight && (height > 0.05 || showDetailDiagSetting.checked);
+        hudHeightSep.hidden = !showManH;
+        relativeHeight.hidden = !showManH;
         return;
       }
 
-      let text = '定高-锁定';
-      if (altitudeHoldUnlocked) {
-        if (state.throttle <= 27766) text = '定高-下降';
-        else if (state.throttle <= 37767 || data.altitudeHolding === true) text = '定高-保持';
-        else text = '定高-上升';
+      phLastTelemetry = data;
+      const prevPhase = posholdPhase;
+      const prevReason = posholdReason;
+      const prevIdleMs = posholdArmedIdleMs;
+      posholdPhase = Number(data.posholdPhase) || 0;
+      posholdReason = Number(data.posholdReason) || 0;
+      posholdArmedIdleMs = (posholdPhase === 0) ? Math.max(0, Number(data.armedIdleMs) || 0) : 0;
+      const targetZ = Number(data.posholdTargetZ);
+      const modePrefix = isPosHold ? '定点' : `定高(${altSensorShortTag()})`;
+      if (posholdPhase === 0 && posholdArmedIdleMs > 0) {
+        const idleSec = (posholdArmedIdleMs / 1000).toFixed(1);
+        const subTag = posholdArmedIdleMs > 4940 ? '体检' : '怠速';
+        altitudeHoldStatus.textContent = `${modePrefix}-${subTag} ${idleSec}s`;
+        hudModeLabel.textContent = `${isPosHold ? '定点' : '定高'}${subTag} ${idleSec}s`;
+      } else {
+        const labels = isPosHold ? POSHOLD_PHASE_LABELS : ALTHOLD_PHASE_LABELS;
+        let phaseLabel = labels[posholdPhase] || '未知';
+        if (isAltHold && posholdPhase === 3) {
+          if (state.throttle <= ALT_HOLD_DESCEND_MAX) phaseLabel = '定高下降';
+          else if (state.throttle >= ALT_HOLD_ASCEND_MIN) phaseLabel = '定高上升';
+        }
+        const targetText = Number.isFinite(targetZ) && posholdPhase >= 2 && posholdPhase <= 4
+          ? ` T:${targetZ.toFixed(2)}m` : '';
+        altitudeHoldStatus.textContent = `${modePrefix}-${phaseLabel}${targetText}`;
+        if (posholdPhase === 0) {
+          hudModeLabel.textContent = isPosHold ? '定点待命' : '定高待命';
+        } else {
+          hudModeLabel.textContent = phaseLabel;
+        }
       }
-      altitudeHoldStatus.textContent = text;
+      const showAssistedH = desiredConnected && hasValidHeight &&
+        ((posholdPhase >= 2 && posholdPhase <= 4) || showDetailDiagSetting.checked);
+      hudHeightSep.hidden = !showAssistedH;
+      relativeHeight.hidden = !showAssistedH;
+      if (phAutoLogging) {
+        appendPhLogRow(data, '');
+        if (posholdPhase >= 1 && posholdPhase <= 4) {
+          phSawActiveFlight = true;
+          clearTimeout(phTakeoffRetryTimer);
+          phTakeoffRetryTimer = null;
+        }
+        if (data.cmdAck === 2 && !phSawActiveFlight && posholdPhase === 0) {
+          finishAndSavePhLog('takeoff_rejected');
+        } else if (phSawActiveFlight && (posholdPhase === 0 || posholdPhase === 5)) {
+          finishAndSavePhLog(posholdPhase === 5 ? 'auto_save_estop' : 'auto_save_landed');
+        }
+      }
+      if (isPosHold) {
+        const motHex = Number.isFinite(Number(data.flowMotion))
+          ? '0x' + Number(data.flowMotion).toString(16).toUpperCase().padStart(2, '0') : '--';
+        posholdDiag.textContent =
+          `ToF:raw=${data.tofRawMm ?? '--'}mm st=${data.tofRawStatus ?? '-'} ok=${data.tofOk ?? '-'} ` +
+          `age=${data.tofPollAgeMs ?? '--'}/${data.tofValidAgeMs ?? '--'}ms | ` +
+          `Flow:${motHex} sq=${data.flowSqual ?? '--'} | ` +
+          `M:${data.m1 ?? 0}/${data.m2 ?? 0}/${data.m3 ?? 0}/${data.m4 ?? 0} | ` +
+          `优化悬停:${pdcaLearningSetting.checked ? '开启' : '固定'}` +
+          (phAutoLogging ? ` [REC:${phLogRows.length - 1}]` : '');
+      } else {
+        const zStr = Number.isFinite(Number(data.estZ)) ? Number(data.estZ).toFixed(2) : '--';
+        const vzStr = Number.isFinite(Number(data.estVz)) ? Number(data.estVz).toFixed(2) : '--';
+        const rStr = Number.isFinite(Number(data.roll)) ? Number(data.roll).toFixed(1) : '--';
+        const pStr = Number.isFinite(Number(data.pitch)) ? Number(data.pitch).toFixed(1) : '--';
+        const tofPart = (currentAltSensorCfg === 2 || currentAltSensorCfg === 3)
+          ? ` | ToF:${data.tofRawMm ?? '--'}mm(st=${data.tofRawStatus ?? '-'} ok=${data.tofOk ?? '-'})`
+          : '';
+        posholdDiag.textContent =
+          `传感器:${altSensorFullTag()} | Z:${zStr}m Vz:${vzStr}m/s${tofPart} | ` +
+          `姿态R/P:${rStr}°/${pStr}° | M:${data.m1 ?? 0}/${data.m2 ?? 0}/${data.m3 ?? 0}/${data.m4 ?? 0}` +
+          (phAutoLogging ? ` [REC:${phLogRows.length - 1}]` : '');
+      }
+      syncPosHoldButtons();
+      handleMotorCheckTelemetryWeb(data, prevIdleMs, posholdArmedIdleMs);
+      analyzeYawHealthWeb(data, prevPhase, posholdPhase);
+      const reasonText = POSHOLD_REASON_LABELS[posholdReason] || '';
+      const shortName = isPosHold ? '定点' : '定高';
+      if (prevIdleMs > 0 && posholdArmedIdleMs === 0 && posholdPhase === 0 && !reasonText &&
+          Date.now() >= webMildHintHoldUntilMs) {
+        status.textContent = `电机体检怠速已停桨，当前处于${shortName}待命`;
+      }
+      if (posholdPhase === 0 && posholdReason === 18) {
+        status.textContent = `体检失败：${reasonText}`;
+      } else if (prevReason === 18 && posholdReason === 0 && posholdPhase === 0) {
+        status.textContent = `陀螺仪校准已完成，当前处于${shortName}待命`;
+      } else if ((!phSavedCurrentSession || prevPhase !== posholdPhase || (isAltHold && posholdReason === 17)) &&
+          Date.now() >= webMildHintHoldUntilMs) {
+        if (posholdPhase === 0 && reasonText) {
+          if (posholdReason !== 12 || prevPhase !== 0) {
+            status.textContent = posholdReason === 12
+              ? (webPostLandYawNote ? `${reasonText}（${webPostLandYawNote}）` : reasonText)
+              : `${shortName}阻断：${reasonText}`;
+            if (posholdReason === 12) webPostLandYawNote = '';
+          }
+        } else if (posholdPhase === 5) {
+          status.textContent = '急停已锁定：请确认安全后点击解除急停';
+        } else if (posholdPhase === 3) {
+          if (isAltHold && posholdReason === 17) {
+            status.textContent = reasonText;
+          } else {
+            status.textContent = isPosHold
+              ? '定点悬停中：左杆松手定高，右杆松手锁位，可随时点一键降落'
+              : '定高悬停中：左杆松手定高，右杆控姿态与方向，可随时点一键降落';
+          }
+        } else if (posholdPhase === 4) {
+          status.textContent = autoSaveLogSetting.checked
+            ? '正在平稳垂直降落：确认落地后自动停桨并保存日志'
+            : '正在平稳垂直降落：确认落地后将自动停桨';
+        }
+      }
+    }
+
+    const MOTOR_POS_NAMES = ['右前M1(B桨)', '右后M2(A桨)', '左后M3(B桨)', '左前M4(A桨)'];
+    let lastWebMcSeq = 0;
+    let lastWebMcFlags = 0;
+    let webMcFetchTimer = null;
+    let webMildHintHoldUntilMs = 0;
+    let webYawPrevDeg = NaN;
+    let webYawPrevMs = 0;
+    let webYawStrainMs = 0;
+    let webFlightHintShown = false;
+    let webPostLandYawNote = '';
+
+    function showWebMildHint(msg, holdMs) {
+      webMildHintHoldUntilMs = Date.now() + (holdMs || 4200);
+      status.textContent = msg;
+    }
+
+    async function fetchMotorCheckResultOnce() {
+      if (!desiredConnected) return;
+      try {
+        const resp = await fetch('/api/telemetry', { cache: 'no-store' });
+        if (!resp.ok) return;
+        const t = await resp.json();
+        handleMotorCheckTelemetryWeb(t, 0, posholdArmedIdleMs);
+      } catch (_) {}
+    }
+
+    function handleMotorCheckTelemetryWeb(data, prevIdleMs, curIdleMs) {
+      if (Number(data.posholdPhase) === 0 && Number(data.posholdReason) === 18) {
+        status.textContent = `体检失败：${POSHOLD_REASON_LABELS[18]}`;
+        return;
+      }
+      if (prevIdleMs >= 4940 && curIdleMs > 0 && curIdleMs < 4940) {
+        clearTimeout(webMcFetchTimer);
+        webMcFetchTimer = setTimeout(fetchMotorCheckResultOnce, 80);
+      }
+      const seq = Number(data.mcSeq) || 0;
+      const st = Number(data.mcState) || 0;
+      if (st !== 2 || seq <= 0 || seq === lastWebMcSeq) return;
+      lastWebMcSeq = seq;
+      const flags = Number(data.mcFlags) || 0;
+      lastWebMcFlags = flags;
+      const vib = Array.isArray(data.mcVib) ? data.mcVib : [0, 0, 0, 0];
+      const sag = Array.isArray(data.mcSag) ? data.mcSag : [0, 0, 0, 0];
+      if (flags === 0) {
+        showWebMildHint(`体检正常：四电机良好 (振动 ${vib[0]}/${vib[1]}/${vib[2]}/${vib[3]}mg)`, 4200);
+        return;
+      }
+      const parts = [];
+      let hasHardNoSpin = false;
+      for (let i = 0; i < 4; i++) {
+        const f = (flags >> (2 * i)) & 0x03;
+        if (f === 3) {
+          hasHardNoSpin = true;
+          parts.push(`${MOTOR_POS_NAMES[i]}未转或卡滞(查插头/焊点/异物)`);
+        } else if (f === 2) {
+          parts.push(`${MOTOR_POS_NAMES[i]}负载偏重(压降${sag[i]}mV，查桨底间隙/缠绕)`);
+        } else if (f === 1) {
+          parts.push(`${MOTOR_POS_NAMES[i]}振动偏大(${vib[i]}mg，查胶圈/脚座锁扣/桨叶)`);
+        }
+      }
+      showWebMildHint(`${hasHardNoSpin ? '体检异常：' : '体检提示：'}${parts.join('；')}`, 5200);
+    }
+
+    function buildYawMotorAdvice(cmdYaw, cmdRoll, cmdPitch, mcFlags, detailed) {
+      const ccwSpin = cmdYaw > 0;
+      const m1Flag = mcFlags & 0x03;
+      const m2Flag = (mcFlags >> 2) & 0x03;
+      const m3Flag = (mcFlags >> 4) & 0x03;
+      const m4Flag = (mcFlags >> 6) & 0x03;
+      if (ccwSpin) {
+        const m3Weak = (cmdRoll > 6500 && cmdPitch < -11500) || (m3Flag !== 0);
+        const m1Weak = (cmdRoll < -1500 && cmdPitch > -3500) || (m1Flag !== 0);
+        if (m3Weak) {
+          return detailed
+            ? '机头逆时针偏转诊断：重点检查 左后M3(B桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机顺时针轻掰扶正垂直'
+            : '偏航提示：机头逆时针偏转，疑 左后M3(B桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+        }
+        if (m1Weak) {
+          return detailed
+            ? '机头逆时针偏转诊断：重点检查 右前M1(B桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机顺时针轻掰扶正垂直'
+            : '偏航提示：机头逆时针偏转，疑 右前M1(B桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+        }
+        return detailed
+          ? '机头逆时针转向调整：①查 左后M3/右前M1(B桨) 桨距留2mm、底勿顶脚座；②四电机顺时针轻掰扶正垂直，或把 左前M4(A桨) 略微调高'
+          : '偏航提示：机头逆时针力矩偏大(右前M1/左后M3高负载)，落地后查看具体电机调整步骤';
+      }
+      const m2Weak = (cmdRoll < -1500 && cmdPitch < -11500) || (m2Flag !== 0);
+      const m4Weak = (cmdRoll > 6500 && cmdPitch > -3500) || (m4Flag !== 0);
+      if (m2Weak) {
+        return detailed
+          ? '机头顺时针偏转诊断：重点检查 右后M2(A桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机逆时针轻掰扶正垂直'
+          : '偏航提示：机头顺时针偏转，疑 右后M2(A桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+      }
+      if (m4Weak) {
+        return detailed
+          ? '机头顺时针偏转诊断：重点检查 左前M4(A桨) 桨距留2mm/轴缠杂物/底勿顶脚座，并将电机逆时针轻掰扶正垂直'
+          : '偏航提示：机头顺时针偏转，疑 左前M4(A桨) 阻力大或微歪，落地后查桨距(留2mm)并扶正';
+      }
+      return detailed
+        ? '机头顺时针转向调整：①查 右后M2/左前M4(A桨) 桨距留2mm、底勿顶脚座；②四电机逆时针轻掰扶正垂直，或把 右前M1(B桨) 略微调高'
+        : '偏航提示：机头顺时针力矩偏大(右后M2/左前M4高负载)，落地后查看具体电机调整步骤';
+    }
+
+    function analyzeYawHealthWeb(data, prevPhase, curPhase) {
+      if (prevPhase === 0 && (curPhase === 1 || curPhase === 2)) {
+        webYawPrevDeg = NaN;
+        webYawPrevMs = 0;
+        webYawStrainMs = 0;
+        webFlightHintShown = false;
+        webPostLandYawNote = '';
+      }
+      const yawNow = Number(data.yaw);
+      const tMs = Number(data.uptimeMs) || 0;
+      let yawRate = 0;
+      if (Number.isFinite(yawNow) && Number.isFinite(webYawPrevDeg) && tMs > webYawPrevMs) {
+        const dtS = (tMs - webYawPrevMs) / 1000;
+        if (dtS >= 0.02 && dtS <= 0.5) {
+          let dy = yawNow - webYawPrevDeg;
+          if (dy > 180) dy -= 360;
+          if (dy < -180) dy += 360;
+          yawRate = dy / dtS;
+        }
+      }
+      if (Number.isFinite(yawNow) && tMs > 0) {
+        webYawPrevDeg = yawNow;
+        webYawPrevMs = tMs;
+      }
+      if (curPhase !== 3) return;
+      if (Math.abs(state.yaw) > 2.5) {
+        webYawStrainMs = Math.max(0, webYawStrainMs - 80);
+        return;
+      }
+      const cmdYaw = Number(data.cmdYaw) || 0;
+      const cmdRoll = Number(data.cmdRoll) || 0;
+      const cmdPitch = Number(data.cmdPitch) || 0;
+      const strained = Math.abs(cmdYaw) >= 14500 || (Math.abs(cmdYaw) >= 13200 && Math.abs(yawRate) >= 14);
+      if (strained) {
+        webYawStrainMs += 60;
+        if (webYawStrainMs >= 1300) {
+          webPostLandYawNote = buildYawMotorAdvice(cmdYaw, cmdRoll, cmdPitch, lastWebMcFlags, true);
+          if (!webFlightHintShown) {
+            webFlightHintShown = true;
+            showWebMildHint(buildYawMotorAdvice(cmdYaw, cmdRoll, cmdPitch, lastWebMcFlags, false), 4200);
+          }
+        }
+      } else {
+        webYawStrainMs = Math.max(0, webYawStrainMs - 40);
+      }
     }
 
     async function pollBattery() {
-      if (!desiredConnected) return;
+      if (!desiredConnected || batteryPollInFlight) return;
+      if ((Date.now() - lastWsTelemetryAt) < 1500) {
+        return;
+      }
+      batteryPollInFlight = true;
       try {
         const response = await fetch('/api/telemetry', { cache: 'no-store' });
+        if (!response.ok) return;
         const telemetry = await response.json();
         updateBattery(Number(telemetry.battery));
         updateFlightTelemetry(telemetry);
       } catch (_) {
         /* Keep the last valid reading visible while a short reconnect happens. */
+      } finally {
+        batteryPollInFlight = false;
       }
     }
 
@@ -645,6 +1911,52 @@
       clearInterval(batteryPollTimer);
       pollBattery();
       batteryPollTimer = setInterval(pollBattery, 500);
+    }
+
+    async function probeFlightModeBeforeConnect(attempt = 0) {
+      if (desiredConnected) return;
+      try {
+        const response = await fetch('/api/features', { cache: 'no-store' });
+        if (response.ok) {
+          const features = await response.json();
+          if (typeof features.version === 'string' && features.version.length > 0) {
+            firmwareVersion.textContent = features.version;
+          }
+          syncAdaptiveQsToDrone();
+          const cfg = Number(features.altSensorCfg);
+          if (cfg >= 1 && cfg <= 3) {
+            currentAltSensorCfg = cfg;
+          }
+          const fm = Number(features.flightMode);
+          if (fm === 0x02 || fm === 0x01 || fm === 0x00) {
+            const changed = (currentFlightMode !== fm);
+            currentFlightMode = fm;
+            if (fm === 0x02 || fm === 0x01) {
+              if (changed) {
+                state.throttle = ALT_HOLD_CENTER;
+                document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+              }
+              syncPosHoldButtons();
+              if (fm === 0x02) {
+                hudModeLabel.textContent = '定点待命';
+                syncPdcaLearningToDrone();
+                if (changed) status.textContent = '定点模式已就绪：点击右上角连接后可怠速测桨或起飞';
+              } else {
+                hudModeLabel.textContent = '定高待命';
+                if (changed) status.textContent = `定高模式(${altSensorFullTag()})已就绪：点击右上角连接后可怠速测桨或起飞`;
+              }
+            } else {
+              hudModeLabel.textContent = '手动待命';
+              syncPosHoldButtons();
+            }
+            return;
+          }
+        }
+      } catch (_) {}
+      if (!desiredConnected && attempt < 6) {
+        clearTimeout(preConnectProbeTimer);
+        preConnectProbeTimer = setTimeout(() => probeFlightModeBeforeConnect(attempt + 1), 1200);
+      }
     }
 
     function clampTrim(value) {
@@ -666,10 +1978,94 @@
         'checked', cameraFlipHorizontal.checked);
       cameraFlipVertical.closest('.flip-option').classList.toggle(
         'checked', cameraFlipVertical.checked);
-      if (!wsVideoImage) return;
       const scaleX = enabled && cameraFlipHorizontal.checked ? -1 : 1;
       const scaleY = enabled && cameraFlipVertical.checked ? -1 : 1;
-      wsVideoImage.style.transform = `scale(${scaleX},${scaleY})`;
+      const xform = `scale(${scaleX},${scaleY})`;
+      if (wsVideoCanvas) wsVideoCanvas.style.transform = xform;
+      if (wsVideoImage) wsVideoImage.style.transform = xform;
+    }
+
+    function syncOrientationUi() {
+      const isLandscape = matchMedia('(orientation: landscape)').matches;
+      orientationToggle.disabled = false;
+      orientationToggle.textContent = isLandscape ? '切换竖屏' : '切换横屏';
+      if (orientationQuickBtn && orientationQuickLabel) {
+        orientationQuickBtn.disabled = false;
+        orientationQuickLabel.textContent = isLandscape ? '竖屏' : '横屏';
+        orientationQuickBtn.setAttribute('aria-label', isLandscape ? '切换竖屏' : '切换横屏');
+      }
+    }
+
+    function getExactOrientationTarget(mode) {
+      const cur = (screen.orientation && typeof screen.orientation.type === 'string')
+        ? screen.orientation.type : '';
+      if (mode === 'landscape') {
+        return (cur === 'landscape-primary' || cur === 'landscape-secondary')
+          ? cur : 'landscape-primary';
+      }
+      return (cur === 'portrait-primary' || cur === 'portrait-secondary')
+        ? cur : 'portrait-primary';
+    }
+
+    async function lockCurrentScreenOrientation(allowFullscreenFallback = false) {
+      if (!rotationLockSetting.checked) return false;
+      const isLandscape = matchMedia('(orientation: landscape)').matches;
+      const mode = isLandscape ? 'landscape' : 'portrait';
+      const exactType = getExactOrientationTarget(mode);
+
+      async function tryLock() {
+        if (!screen.orientation || !screen.orientation.lock) return false;
+        try {
+          await screen.orientation.lock(exactType);
+          lockedExactOrientation = (screen.orientation.type && screen.orientation.type.length > 0)
+            ? screen.orientation.type : exactType;
+          return true;
+        } catch (_) {
+          try {
+            await screen.orientation.lock(mode);
+            lockedExactOrientation = (screen.orientation.type && screen.orientation.type.length > 0)
+              ? screen.orientation.type : exactType;
+            return true;
+          } catch (__) {
+            return false;
+          }
+        }
+      }
+
+      if (await tryLock()) {
+        syncOrientationUi();
+        return true;
+      }
+      if (allowFullscreenFallback && !document.fullscreenElement &&
+          document.documentElement.requestFullscreen) {
+        try {
+          await document.documentElement.requestFullscreen();
+        } catch (_) {}
+        if (await tryLock()) {
+          syncOrientationUi();
+          return true;
+        }
+      }
+      syncOrientationUi();
+      return false;
+    }
+
+    function applyRotationLock(fromUserGesture = false) {
+      syncOrientationUi();
+      if (rotationLockSetting.checked) {
+        if (fromUserGesture) {
+          const isMobile = matchMedia('(pointer: coarse)').matches;
+          lockCurrentScreenOrientation(isMobile).then(ok => {
+            landscapeLockRequested = ok;
+          });
+        }
+      } else {
+        landscapeLockRequested = false;
+        lockedExactOrientation = '';
+        if (screen.orientation && screen.orientation.unlock) {
+          try { screen.orientation.unlock(); } catch (_) {}
+        }
+      }
     }
 
     function applySettings(settings) {
@@ -682,8 +2078,45 @@
       cameraFlipSetting.checked = cameraFlip.checked;
       cameraFlipHorizontal.checked = settings.cameraFlipHorizontal !== false;
       cameraFlipVertical.checked = settings.cameraFlipVertical !== false;
+      rotationLockSetting.checked = settings.rotationLocked !== false;
+      autoSaveLogSetting.checked = settings.autoSaveLog !== false;
+      showDetailDiagSetting.checked = settings.showDetailDiag !== false;
+      widescreenSetting.checked = settings.widescreen !== false;
+      adaptiveQsSetting.checked = settings.adaptiveQs !== false;
+      videoCoverSetting.checked = settings.videoCover !== false;
+      pdcaLearningSetting.checked = settings.pdcaLearning === true;
       updateTrimLabels();
       applyCameraFlip();
+      applyVideoFitMode();
+      applyRotationLock(false);
+      syncYawQuickButtonState();
+    }
+
+    function isYawCurrentlyLocked() {
+      return !carefree.checked && yawLocked.checked;
+    }
+
+    function syncYawQuickButtonState() {
+      if (!yawQuickBtn || !yawQuickLabel) return;
+      const yawEnabled = !isYawCurrentlyLocked();
+      yawQuickBtn.classList.toggle('enabled', yawEnabled);
+      yawQuickLabel.textContent = yawEnabled ? 'YAW开' : 'YAW锁';
+    }
+
+    function toggleYawQuickFromHud() {
+      const nextLocked = !isYawCurrentlyLocked();
+      yawLocked.checked = nextLocked;
+      if (nextLocked) {
+        carefree.checked = false;
+        state.yaw = 0;
+      }
+      syncYawQuickButtonState();
+      saveSettings();
+      if (!nextLocked) {
+        showWebMildHint(isAssistedMode() ? '已使能 YAW（悬停后摇杆左右可转向）' : '已使能 YAW 转向', 2600);
+      } else {
+        showWebMildHint('已锁定 YAW 转向', 2400);
+      }
     }
 
     function saveSettings() {
@@ -694,7 +2127,14 @@
         yawLocked: yawLocked.checked,
         cameraFlipEnabled: cameraFlip.checked,
         cameraFlipHorizontal: cameraFlipHorizontal.checked,
-        cameraFlipVertical: cameraFlipVertical.checked
+        cameraFlipVertical: cameraFlipVertical.checked,
+        rotationLocked: rotationLockSetting.checked,
+        autoSaveLog: autoSaveLogSetting.checked,
+        showDetailDiag: showDetailDiagSetting.checked,
+        widescreen: widescreenSetting.checked,
+        adaptiveQs: adaptiveQsSetting.checked,
+        videoCover: videoCoverSetting.checked,
+        pdcaLearning: pdcaLearningSetting.checked
       };
       try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings)); }
       catch (_) { /* Private browsing or disabled storage: keep session values. */ }
@@ -714,21 +2154,47 @@
       const knob = document.getElementById(knobId);
       let pointerId = null;
       let savedY = isLeft ? 0.78 : 0;
+      let anchorX = 0;
+      let anchorY = 0;
+      let hasAnchor = false;
 
       function update(event) {
         const box = stick.getBoundingClientRect();
         const radius = box.width / 2;
-        let x = (event.clientX - box.left - radius) / radius;
-        let y = (event.clientY - box.top - radius) / radius;
+        let x = (!isLeft && hasAnchor)
+          ? (event.clientX - anchorX) / radius
+          : (event.clientX - box.left - radius) / radius;
+        let y = (!isLeft && hasAnchor)
+          ? (event.clientY - anchorY) / radius
+          : (event.clientY - box.top - radius) / radius;
         const length = Math.hypot(x, y);
         if (length > 0.78) { x *= 0.78 / length; y *= 0.78 / length; }
         const normalizedX = x / 0.78;
         const normalizedY = y / 0.78;
         if (isLeft) {
-          const yawX = yawLocked.checked ? 0 : x;
+          const isAssistedStick = isAssistedMode();
+          const forceYawZero = yawLocked.checked || (isAssistedStick && posholdPhase !== 3);
+          let yawX = 0;
+          if (!forceYawZero) {
+            if (isAssistedStick) {
+              let effNormX = normalizedX;
+              if (Math.abs(-normalizedY) > 0.18) {
+                const absX = Math.abs(normalizedX);
+                effNormX = absX <= 0.30
+                  ? 0
+                  : Math.sign(normalizedX) * Math.min(1, (absX - 0.30) / (1 - 0.30));
+              }
+              yawX = effNormX * 0.78;
+              state.yaw = effNormX * 90;
+            } else {
+              yawX = x;
+              state.yaw = normalizedX * (carefree.checked ? MAX_YAW_ANGLE : 90);
+            }
+          } else {
+            state.yaw = 0;
+          }
           knob.style.transform = `translate(${yawX * 113}%,${y * 113}%)`;
-          state.yaw = yawLocked.checked ? 0 : normalizedX * (carefree.checked ? MAX_YAW_ANGLE : 90);
-          const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
+          const altitudeMode = isAssistedStick;
           if (altitudeMode) {
             const input = -normalizedY;
             if (input < -ALT_HOLD_DEADZONE) {
@@ -767,14 +2233,33 @@
           status.textContent = '控制连接中';
           return;
         }
-        if (!landscapeLockRequested &&
-            matchMedia('(orientation: landscape)').matches) {
+        if (currentFlightMode === 0x02) {
+          const box = stick.getBoundingClientRect();
+          const radius = box.width / 2;
+          const initDist = radius > 0
+            ? Math.hypot((event.clientX - box.left - radius) / radius,
+                         (event.clientY - box.top - radius) / radius)
+            : 0;
+          /* Reject accidental palm/bezel touches on the outer stick ring (>0.65R)
+           * when holding the phone in landscape; intentional thumb drags start
+           * on/near the center knob and can drag freely out to 100%. */
+          if (initDist > 0.65) {
+            return;
+          }
+        }
+        if (rotationLockSetting.checked && !landscapeLockRequested) {
           landscapeLockRequested = true;
-          enterLandscape().then(success => {
+          lockCurrentScreenOrientation(false).then(success => {
             landscapeLockRequested = success;
           });
         }
         pointerId = event.pointerId;
+        if (!isLeft) {
+          /* Anchor right stick at initial touch point so thumb touchdown never jolts roll/pitch. */
+          anchorX = event.clientX;
+          anchorY = event.clientY;
+          hasAnchor = true;
+        }
         stick.setPointerCapture(pointerId);
         enabled = true;
         status.textContent = '网页控制中';
@@ -790,11 +2275,13 @@
       function release(event) {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
+        hasAnchor = false;
         if (isLeft) {
           state.yaw = 0;
-          const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
-          if (altitudeMode) {
-            knob.style.transform = `translate(0,${savedY * 113}%)`;
+          if (isAssistedMode()) {
+            state.throttle = ALT_HOLD_CENTER;
+            savedY = 0;
+            knob.style.transform = 'translate(0,0)';
           } else {
             state.throttle = 0;
             savedY = 0.78;
@@ -811,19 +2298,29 @@
       stick.addEventListener('pointercancel', event => {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
-        if (isLeft) {
-          state.yaw = 0;
-          const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
-          if (altitudeMode) {
-            knob.style.transform = `translate(0,${savedY * 113}%)`;
+        hasAnchor = false;
+        if (isAssistedMode()) {
+          if (isLeft) {
+            state.yaw = 0;
+            state.throttle = ALT_HOLD_CENTER;
+            savedY = 0;
           } else {
-            state.throttle = 0;
-            savedY = 0.78;
-            knob.style.transform = 'translate(0,88%)';
+            state.roll = 0;
+            state.pitch = 0;
           }
+          knob.style.transform = 'translate(0,0)';
           enabled = true;
           sendControl(true);
-          status.textContent = altitudeMode ? '定高油门保持当前位置' : '油门已归零';
+          return;
+        }
+        if (isLeft) {
+          state.yaw = 0;
+          state.throttle = 0;
+          savedY = 0.78;
+          knob.style.transform = 'translate(0,88%)';
+          enabled = true;
+          sendControl(true);
+          status.textContent = '油门已归零';
           return;
         }
         enabled = false;
@@ -833,19 +2330,29 @@
       stick.addEventListener('lostpointercapture', event => {
         if (event.pointerId !== pointerId) return;
         pointerId = null;
-        if (isLeft) {
-          state.yaw = 0;
-          const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
-          if (altitudeMode) {
-            knob.style.transform = `translate(0,${savedY * 113}%)`;
+        hasAnchor = false;
+        if (isAssistedMode()) {
+          if (isLeft) {
+            state.yaw = 0;
+            state.throttle = ALT_HOLD_CENTER;
+            savedY = 0;
           } else {
-            state.throttle = 0;
-            savedY = 0.78;
-            knob.style.transform = 'translate(0,88%)';
+            state.roll = 0;
+            state.pitch = 0;
           }
+          knob.style.transform = 'translate(0,0)';
           enabled = true;
           sendControl(true);
-          status.textContent = altitudeMode ? '定高油门保持当前位置' : '油门已归零';
+          return;
+        }
+        if (isLeft) {
+          state.yaw = 0;
+          state.throttle = 0;
+          savedY = 0.78;
+          knob.style.transform = 'translate(0,88%)';
+          enabled = true;
+          sendControl(true);
+          status.textContent = '油门已归零';
           return;
         }
         enabled = false;
@@ -856,16 +2363,297 @@
         yawLocked.addEventListener('change', () => {
           if (yawLocked.checked) {
             state.yaw = 0;
-            knob.style.transform = `translate(0,${savedY * 113}%)`;
+            if (isAssistedMode()) {
+              savedY = 0;
+              knob.style.transform = 'translate(0,0)';
+            } else {
+              knob.style.transform = `translate(0,${savedY * 113}%)`;
+            }
           }
         });
       }
     }
 
+let wsVideoGlState = null;
+    let lastDecodedVideoWidth = 0;
+    let lastDecodedVideoHeight = 0;
+
+    function createWebGlDeblockRenderer(canvas) {
+      const gl = canvas.getContext('webgl2', {
+        alpha: false, antialias: false, depth: false, stencil: false,
+        preserveDrawingBuffer: false, powerPreference: 'high-performance'
+      }) || canvas.getContext('webgl', {
+        alpha: false, antialias: false, depth: false, stencil: false,
+        preserveDrawingBuffer: false, powerPreference: 'high-performance'
+      });
+      if (!gl) return null;
+
+      const vsSrc = `
+        attribute vec2 aPos;
+        varying vec2 vScreenUv;
+        void main() {
+          vScreenUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+      `;
+      const fsSrc = `
+        precision highp float;
+        varying vec2 vScreenUv;
+        uniform sampler2D uTex;
+        uniform vec2 uTexSize;
+        uniform vec2 uInvTexSize;
+        uniform vec2 uUvScale;
+        uniform float uSharpness;
+
+        float luma(vec3 c) {
+          return dot(c, vec3(0.299, 0.587, 0.114));
+        }
+
+        vec3 sampleDeblocked(vec2 uv) {
+          vec2 lo = uInvTexSize * 0.5;
+          vec2 hi = vec2(1.0) - lo;
+          vec2 cuv = clamp(uv, lo, hi);
+          vec3 c = texture2D(uTex, cuv).rgb;
+          vec2 texelPos = cuv * uTexSize;
+          vec2 blkPhase = mod(texelPos, 8.0);
+
+          float distX = min(blkPhase.x, 8.0 - blkPhase.x);
+          if (distX < 1.35) {
+            float dirX = (blkPhase.x < 4.0) ? -1.0 : 1.0;
+            vec3 acrossX = texture2D(uTex, clamp(cuv + vec2(dirX * uInvTexSize.x, 0.0), lo, hi)).rgb;
+            float edgeGuardX = smoothstep(0.085, 0.014, abs(luma(c) - luma(acrossX)));
+            c = mix(c, acrossX, (1.0 - distX / 1.35) * 0.35 * edgeGuardX);
+          }
+
+          float distY = min(blkPhase.y, 8.0 - blkPhase.y);
+          if (distY < 1.35) {
+            float dirY = (blkPhase.y < 4.0) ? -1.0 : 1.0;
+            vec3 acrossY = texture2D(uTex, clamp(cuv + vec2(0.0, dirY * uInvTexSize.y), lo, hi)).rgb;
+            float edgeGuardY = smoothstep(0.085, 0.014, abs(luma(c) - luma(acrossY)));
+            c = mix(c, acrossY, (1.0 - distY / 1.35) * 0.35 * edgeGuardY);
+          }
+          return c;
+        }
+
+        void main() {
+          vec2 uv = (vScreenUv - 0.5) * uUvScale + 0.5;
+          if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            gl_FragColor = vec4(0.043, 0.055, 0.071, 1.0);
+            return;
+          }
+          vec2 lo = uInvTexSize * 0.5;
+          vec2 hi = vec2(1.0) - lo;
+          vec3 e = sampleDeblocked(uv);
+          vec2 stepUv = uInvTexSize * 0.85;
+          vec3 n  = texture2D(uTex, clamp(uv - vec2(0.0, stepUv.y), lo, hi)).rgb;
+          vec3 s  = texture2D(uTex, clamp(uv + vec2(0.0, stepUv.y), lo, hi)).rgb;
+          vec3 w  = texture2D(uTex, clamp(uv - vec2(stepUv.x, 0.0), lo, hi)).rgb;
+          vec3 ea = texture2D(uTex, clamp(uv + vec2(stepUv.x, 0.0), lo, hi)).rgb;
+
+          vec3 minRGB = min(e, min(min(n, s), min(w, ea)));
+          vec3 maxRGB = max(e, max(max(n, s), max(w, ea)));
+          float minL = luma(minRGB);
+          float maxL = luma(maxRGB);
+          float amp = sqrt(clamp(min(minL, 1.0 - maxL) / max(maxL, 0.0001), 0.0, 1.0));
+          float wCas = -amp * uSharpness;
+          vec3 cas = (e + (n + s + w + ea) * wCas) / (1.0 + 4.0 * wCas);
+          cas = clamp(cas, minRGB * 0.96, min(vec3(1.0), maxRGB * 1.04));
+
+          float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+          gl_FragColor = vec4(clamp(cas + dither / 255.0, 0.0, 1.0), 1.0);
+        }
+      `;
+
+      function compileShader(type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      }
+
+      const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+      const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+      if (!vs || !fs) return null;
+
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.deleteProgram(prog);
+        return null;
+      }
+
+      const vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+
+      const aPos = gl.getAttribLocation(prog, 'aPos');
+      const uTex = gl.getUniformLocation(prog, 'uTex');
+      const uTexSize = gl.getUniformLocation(prog, 'uTexSize');
+      const uInvTexSize = gl.getUniformLocation(prog, 'uInvTexSize');
+      const uUvScale = gl.getUniformLocation(prog, 'uUvScale');
+      const uSharpness = gl.getUniformLocation(prog, 'uSharpness');
+
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+      return { gl, prog, vbo, tex, aPos, uTex, uTexSize, uInvTexSize, uUvScale, uSharpness };
+    }
+
+    function drawFrameWithWebGl(glState, canvas, source, srcW, srcH) {
+      const { gl, prog, vbo, tex, aPos, uTex, uTexSize, uInvTexSize, uUvScale, uSharpness } = glState;
+      if (gl.isContextLost && gl.isContextLost()) return false;
+
+      const stage = document.getElementById('video');
+      const cssW = Math.max(320, stage.clientWidth || window.innerWidth || srcW);
+      const cssH = Math.max(240, stage.clientHeight || window.innerHeight || srcH);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const maxDim = 1600;
+      const scaleDown = Math.min(1, maxDim / Math.max(cssW * dpr, cssH * dpr));
+      const targetW = Math.max(srcW, Math.round(cssW * dpr * scaleDown));
+      const targetH = Math.max(srcH, Math.round(cssH * dpr * scaleDown));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      const isPortrait = matchMedia('(orientation: portrait)').matches;
+      const useCover = videoCoverSetting.checked && !isPortrait;
+      const canvasAspect = targetW / targetH;
+      const srcAspect = srcW / srcH;
+      let uvScaleX = 1.0;
+      let uvScaleY = 1.0;
+      if (useCover) {
+        if (canvasAspect > srcAspect) {
+          uvScaleY = srcAspect / canvasAspect;
+        } else {
+          uvScaleX = canvasAspect / srcAspect;
+        }
+      } else {
+        if (canvasAspect > srcAspect) {
+          uvScaleX = canvasAspect / srcAspect;
+        } else {
+          uvScaleY = srcAspect / canvasAspect;
+        }
+      }
+
+      gl.viewport(0, 0, targetW, targetH);
+      gl.useProgram(prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+
+      gl.uniform1i(uTex, 0);
+      gl.uniform2f(uTexSize, srcW, srcH);
+      gl.uniform2f(uInvTexSize, 1.0 / srcW, 1.0 / srcH);
+      gl.uniform2f(uUvScale, uvScaleX, uvScaleY);
+      gl.uniform1f(uSharpness, 0.21);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return true;
+    }
+
+    function destroyWebGlRenderer() {
+      if (!wsVideoGlState) return;
+      try {
+        const { gl, prog, vbo, tex } = wsVideoGlState;
+        if (tex) gl.deleteTexture(tex);
+        if (vbo) gl.deleteBuffer(vbo);
+        if (prog) gl.deleteProgram(prog);
+      } catch (_) {}
+      wsVideoGlState = null;
+    }
+
+    function presentQueuedVideoBitmap() {
+      videoRafId = 0;
+      if (!desiredConnected) {
+        clearVideoBitmapQueue();
+        return;
+      }
+      const bmp = videoBitmapQueue.shift();
+      if (!bmp) return;
+      const srcW = bmp.width || 480;
+      const srcH = bmp.height || 272;
+      lastDecodedVideoWidth = srcW;
+      lastDecodedVideoHeight = srcH;
+
+      if (!wsVideoCanvas || !wsVideoCanvas.isConnected) {
+        destroyWebGlRenderer();
+        wsVideoImage = null;
+        wsVideoCanvas = document.createElement('canvas');
+        wsVideoGlState = createWebGlDeblockRenderer(wsVideoCanvas);
+        if (!wsVideoGlState) {
+          wsVideoCanvas.width = srcW;
+          wsVideoCanvas.height = srcH;
+          wsVideoCtx = wsVideoCanvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+                       wsVideoCanvas.getContext('2d', { alpha: false }) ||
+                       wsVideoCanvas.getContext('2d');
+        } else {
+          wsVideoCtx = null;
+        }
+        applyCameraFlip();
+        document.getElementById('video').replaceChildren(wsVideoCanvas);
+      }
+
+      let rendered = false;
+      if (wsVideoGlState) {
+        rendered = drawFrameWithWebGl(wsVideoGlState, wsVideoCanvas, bmp, srcW, srcH);
+        if (!rendered) {
+          destroyWebGlRenderer();
+          wsVideoCanvas.width = srcW;
+          wsVideoCanvas.height = srcH;
+          wsVideoCtx = wsVideoCanvas.getContext('2d', { alpha: false }) || wsVideoCanvas.getContext('2d');
+        }
+      }
+      if (!rendered && wsVideoCtx) {
+        if (wsVideoCanvas.width !== srcW || wsVideoCanvas.height !== srcH) {
+          wsVideoCanvas.width = srcW;
+          wsVideoCanvas.height = srcH;
+        }
+        wsVideoCtx.drawImage(bmp, 0, 0, srcW, srcH);
+      }
+      bmp.close();
+      lastRenderedFrameAt = performance.now();
+      displayedFrameCount++;
+      liveDot.classList.add('live');
+      if (videoBitmapQueue.length > 0 && !videoRafId) {
+        videoRafId = requestAnimationFrame(presentQueuedVideoBitmap);
+      }
+    }
+
+    function scheduleVideoBitmapRender(bitmap) {
+      if (!desiredConnected || !bitmap) {
+        if (bitmap && bitmap.close) bitmap.close();
+        return;
+      }
+      while (videoBitmapQueue.length >= MAX_VIDEO_BITMAP_QUEUE) {
+        const oldest = videoBitmapQueue.shift();
+        if (oldest && oldest.close) oldest.close();
+      }
+      videoBitmapQueue.push(bitmap);
+      if (!videoRafId) {
+        videoRafId = requestAnimationFrame(presentQueuedVideoBitmap);
+      }
+    }
+
     function renderVideoFrame(frameBytes) {
       if (!desiredConnected) return;
-      /* JPEG decoding is single-flight. While one image is decoding, replace
-       * the pending frame so the browser never works through an old backlog. */
+      /* Fallback path when Worker createImageBitmap is unavailable. */
       pendingVideoFrame = frameBytes;
       if (videoDecodeBusy) return;
       decodeLatestVideoFrame();
@@ -889,8 +2677,11 @@
         if (activeVideoUrl === objectUrl) activeVideoUrl = null;
         URL.revokeObjectURL(objectUrl);
         videoDecodeBusy = false;
+        lastDecodedVideoWidth = wsVideoImage.naturalWidth || 0;
+        lastDecodedVideoHeight = wsVideoImage.naturalHeight || 0;
         lastRenderedFrameAt = performance.now();
         displayedFrameCount++;
+        liveDot.classList.add('live');
         decodeLatestVideoFrame();
       };
       wsVideoImage.onerror = () => {
@@ -905,6 +2696,63 @@
     function handleControlMessage(data) {
         if (!(data instanceof ArrayBuffer)) return;
         const bytes = new Uint8Array(data);
+        if (bytes.byteLength === WS_POSHOLD_TELEM_SIZE) {
+          const view = new DataView(data);
+          if (view.getUint32(0, true) === WS_POSHOLD_TELEM_MAGIC) {
+            lastWsTelemetryAt = Date.now();
+            const telem = {
+              uptimeMs: view.getUint32(4, true),
+              flightMode: view.getUint8(8),
+              posholdPhase: view.getUint8(9),
+              posholdReason: view.getUint8(10),
+              ridState: view.getUint8(11),
+              altitudeHolding: view.getUint8(12) === 1,
+              armedIdleMs: view.getUint8(12) >= 101 ? (view.getUint8(12) - 100) * 100 : 0,
+              tofRawStatus: view.getUint8(13),
+              tofOk: view.getUint8(14),
+              flowMotion: view.getUint8(15),
+              altSensorCfg: view.getUint8(8) === 0x01 ? view.getUint8(15) : 0,
+              flowSqual: view.getUint8(16),
+              cmdAck: view.getUint8(17),
+              m1: view.getUint16(18, true),
+              m2: view.getUint16(20, true),
+              m3: view.getUint16(22, true),
+              m4: view.getUint16(24, true),
+              tofMm: view.getUint16(26, true),
+              tofRawMm: view.getInt16(28, true),
+              tofPollAgeMs: view.getUint16(30, true),
+              tofValidAgeMs: view.getUint16(32, true),
+              tofEkfAgeMs: view.getUint16(34, true),
+              flowShutter: view.getUint16(36, true),
+              flowDx: view.getInt16(38, true),
+              flowDy: view.getInt16(40, true),
+              flowPollAgeMs: view.getUint16(42, true),
+              flowMotionAgeMs: view.getUint16(44, true),
+              linkAgeMs: view.getUint16(46, true),
+              battery: view.getFloat32(48, true),
+              relativeHeight: view.getFloat32(52, true),
+              posholdTargetX: view.getFloat32(56, true),
+              posholdTargetY: view.getFloat32(60, true),
+              posholdTargetZ: view.getFloat32(64, true),
+              estX: view.getFloat32(68, true),
+              estY: view.getFloat32(72, true),
+              estZ: view.getFloat32(76, true),
+              estVx: view.getFloat32(80, true),
+              estVy: view.getFloat32(84, true),
+              estVz: view.getFloat32(88, true),
+              roll: view.getFloat32(92, true),
+              pitch: view.getFloat32(96, true),
+              yaw: view.getFloat32(100, true),
+              cmdThrust: view.getFloat32(104, true),
+              cmdRoll: view.getFloat32(108, true),
+              cmdPitch: view.getFloat32(112, true),
+              cmdYaw: view.getFloat32(116, true)
+            };
+            updateBattery(telem.battery);
+            updateFlightTelemetry(telem);
+            return;
+          }
+        }
         if (bytes.byteLength === 4) {
           const view = new DataView(data);
           cameraAvailable = bytes[1] === 1;
@@ -959,8 +2807,24 @@
         let reconnectTimer = null;
         let disconnectedAt = 0;
         let congestedAt = 0;
+        let flightMode = 0;
+        let connectedAt = 0;
         const MAX_BUFFERED_BYTES = 120;
         const MAX_CONGESTION_MS = 250;
+        const PH_PING = new Uint8Array([0x50, 0x48, 0x01, 0x00]);
+
+        let idlePingTick = 0;
+        function sendPosHoldPing() {
+          if (!desired || !socket || socket.readyState !== WebSocket.OPEN) return;
+          if (active && latest) return;
+          idlePingTick = (idlePingTick + 1) | 0;
+          if (flightMode === 0 && (Date.now() - connectedAt) >= 8000 && (idlePingTick % 3) !== 0) {
+            return;
+          }
+          if (socket.bufferedAmount <= MAX_BUFFERED_BYTES) {
+            socket.send(PH_PING);
+          }
+        }
 
         function connect() {
           if (!desired || !endpoint || (socket && socket.readyState <= 1)) return;
@@ -971,8 +2835,10 @@
             const outage = disconnectedAt ? Date.now() - disconnectedAt : 0;
             disconnectedAt = 0;
             congestedAt = 0;
+            connectedAt = Date.now();
             if (outage > 1000) active = false;
             postMessage({ type: 'open', outage });
+            socket.send(PH_PING);
             sendLatest();
           };
           candidate.onmessage = event => {
@@ -1010,6 +2876,7 @@
           if (message.type === 'start') {
             desired = true;
             endpoint = message.endpoint;
+            flightMode = message.mode || 0;
             connect();
           } else if (message.type === 'stop') {
             desired = false;
@@ -1023,9 +2890,22 @@
             if (message.immediate) sendLatest();
           } else if (message.type === 'active') {
             active = message.active;
+          } else if (message.type === 'mode') {
+            flightMode = message.mode || 0;
+          } else if (message.type === 'phcmd') {
+            if (socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= 1024) {
+              socket.send(new Uint8Array([0x50, 0x48, 0x01, message.cmd & 0xff]));
+            }
+          } else if (message.type === 'vqcmd') {
+            if (socket && socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= 1024) {
+              const ver = message.ver || 2;
+              const val = (typeof message.flags === 'number') ? (message.flags & 0xff) : (message.enable ? 1 : 0);
+              socket.send(new Uint8Array([0x56, 0x51, ver & 0xff, val]));
+            }
           }
         };
         setInterval(sendLatest, 50);
+        setInterval(sendPosHoldPing, 100);
       `;
       controlWorker = new Worker(URL.createObjectURL(
         new Blob([source], { type: 'text/javascript' })));
@@ -1036,10 +2916,24 @@
         } else if (message.type === 'open') {
           controlConnected = true;
           if (enabled && message.outage > 1000) enabled = false;
-          status.textContent = enabled ? '网页控制中' : '触摸摇杆开始控制';
+          syncPosHoldButtons();
+          syncPdcaLearningToDrone();
+          syncAdaptiveQsToDrone();
+          if (currentFlightMode === 0x02) {
+            status.textContent = enabled
+              ? '定点控制中'
+              : `定点就绪：请人工检查桨叶与电机后点一键起飞${autoSaveLogSetting.checked ? '（自动保存日志）' : ''}`;
+          } else if (currentFlightMode === 0x01) {
+            status.textContent = enabled
+              ? '定高控制中'
+              : `定高就绪(${altSensorFullTag()})：可点解锁怠速测桨，或点一键起飞${autoSaveLogSetting.checked ? '（自动保存日志）' : ''}`;
+          } else {
+            status.textContent = enabled ? '网页控制中' : '触摸摇杆开始控制';
+          }
           sendControl(true);
         } else if (message.type === 'close') {
           controlConnected = false;
+          syncPosHoldButtons();
           if (desiredConnected) status.textContent = '控制连接重连中';
         }
       };
@@ -1051,7 +2945,8 @@
       const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
       controlWorker.postMessage({
         type: 'start',
-        endpoint: `${protocol}://${location.host}/ws/control`
+        endpoint: `${protocol}://${location.host}/ws/control`,
+        mode: currentFlightMode
       });
     }
 
@@ -1061,21 +2956,181 @@
         const source = `
           const MAGIC = 0x44575654;
           const HEADER_SIZE = 34;
-          let socket = null;
+          const NUM_LANES = 3;
+          const REORDER_HOLD_MS = 20;
+          const REORDER_MAX_SLOTS = 3;
+          const MAX_INFLIGHT_DECODES = 4;
+          const HAS_BITMAP = typeof createImageBitmap === 'function';
+          const LANE_ACK = new Uint8Array([0x41]);
+
+          const sockets = new Array(NUM_LANES).fill(null);
+
+          function sendLaneAck(idx) {
+            const ws = sockets[idx];
+            if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= 128) {
+              try { ws.send(LANE_ACK); } catch (_) {}
+            }
+          }
+          const reconnectTimers = new Array(NUM_LANES).fill(null);
+          const laneAssemblers = Array.from({ length: NUM_LANES }, () => ({
+            frameId: -1,
+            frame: null,
+            received: 0
+          }));
+
           let desired = false;
           let endpoint = '';
-          let reconnectTimer = null;
-          let frameId = -1;
-          let frame = null;
-          let received = 0;
+          let nextExpectedSeq = 0;
+          let reorderBuf = [];
+          let reorderTimer = null;
+          let inFlightDecodes = 0;
+          let rxSincePost = 0;
 
-          function resetFrame() {
-            frameId = -1;
-            frame = null;
-            received = 0;
+          function seqDiff(a, b) {
+            return ((a - b) | 0);
           }
 
-          function handlePacket(data) {
+          function resetLane(idx) {
+            const st = laneAssemblers[idx];
+            st.frameId = -1;
+            st.frame = null;
+            st.received = 0;
+          }
+
+          function clearReorderBuffer() {
+            clearTimeout(reorderTimer);
+            reorderTimer = null;
+            for (let i = 0; i < reorderBuf.length; i++) {
+              const item = reorderBuf[i];
+              if (item.bitmap && item.bitmap.close) item.bitmap.close();
+            }
+            reorderBuf = [];
+          }
+
+          function postOrderedItem(item) {
+            const rxDelta = rxSincePost;
+            rxSincePost = 0;
+            if (item.bitmap) {
+              postMessage({ type: 'bitmap', bitmap: item.bitmap, seq: item.seq, rxDelta }, [item.bitmap]);
+            } else if (item.buffer) {
+              postMessage({ type: 'frame', data: item.buffer, seq: item.seq, rxDelta }, [item.buffer]);
+            }
+          }
+
+          function scheduleReorderFlush() {
+            clearTimeout(reorderTimer);
+            reorderTimer = null;
+            if (!desired || reorderBuf.length === 0) return;
+            const now = performance.now();
+            const waitMs = Math.max(1, REORDER_HOLD_MS - (now - reorderBuf[0].readyAt));
+            reorderTimer = setTimeout(flushReorderBuffer, waitMs);
+          }
+
+          function flushReorderBuffer() {
+            reorderTimer = null;
+            if (!desired) {
+              clearReorderBuffer();
+              return;
+            }
+            const now = performance.now();
+            while (reorderBuf.length > 0) {
+              const head = reorderBuf[0];
+              const diff = seqDiff(head.seq, nextExpectedSeq);
+              if (diff < 0) {
+                reorderBuf.shift();
+                if (head.bitmap && head.bitmap.close) head.bitmap.close();
+                continue;
+              }
+              if (diff === 0 || (now - head.readyAt) >= REORDER_HOLD_MS || reorderBuf.length > REORDER_MAX_SLOTS) {
+                reorderBuf.shift();
+                postOrderedItem(head);
+                nextExpectedSeq = ((head.seq + 1) >>> 0) || 1;
+                continue;
+              }
+              break;
+            }
+            if (reorderBuf.length > 0) {
+              scheduleReorderFlush();
+            }
+          }
+
+          function enqueueDecodedItem(seqId, bitmap, buffer) {
+            if (!desired) {
+              if (bitmap && bitmap.close) bitmap.close();
+              return;
+            }
+            if (nextExpectedSeq === 0) {
+              nextExpectedSeq = seqId;
+            } else {
+              const jump = seqDiff(seqId, nextExpectedSeq);
+              if (jump < -5000 || jump > 5000) {
+                clearReorderBuffer();
+                nextExpectedSeq = seqId;
+              }
+            }
+
+            const diff = seqDiff(seqId, nextExpectedSeq);
+            if (diff < 0) {
+              if (bitmap && bitmap.close) bitmap.close();
+              return;
+            }
+
+            if (diff === 0) {
+              postOrderedItem({ seq: seqId, bitmap, buffer });
+              nextExpectedSeq = ((seqId + 1) >>> 0) || 1;
+              flushReorderBuffer();
+              return;
+            }
+
+            const entry = { seq: seqId, bitmap, buffer, readyAt: performance.now() };
+            let inserted = false;
+            for (let i = 0; i < reorderBuf.length; i++) {
+              const cmp = seqDiff(seqId, reorderBuf[i].seq);
+              if (cmp === 0) {
+                if (bitmap && bitmap.close) bitmap.close();
+                return;
+              }
+              if (cmp < 0) {
+                reorderBuf.splice(i, 0, entry);
+                inserted = true;
+                break;
+              }
+            }
+            if (!inserted) {
+              reorderBuf.push(entry);
+            }
+            flushReorderBuffer();
+          }
+
+          function deliverCompleteJpeg(seqId, jpegView, ownedBuffer) {
+            rxSincePost++;
+            if (nextExpectedSeq !== 0) {
+              const preDiff = seqDiff(seqId, nextExpectedSeq);
+              if (preDiff < 0 && preDiff > -5000) {
+                return;
+              }
+            }
+
+            if (HAS_BITMAP) {
+              if (inFlightDecodes >= MAX_INFLIGHT_DECODES) {
+                return;
+              }
+              inFlightDecodes++;
+              createImageBitmap(new Blob([jpegView], { type: 'image/jpeg' }))
+                .then(bitmap => {
+                  inFlightDecodes--;
+                  enqueueDecodedItem(seqId, bitmap, null);
+                })
+                .catch(() => {
+                  inFlightDecodes--;
+                });
+            } else {
+              const buf = ownedBuffer || jpegView.slice().buffer;
+              enqueueDecodedItem(seqId, null, buf);
+            }
+          }
+
+          function handlePacket(idx, data) {
             const bytes = new Uint8Array(data);
             if (bytes.length < HEADER_SIZE) return;
             const view = new DataView(data);
@@ -1086,43 +3141,67 @@
             const length = view.getUint16(32, true);
             if (!length || offset + length > total ||
                 HEADER_SIZE + length > bytes.length) return;
-            if (nextId !== frameId || offset === 0) {
-              frameId = nextId;
-              frame = new Uint8Array(total);
-              received = 0;
+
+            if (offset === 0 && length === total) {
+              resetLane(idx);
+              sendLaneAck(idx);
+              deliverCompleteJpeg(nextId, bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), null);
+              return;
             }
-            if (!frame || offset !== received) return;
-            frame.set(bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), offset);
-            received += length;
-            if (received === frame.length) {
-              const completed = frame.buffer;
-              frame = null;
-              received = 0;
-              postMessage({ type: 'frame', data: completed }, [completed]);
+
+            const st = laneAssemblers[idx];
+            if (nextId !== st.frameId || offset === 0) {
+              st.frameId = nextId;
+              st.frame = new Uint8Array(total);
+              st.received = 0;
+            }
+            if (!st.frame || offset !== st.received) return;
+            st.frame.set(bytes.subarray(HEADER_SIZE, HEADER_SIZE + length), offset);
+            st.received += length;
+            if (st.received === st.frame.length) {
+              const completed = st.frame;
+              st.frame = null;
+              st.received = 0;
+              sendLaneAck(idx);
+              deliverCompleteJpeg(nextId, completed, completed.buffer);
             }
           }
 
-          function connect() {
-            if (!desired || !endpoint || (socket && socket.readyState <= 1)) return;
+          function connectLane(idx) {
+            if (!desired || !endpoint || (sockets[idx] && sockets[idx].readyState <= 1)) return;
             const candidate = new WebSocket(endpoint);
-            socket = candidate;
+            sockets[idx] = candidate;
             candidate.binaryType = 'arraybuffer';
-            candidate.onopen = () => postMessage({ type: 'open' });
+            candidate.onopen = () => postMessage({ type: 'open', lane: idx });
             candidate.onmessage = event => {
-              if (candidate === socket && event.data instanceof ArrayBuffer) {
-                handlePacket(event.data);
+              if (candidate === sockets[idx] && event.data instanceof ArrayBuffer) {
+                handlePacket(idx, event.data);
               }
             };
             candidate.onerror = () => candidate.close();
             candidate.onclose = () => {
-              if (candidate !== socket) return;
-              socket = null;
-              resetFrame();
+              if (candidate !== sockets[idx]) return;
+              sockets[idx] = null;
+              resetLane(idx);
               if (!desired) return;
-              postMessage({ type: 'close' });
-              clearTimeout(reconnectTimer);
-              reconnectTimer = setTimeout(connect, 300);
+              clearTimeout(reconnectTimers[idx]);
+              reconnectTimers[idx] = setTimeout(() => connectLane(idx), 80);
             };
+          }
+
+          function stopAllLanes() {
+            for (let i = 0; i < NUM_LANES; i++) {
+              clearTimeout(reconnectTimers[i]);
+              reconnectTimers[i] = null;
+              resetLane(i);
+              if (sockets[i]) {
+                sockets[i].close(1000, 'user disconnect');
+                sockets[i] = null;
+              }
+            }
+            clearReorderBuffer();
+            nextExpectedSeq = 0;
+            rxSincePost = 0;
           }
 
           onmessage = event => {
@@ -1130,21 +3209,29 @@
             if (message.type === 'start') {
               desired = true;
               endpoint = message.endpoint;
-              connect();
+              clearReorderBuffer();
+              nextExpectedSeq = 0;
+              rxSincePost = 0;
+              for (let i = 0; i < NUM_LANES; i++) {
+                clearTimeout(reconnectTimers[i]);
+                reconnectTimers[i] = setTimeout(() => connectLane(i), i * 18);
+              }
             } else if (message.type === 'stop') {
               desired = false;
-              clearTimeout(reconnectTimer);
-              resetFrame();
-              if (socket) socket.close(1000, 'user disconnect');
-              socket = null;
+              stopAllLanes();
             }
           };
         `;
         videoWorker = new Worker(URL.createObjectURL(
           new Blob([source], { type: 'text/javascript' })));
         videoWorker.onmessage = event => {
-          if (event.data.type === 'frame') {
+          if (event.data.type === 'bitmap') {
             lastVideoPacketAt = Date.now();
+            receivedVideoFrameCount += (event.data.rxDelta || 1);
+            scheduleVideoBitmapRender(event.data.bitmap);
+          } else if (event.data.type === 'frame') {
+            lastVideoPacketAt = Date.now();
+            receivedVideoFrameCount += (event.data.rxDelta || 1);
             renderVideoFrame(new Uint8Array(event.data.data));
           } else if (event.data.type === 'open') {
             lastVideoPacketAt = Date.now();
@@ -1159,6 +3246,7 @@
     }
 
     async function enterLandscape() {
+      manualOrientationSwitching = true;
       let fullscreenReady = Boolean(document.fullscreenElement);
       let orientationReady = matchMedia('(orientation: landscape)').matches;
       let orientationLocked = false;
@@ -1176,22 +3264,52 @@
       }
 
       if (screen.orientation && screen.orientation.lock) {
+        /* When rotationLockSetting is enabled, lock to a single exact angle
+         * ('landscape-primary' or current 'landscape-secondary') rather than
+         * generic 'landscape' so 0 deg <-> 180 deg gravity flips are blocked. */
+        const targetLock = rotationLockSetting.checked
+          ? getExactOrientationTarget('landscape')
+          : 'landscape';
         try {
-          await screen.orientation.lock('landscape');
+          await screen.orientation.lock(targetLock);
           orientationReady = true;
           orientationLocked = true;
+          lockedExactOrientation = rotationLockSetting.checked
+            ? ((screen.orientation.type && screen.orientation.type.startsWith('landscape'))
+                ? screen.orientation.type : targetLock)
+            : '';
         } catch (error) {
-          orientationReady = matchMedia('(orientation: landscape)').matches;
+          try {
+            await screen.orientation.lock('landscape');
+            orientationReady = true;
+            orientationLocked = true;
+            lockedExactOrientation = rotationLockSetting.checked
+              ? ((screen.orientation.type && screen.orientation.type.startsWith('landscape'))
+                  ? screen.orientation.type : 'landscape-primary')
+              : '';
+          } catch (_) {
+            orientationReady = matchMedia('(orientation: landscape)').matches;
+          }
         }
       }
 
-      if (!orientationReady) {
-        landscapeHint.textContent = '当前浏览器无法锁定方向，请直接横放手机';
+      manualOrientationSwitching = false;
+      landscapeLockRequested = orientationLocked;
+      if (!orientationLocked && screen.orientation && screen.orientation.unlock) {
+        try { screen.orientation.unlock(); } catch (_) {}
       }
+      if (!orientationReady) {
+        landscapeHint.textContent = '当前浏览器无法自动横屏，请直接横放手机';
+        status.textContent = '当前浏览器限制自动旋转，请直接横放手机';
+      } else {
+        status.textContent = '已切换为横屏模式';
+      }
+      syncOrientationUi();
       return orientationLocked;
     }
 
     async function enterPortraitMode() {
+      manualOrientationSwitching = true;
       landscapeLockRequested = false;
 
       let portraitLocked = false;
@@ -1203,37 +3321,60 @@
         /* Orientation lock may still work without fullscreen. */
       }
 
-      try {
-        if (screen.orientation && screen.orientation.lock) {
-          await screen.orientation.lock('portrait');
+      if (screen.orientation && screen.orientation.lock) {
+        const targetLock = rotationLockSetting.checked
+          ? getExactOrientationTarget('portrait')
+          : 'portrait';
+        try {
+          await screen.orientation.lock(targetLock);
           portraitLocked = true;
+          lockedExactOrientation = rotationLockSetting.checked
+            ? ((screen.orientation.type && screen.orientation.type.startsWith('portrait'))
+                ? screen.orientation.type : targetLock)
+            : '';
+        } catch (error) {
+          try {
+            await screen.orientation.lock('portrait');
+            portraitLocked = true;
+            lockedExactOrientation = rotationLockSetting.checked
+              ? ((screen.orientation.type && screen.orientation.type.startsWith('portrait'))
+                  ? screen.orientation.type : 'portrait-primary')
+              : '';
+          } catch (_) {
+            portraitLocked = false;
+          }
         }
-      } catch (error) {
-        portraitLocked = false;
       }
 
+      manualOrientationSwitching = false;
       if (!portraitLocked) {
+        lockedExactOrientation = '';
         try {
           if (screen.orientation && screen.orientation.unlock) {
             screen.orientation.unlock();
           }
-        } catch (error) {
-          /* The browser may not implement orientation unlocking. */
+        } catch (_) {}
+        if (!rotationLockSetting.checked) {
+          try {
+            if (document.fullscreenElement && document.exitFullscreen) {
+              await document.exitFullscreen();
+            }
+          } catch (_) {}
         }
-        try {
-          if (document.fullscreenElement && document.exitFullscreen) {
-            await document.exitFullscreen();
-          }
-        } catch (error) {
-          /* Exiting fullscreen can be rejected while the page is changing. */
-        }
+        const alreadyPortrait = !matchMedia('(orientation: landscape)').matches;
         landscapeHint.textContent = '无法自动切换竖屏，请将手机竖直放置';
+        status.textContent = alreadyPortrait
+          ? '已切换为竖屏模式'
+          : '当前浏览器限制自动旋转，已解除方向锁，请将手机竖放';
+      } else {
+        status.textContent = '已切换为竖屏模式';
       }
+      syncOrientationUi();
+      return portraitLocked;
     }
 
     function handleOrientationChange(isLandscape) {
-      document.getElementById('orientationToggle').textContent =
-        isLandscape ? '竖屏' : '横屏';
+      syncOrientationUi();
       if (isLandscape) {
         landscapeHint.textContent = '已进入横屏控制';
       } else {
@@ -1242,6 +3383,9 @@
     }
 
     function toggleOrientation() {
+      /* Manual portrait/landscape switching is always allowed even when
+       * connected and even when rotationLockSetting is enabled; rotation lock
+       * only blocks automatic gravity flips (including 0 <-> 180 deg). */
       if (matchMedia('(orientation: landscape)').matches) {
         enterPortraitMode();
       } else {
@@ -1254,17 +3398,23 @@
       const controlOffset = 0;
       const buffer = new ArrayBuffer(15);
       const data = new DataView(buffer);
-      const commandedRoll = Math.max(-15, Math.min(15, state.roll + Number(rollTrim.value)));
-      const commandedPitch = Math.max(-15, Math.min(15, state.pitch + Number(pitchTrim.value)));
+      const isPosHold = currentFlightMode === 0x02;
+      const isAssisted = isAssistedMode();
+      /* In POSHOLD_MODE, roll/pitch represent horizontal velocity stick input
+       * (deadzone ±1.2°); never add manual attitude trim or the drone drifts.
+       * In STABILIZE_MODE & ALTHOLD_MODE, right stick + attitude trim are 100% untouched. */
+      const trimR = isPosHold ? 0 : Number(rollTrim.value);
+      const trimP = isPosHold ? 0 : Number(pitchTrim.value);
+      const blockAutoXY = isPosHold && (posholdPhase === 1 || posholdPhase === 2 || posholdPhase === 4);
+      const commandedRoll = blockAutoXY ? 0 : Math.max(-15, Math.min(15, state.roll + trimR));
+      const commandedPitch = blockAutoXY ? 0 : Math.max(-15, Math.min(15, state.pitch + trimP));
       data.setFloat32(controlOffset + 0, commandedRoll, true);
       data.setFloat32(controlOffset + 4, commandedPitch, true);
-      data.setFloat32(controlOffset + 8, state.yaw, true);
-      const altitudeMode = currentFlightMode === 0x01 || currentFlightMode === 0x02;
-      const throttleUnlocked = !altitudeMode || altitudeHoldUnlocked;
-      const throttle = enabled && throttleUnlocked &&
-        state.throttle >= THROTTLE_SEND_MIN ? state.throttle : 0;
+      const commandedYaw = (isAssisted && posholdPhase !== 3) ? 0 : state.yaw;
+      data.setFloat32(controlOffset + 8, commandedYaw, true);
+      const throttle = enabled && state.throttle >= THROTTLE_SEND_MIN ? state.throttle : 0;
       data.setUint16(controlOffset + 12, throttle, true);
-      data.setUint8(controlOffset + 14, carefree.checked ? 1 : 0);
+      data.setUint8(controlOffset + 14, (!isPosHold && carefree.checked) ? 1 : 0);
       controlWorker.postMessage({
         type: 'control', data: buffer, active: enabled, immediate
       }, [buffer]);
@@ -1278,8 +3428,10 @@
 
     function emergencyStop(message) {
       enabled = false;
-      state.throttle = state.yaw = state.roll = state.pitch = 0;
-      document.getElementById('leftKnob').style.transform = 'translate(0,88%)';
+      state.throttle = isAssistedMode() ? ALT_HOLD_CENTER : 0;
+      state.yaw = state.roll = state.pitch = 0;
+      document.getElementById('leftKnob').style.transform =
+        isAssistedMode() ? 'translate(0,0)' : 'translate(0,88%)';
       document.getElementById('rightKnob').style.transform = 'translate(0,0)';
       status.textContent = message;
     }
@@ -1331,16 +3483,23 @@
 
 
     function startConnections() {
+      clearTimeout(preConnectProbeTimer);
       desiredConnected = true;
       settingsButton.disabled = true;
-      connectToggle.textContent = '断开';
+      connectLabel.textContent = '已连接';
+      connectToggle.setAttribute('aria-label', '已连接，点击断开');
       connectToggle.classList.add('connected');
       status.textContent = '正在连接…';
       lastRenderedFrameAt = 0;
-      currentFlightMode = 0;
+      lastWsTelemetryAt = 0;
+      if (!isAssistedMode()) {
+        currentFlightMode = 0;
+      }
       altitudeHoldUnlocked = false;
       ridAirborneObserved = false;
       lastRidOperationState = 0;
+      syncPosHoldButtons();
+      syncOrientationUi();
       resetDisplayedFps(true);
       connectControl();
       startBatteryPolling();
@@ -1349,46 +3508,224 @@
     }
 
     function stopConnections() {
+      if (phAutoLogging && !phSavedCurrentSession && phLogRows.length > 1) {
+        finishAndSavePhLog('auto_save_disconnect');
+      }
       // Disconnect both WebSockets without manufacturing a zero-throttle
       // command. Only the control WS feeds Commander setpoints, so once it is
       // closed the existing Commander WDT naturally expires. The video WS has
       // no effect on the control timestamp.
       enabled = false;
       settingsButton.disabled = false;
-      status.textContent = '已断开';
+      if (!phSavedCurrentSession) {
+        status.textContent = '已断开';
+      }
       desiredConnected = false;
       clearTimeout(videoReconnectTimer);
+      clearTimeout(phRejectSaveTimer);
+      clearTimeout(phTakeoffRetryTimer);
       clearInterval(batteryPollTimer);
       batteryPollTimer = null;
+      batteryPollInFlight = false;
       resetDisplayedFps(false);
       if (controlWorker) controlWorker.postMessage({ type: 'stop' });
       if (videoWorker) videoWorker.postMessage({ type: 'stop' });
+      if (videoRafId) {
+        cancelAnimationFrame(videoRafId);
+        videoRafId = 0;
+      }
+      clearVideoBitmapQueue();
       const videoImage = document.querySelector('#video img');
       if (videoImage) videoImage.src = '';
       controlConnected = false;
       wsVideoFrame = null;
       wsVideoReceived = 0;
+      destroyWebGlRenderer();
       wsVideoImage = null;
+      wsVideoCanvas = null;
+      wsVideoCtx = null;
       pendingVideoFrame = null;
       videoDecodeBusy = false;
       if (activeVideoUrl) URL.revokeObjectURL(activeVideoUrl);
       activeVideoUrl = null;
-      batteryValue.textContent = '--V';
-      relativeHeight.textContent = 'H:--m';
+      batteryValue.textContent = '-- V';
+      batteryFill.setAttribute('width', '0');
+      relativeHeight.textContent = '--m';
+      hudHeightSep.hidden = true;
+      relativeHeight.hidden = true;
+      hudModeLabel.textContent = currentFlightMode === 0x02 ? '定点待命'
+        : (currentFlightMode === 0x01 ? '定高待命' : '待命');
       ridOperationStatus.textContent = '运行状态-未报告';
       altitudeHoldStatus.hidden = true;
+      posholdPhase = 0;
+      posholdArmedIdleMs = 0;
+      syncPosHoldButtons();
+      clearPosHoldEstopConfirm();
       battery.classList.remove('low', 'critical');
-      connectToggle.textContent = '连接';
+      connectLabel.textContent = '连接';
+      connectToggle.setAttribute('aria-label', '点击连接');
       connectToggle.classList.remove('connected');
-      showVideoMessage('点击连接开始图传');
+      showVideoMessage('点击右上角连接开启全屏图传');
     }
 
     connectToggle.addEventListener('click', () => {
-      if (desiredConnected) stopConnections();
-      else startConnections();
+      if (desiredConnected) {
+        stopConnections();
+      } else {
+        if (rotationLockSetting.checked) {
+          const isMobile = matchMedia('(pointer: coarse)').matches;
+          lockCurrentScreenOrientation(isMobile).then(ok => {
+            landscapeLockRequested = ok;
+          });
+        }
+        startConnections();
+      }
     });
 
-    const settingsPanel = document.getElementById('settingsPanel');
+    phIdleBtn.addEventListener('click', async () => {
+      if (!desiredConnected || !controlConnected) return;
+      if (posholdPhase !== 0) return;
+      clearPosHoldEstopConfirm();
+      if (rotationLockSetting.checked && !landscapeLockRequested) {
+        lockCurrentScreenOrientation(false).then(ok => {
+          landscapeLockRequested = ok;
+        });
+      }
+      const wasIdle = posholdArmedIdleMs > 0;
+      const assisted = isAssistedMode();
+      state.throttle = assisted ? ALT_HOLD_CENTER : 0;
+      state.roll = 0;
+      state.pitch = 0;
+      state.yaw = 0;
+      enabled = assisted;
+      document.getElementById('leftKnob').style.transform = assisted ? 'translate(0,0)' : 'translate(0,88%)';
+      document.getElementById('rightKnob').style.transform = 'translate(0,0)';
+      sendControl(true);
+      if (phAutoLogging && phLastTelemetry) {
+        appendPhLogRow(phLastTelemetry, wasIdle ? 'cmd_idle_stop' : 'cmd_arm_idle');
+      }
+      status.textContent = wasIdle
+        ? '已发送停桨指令'
+        : '已开启电机轮流体检与怠速：M1~M4依次测振后进入四桨怠速';
+      const ok = await sendPosHoldCmd(7);
+      if (ok && !wasIdle) {
+        clearTimeout(webMcFetchTimer);
+        setTimeout(fetchMotorCheckResultOnce, 220);
+        webMcFetchTimer = setTimeout(fetchMotorCheckResultOnce, 1750);
+      } else if (!ok) {
+        status.textContent = '电机体检指令发送失败';
+      }
+    });
+
+    phTakeoffBtn.addEventListener('click', async () => {
+      if (!desiredConnected || !controlConnected || !isAssistedMode()) return;
+      clearPosHoldEstopConfirm();
+      if (rotationLockSetting.checked && !landscapeLockRequested) {
+        lockCurrentScreenOrientation(false).then(ok => {
+          landscapeLockRequested = ok;
+        });
+      }
+      if (autoSaveLogSetting.checked) {
+        startAutoTakeoffLogSession();
+      } else {
+        phAutoLogging = false;
+        phSavedCurrentSession = false;
+        phSawActiveFlight = false;
+      }
+      state.throttle = ALT_HOLD_CENTER;
+      state.roll = 0;
+      state.pitch = 0;
+      state.yaw = 0;
+      enabled = true;
+      phLandBtn.disabled = false;
+      document.getElementById('leftKnob').style.transform = 'translate(0,0)';
+      document.getElementById('rightKnob').style.transform = 'translate(0,0)';
+      sendControl(true);
+      const ok = await sendPosHoldCmd(1);
+      status.textContent = ok
+        ? (autoSaveLogSetting.checked
+            ? `已起飞指令，落地后自动保存 ${phSessionFilename}`
+            : '已发送一键起飞指令')
+        : '一键起飞发送失败';
+      /* Fast automatic retry if first takeoff pulse hit a transient link/sensor warmup. */
+      clearTimeout(phTakeoffRetryTimer);
+      phTakeoffRetryTimer = setTimeout(async () => {
+        phTakeoffRetryTimer = null;
+        if (!desiredConnected || !controlConnected || !isAssistedMode()) return;
+        if (phSawActiveFlight || posholdPhase !== 0) return;
+        const hardFaults = [2, 3, 4, 5, 6, 13, 14, 15];
+        if (hardFaults.includes(posholdReason)) return;
+        if (phAutoLogging && phLastTelemetry) {
+          appendPhLogRow(phLastTelemetry, 'auto_retry_takeoff');
+        }
+        sendControl(true);
+        await sendPosHoldCmd(1);
+        status.textContent = autoSaveLogSetting.checked
+          ? `首次起飞未就绪，已自动快速重试起飞 (${phSessionFilename})`
+          : '首次起飞未就绪，已自动快速重试起飞';
+      }, 320);
+    });
+
+    phLandBtn.addEventListener('click', async () => {
+      if (!desiredConnected || !isAssistedMode()) return;
+      clearTimeout(phTakeoffRetryTimer);
+      phTakeoffRetryTimer = null;
+      clearPosHoldEstopConfirm();
+      if (phAutoLogging && phLastTelemetry) appendPhLogRow(phLastTelemetry, 'cmd_land');
+      state.throttle = ALT_HOLD_CENTER;
+      state.roll = 0;
+      state.pitch = 0;
+      state.yaw = 0;
+      enabled = true;
+      sendControl(true);
+      const ok = await sendPosHoldCmd(2);
+      status.textContent = ok
+        ? (autoSaveLogSetting.checked
+            ? '已发送一键降落指令，平稳降落确认后自动停桨并保存日志'
+            : '已发送一键降落指令，平稳降落确认后将自动停桨')
+        : '一键降落发送失败';
+    });
+
+    phEstopBtn.addEventListener('click', async () => {
+      if (!desiredConnected) return;
+      clearTimeout(phTakeoffRetryTimer);
+      phTakeoffRetryTimer = null;
+      if (posholdPhase === 5) {
+        clearPosHoldEstopConfirm();
+        await sendPosHoldCmd(4);
+        status.textContent = '已解除急停，当前处于地面待命';
+        return;
+      }
+      const estZNow = phLastTelemetry ? Number(phLastTelemetry.estZ) : NaN;
+      const tofMNow = (phLastTelemetry && Number(phLastTelemetry.tofOk) === 1 &&
+                       Number.isFinite(Number(phLastTelemetry.tofMm)))
+        ? (Number(phLastTelemetry.tofMm) * 0.001) : NaN;
+      const relHNow = phLastTelemetry ? Number(phLastTelemetry.relativeHeight) : NaN;
+      const curHeightM = Number.isFinite(estZNow) ? Math.max(0, estZNow)
+        : (Number.isFinite(tofMNow) ? Math.max(0, tofMNow)
+            : (Number.isFinite(relHNow) ? Math.max(0, relHNow) : 0));
+      if (posholdPhase === 0 || posholdPhase === 1 || curHeightM < 0.25) {
+        clearPosHoldEstopConfirm();
+        if (phAutoLogging && phLastTelemetry) appendPhLogRow(phLastTelemetry, 'cmd_estop');
+        await sendPosHoldCmd(3);
+        emergencyStop('急停已触发：已立即停桨');
+        return;
+      }
+      if (!posholdEstopArmed) {
+        posholdEstopArmed = true;
+        phEstopBtn.classList.add('armed');
+        phEstopBtn.textContent = '再点急停!';
+        status.textContent = '警告：空中急停将立即停桨并导致坠落！2.5秒内再点确认';
+        clearTimeout(posholdEstopConfirmTimer);
+        posholdEstopConfirmTimer = setTimeout(clearPosHoldEstopConfirm, 2500);
+        return;
+      }
+      clearPosHoldEstopConfirm();
+      if (phAutoLogging && phLastTelemetry) appendPhLogRow(phLastTelemetry, 'cmd_estop');
+      await sendPosHoldCmd(3);
+      emergencyStop('急停已触发：已立即停桨');
+    });
+
     async function loadFirmwareVersion() {
       try {
         const response = await fetch('/api/features', { cache: 'no-store' });
@@ -1396,6 +3733,15 @@
         const features = await response.json();
         if (typeof features.version === 'string' && features.version.length > 0) {
           firmwareVersion.textContent = features.version;
+        }
+        const cfg = Number(features.altSensorCfg);
+        if (cfg >= 1 && cfg <= 3) {
+          currentAltSensorCfg = cfg;
+        }
+        const fm = Number(features.flightMode);
+        if (fm === 0x00 || fm === 0x01 || fm === 0x02) {
+          currentFlightMode = fm;
+          syncPosHoldButtons();
         }
       } catch (_) { /* Keep the placeholder when the endpoint is unavailable. */ }
     }
@@ -1406,8 +3752,69 @@
     document.getElementById('closeSettings').addEventListener('click', () => {
       settingsPanel.classList.remove('open');
     });
+    document.getElementById('closeSettingsTop').addEventListener('click', () => {
+      settingsPanel.classList.remove('open');
+    });
+    settingsPanel.addEventListener('click', event => {
+      if (event.target === settingsPanel) {
+        settingsPanel.classList.remove('open');
+      }
+    });
     rollTrim.addEventListener('input', () => { updateTrimLabels(); saveSettings(); });
     pitchTrim.addEventListener('input', () => { updateTrimLabels(); saveSettings(); });
+    rotationLockSetting.addEventListener('change', () => {
+      applyRotationLock(true);
+      saveSettings();
+      status.textContent = rotationLockSetting.checked
+        ? '已开启防自动翻转锁定（仍可随时点右上角横竖屏按钮手动切换）'
+        : '已关闭旋转锁定，屏幕可随手机重力自由旋转';
+    });
+    autoSaveLogSetting.addEventListener('change', () => {
+      if (!autoSaveLogSetting.checked && phAutoLogging) {
+        clearTimeout(phRejectSaveTimer);
+        phRejectSaveTimer = null;
+        phAutoLogging = false;
+      }
+      saveSettings();
+      syncPosHoldButtons();
+    });
+    showDetailDiagSetting.addEventListener('change', () => {
+      saveSettings();
+      syncPosHoldButtons();
+    });
+    widescreenSetting.addEventListener('change', () => {
+      saveSettings();
+      syncVideoConfigToDrone();
+      status.textContent = widescreenSetting.checked
+        ? '已切换网页高清宽屏 (480×272 16:9)；实体遥控器连接将自动切回 320×240'
+        : '已切换标准分辨率 (320×240 4:3)';
+    });
+    videoCoverSetting.addEventListener('change', () => {
+      applyVideoFitMode();
+      saveSettings();
+      status.textContent = videoCoverSetting.checked
+        ? '已开启横屏画面铺满全屏'
+        : '已切换完整比例显示';
+    });
+    adaptiveQsSetting.addEventListener('change', () => {
+      saveSettings();
+      syncVideoConfigToDrone();
+      status.textContent = adaptiveQsSetting.checked
+        ? '已开启自适应图传画质：信道通畅保持高清，干扰时自动稳帧'
+        : '已关闭自适应图传画质：已锁定最高清晰度';
+    });
+    pdcaLearningSetting.addEventListener('change', () => {
+      if (currentFlightMode !== 0x02) {
+        pdcaLearningSetting.checked = false;
+        syncPosHoldButtons();
+        return;
+      }
+      saveSettings();
+      syncPdcaLearningToDrone();
+      status.textContent = pdcaLearningSetting.checked
+        ? '已开启优化悬停：定点悬停并正常落地后将自动优化补偿数据'
+        : '已关闭优化悬停：使用当前已保存的最优悬停补偿数据';
+    });
     cameraFlip.addEventListener('change', () => {
       applyCameraFlip();
       saveSettings();
@@ -1426,26 +3833,40 @@
       saveSettings();
     });
     carefree.addEventListener('change', () => {
+      if (currentFlightMode === 0x02) {
+        carefree.checked = false;
+        return;
+      }
       if (carefree.checked) yawLocked.checked = false;
+      syncYawQuickButtonState();
       saveSettings();
     });
     yawLocked.addEventListener('change', () => {
       if (yawLocked.checked) carefree.checked = false;
+      syncYawQuickButtonState();
       saveSettings();
     });
+    if (yawQuickBtn) {
+      yawQuickBtn.addEventListener('click', toggleYawQuickFromHud);
+    }
     document.getElementById('resetSettings').addEventListener('click', () => {
       applySettings(DEFAULT_SETTINGS);
+      syncPosHoldButtons();
       saveSettings();
+      syncPdcaLearningToDrone();
+      syncAdaptiveQsToDrone();
       state.yaw = 0;
       status.textContent = '设置已恢复默认值';
     });
     document.getElementById('firmwareUpdate').addEventListener('click', () => {
       emergencyStop('已停止控制');
-        sendControl(true);
+      sendControl(true);
+      if (desiredConnected) stopConnections();
       setTimeout(() => { location.href = '/update'; }, 60);
     });
     document.getElementById('enterLandscape').addEventListener('click', enterLandscape);
     document.getElementById('orientationToggle').addEventListener('click', toggleOrientation);
+    orientationQuickBtn.addEventListener('click', toggleOrientation);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         enabled = false;
@@ -1462,24 +3883,57 @@
       desiredConnected = false;
     });
     loadSettings();
+    syncPosHoldButtons();
     bindStick('leftStick', 'leftKnob', true);
     bindStick('rightStick', 'rightKnob', false);
+    probeFlightModeBeforeConnect();
     const landscapeQuery = matchMedia('(orientation: landscape)');
     if (landscapeQuery.addEventListener) {
       landscapeQuery.addEventListener('change', event => handleOrientationChange(event.matches));
     } else {
       landscapeQuery.addListener(event => handleOrientationChange(event.matches));
     }
+    if (screen.orientation && screen.orientation.addEventListener) {
+      screen.orientation.addEventListener('change', () => {
+        syncOrientationUi();
+        if (rotationLockSetting.checked && !manualOrientationSwitching &&
+            lockedExactOrientation && screen.orientation.type &&
+            screen.orientation.type !== lockedExactOrientation &&
+            screen.orientation.lock) {
+          screen.orientation.lock(lockedExactOrientation).catch(() => {});
+        }
+      });
+    }
     landscapeHint.textContent = landscapeQuery.matches
       ? '已进入横屏控制'
       : '请将手机横放，页面会自动切换';
-    document.getElementById('orientationToggle').textContent =
-      landscapeQuery.matches ? '竖屏' : '横屏';
-    setInterval(() => {
-      const now = performance.now();
-    }, 500);
-    setInterval(() => {
-    }, 500);
+    window.addEventListener('resize', syncOrientationUi);
+    document.addEventListener('fullscreenchange', syncOrientationUi);
+    syncOrientationUi();
+    let statusToastTimer = null;
+    function refreshStatusToastVisibility() {
+      clearTimeout(statusToastTimer);
+      const txt = (status.textContent || '').trim();
+      if (!txt) {
+        status.classList.add('toast-dim');
+        return;
+      }
+      status.classList.remove('toast-dim');
+      const isError = /MPU6050|陀螺仪未完成|体检异常|体检失败|阻断|急停|失败|异常|过低|无响应|超时/.test(txt);
+      status.classList.toggle('toast-error', isError);
+      const keepPinned = isError || /警告|重连|缓降|日志已自动保存/.test(txt);
+      if (!keepPinned) {
+        statusToastTimer = setTimeout(() => {
+          if (desiredConnected) status.classList.add('toast-dim');
+        }, 3800);
+      }
+    }
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(refreshStatusToastVisibility).observe(status, {
+        childList: true, characterData: true, subtree: true
+      });
+    }
+    refreshStatusToastVisibility();
   </script>
 </body>
 </html>

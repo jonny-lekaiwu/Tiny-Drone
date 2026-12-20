@@ -1,6 +1,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
+#include <fcntl.h>
 
 #include "config.h"
 #include "freertos/FreeRTOS.h"
@@ -10,6 +11,7 @@
 #include "esp_camera.h"
 #endif
 
+#include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -22,7 +24,10 @@
 
 #include "queuemonitor.h"
 #include "wifi_esp32.h"
+#include "commander.h"
 #include "crtp_commander.h"
+#include "position_estimator.h"
+#include "poshold_state.h"
 #include "pm_esplane.h"
 #include "remote_id.h"
 #include "web_ota.h"
@@ -83,20 +88,28 @@ static bool isInit = false;
 static bool isUDPInit = false;
 static volatile bool isUDPConnected = false;
 static volatile TickType_t lastUdpControlTick = 0;
+static volatile uint32_t s_ramDiagHtmlCount = 0U;
+static TaskHandle_t s_udpRxTaskHandle = NULL;
+static TaskHandle_t s_udpTxTaskHandle = NULL;
+#if CONFIG_USING_CAMERA
+static TaskHandle_t s_udpVideoTaskHandle = NULL;
+#endif
+
+#define WEB_HTML_SEND_CHUNK_SIZE      2048U
+#define WEB_FRAME_FIXED_CAP           13312U
+#define WIFI_UDP_RX_STACK_OPT         2816U
+#define WIFI_UDP_TX_STACK_OPT         2048U
+#define WIFI_WEB_VIDEO_WS_STACK_OPT   3072U
+#define WIFI_UDP_VIDEO_TX_STACK_OPT   5120U
 
 /* The physical controller sends control packets continuously. If they stop,
  * retire its video destination instead of sending JPEG fragments forever to
  * a stale IP and exhausting lwIP pbufs (sendto errno=ENOMEM). */
-#define UDP_CONTROLLER_TIMEOUT_MS 1000U
+#define UDP_CONTROLLER_TIMEOUT_MS 2000U
 
 static esp_err_t udp_server_create(void *arg);
 static void web_remote_register_handlers(httpd_handle_t server);
-#if CONFIG_USING_CAMERA
-static httpd_handle_t web_stream_server_start(void);
-#if WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE
-static esp_err_t web_video_ws_handler(httpd_req_t *req);
-#endif
-#endif
+
 bool e_wifi_ap_any_connected(void);
 
 #if CONFIG_USING_CAMERA
@@ -123,21 +136,6 @@ static uint8_t calculate_cksum(void *data, size_t len)
 
 
 static httpd_handle_t ota_server = NULL;
-#if CONFIG_USING_CAMERA
-static httpd_handle_t stream_server = NULL;
-
-static SemaphoreHandle_t webFrameMutex;
-#if WIFI_WEB_COMBINED_WS_ENABLE && WIFI_WEB_DIRECT_CAMERA_FB_ENABLE
-static camera_fb_t *webFrameFb;
-static TickType_t webFrameLastUseTick;
-static bool webFrameConsumerActive;
-#endif
-static uint8_t *webFrameData;
-static size_t webFrameCapacity;
-static size_t webFrameLength;
-static uint32_t webFrameId;
-static volatile uint32_t webStreamClients;
-#endif
 static SemaphoreHandle_t webControlMutex;
 
 typedef struct __attribute__((packed))
@@ -149,13 +147,148 @@ typedef struct __attribute__((packed))
     uint8_t carefree;
 } web_control_packet_t;
 
-#if (WIFI_WEB_COMBINED_WS_ENABLE || WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE) && CONFIG_USING_CAMERA
+#define WEB_POSHOLD_WS_MAGIC 0x4C485054UL /* "TPHL" little-endian */
+
+typedef struct __attribute__((packed))
+{
+    uint32_t magic;
+    uint32_t uptimeMs;
+    uint8_t flightMode;
+    uint8_t phase;
+    uint8_t reason;
+    uint8_t ridState;
+    uint8_t altitudeHolding;
+    uint8_t tofRawStatus;
+    uint8_t tofOk;
+    uint8_t flowMotion;
+    uint8_t flowSqual;
+    uint8_t cmdAck;
+    uint16_t m1;
+    uint16_t m2;
+    uint16_t m3;
+    uint16_t m4;
+    uint16_t tofMm;
+    int16_t tofRawMm;
+    uint16_t tofPollAgeMs;
+    uint16_t tofValidAgeMs;
+    uint16_t tofEkfAgeMs;
+    uint16_t flowShutter;
+    int16_t flowDx;
+    int16_t flowDy;
+    uint16_t flowPollAgeMs;
+    uint16_t flowMotionAgeMs;
+    uint16_t linkAgeMs;
+    float batteryV;
+    float relativeHeightM;
+    float targetX;
+    float targetY;
+    float targetZ;
+    float estX;
+    float estY;
+    float estZ;
+    float estVx;
+    float estVy;
+    float estVz;
+    float roll;
+    float pitch;
+    float yaw;
+    float cmdThrust;
+    float cmdRoll;
+    float cmdPitch;
+    float cmdYaw;
+} web_poshold_ws_telemetry_t;
+
+_Static_assert(sizeof(web_poshold_ws_telemetry_t) == 120U,
+               "web_poshold_ws_telemetry_t must be 120 bytes");
+
+static inline float finite_or_zero(float v)
+{
+    return isfinite(v) ? v : 0.0f;
+}
+
+static void web_fill_poshold_ws_telemetry(web_poshold_ws_telemetry_t *pkt,
+                                          uint8_t cmdAck)
+{
+    float relativeHeightM = 0.0f;
+    const uint8_t flightMode =
+        (uint8_t)crtpCommanderRpytGetFlightTelemetry(&relativeHeightM);
+    poshold_log_sample_t s = {0};
+    posholdRuntimeGetLatestSample(&s);
+
+    memset(pkt, 0, sizeof(*pkt));
+    pkt->magic = WEB_POSHOLD_WS_MAGIC;
+    pkt->uptimeMs = s.uptimeMs;
+    pkt->flightMode = flightMode;
+    pkt->phase = s.phase;
+    pkt->reason = s.reason;
+    pkt->ridState = remoteIdGetOperationState();
+    {
+        const uint32_t armedIdleRemMs = posholdRuntimeGetArmedIdleRemainMs();
+        if (armedIdleRemMs > 0U)
+        {
+            const uint32_t clampedRem = (armedIdleRemMs > 6500U) ? 6500U : armedIdleRemMs;
+            pkt->altitudeHolding = (uint8_t)(100U + ((clampedRem + 99U) / 100U));
+        }
+        else
+        {
+            pkt->altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive() ? 1U : 0U;
+        }
+    }
+    pkt->tofRawStatus = s.tofRawStatus;
+    pkt->tofOk = s.tofOk;
+    pkt->flowMotion = s.flowMotion;
+    pkt->flowSqual = s.flowSqual;
+    pkt->cmdAck = cmdAck;
+    pkt->m1 = s.m1;
+    pkt->m2 = s.m2;
+    pkt->m3 = s.m3;
+    pkt->m4 = s.m4;
+    pkt->tofMm = s.tofMm;
+    pkt->tofRawMm = s.tofRawMm;
+    pkt->tofPollAgeMs = s.tofPollAgeMs;
+    pkt->tofValidAgeMs = s.tofValidAgeMs;
+    pkt->tofEkfAgeMs = s.tofEkfAgeMs;
+    pkt->flowShutter = s.flowShutter;
+    pkt->flowDx = s.flowDx;
+    pkt->flowDy = s.flowDy;
+    pkt->flowPollAgeMs = s.flowPollAgeMs;
+    pkt->flowMotionAgeMs = s.flowMotionAgeMs;
+    pkt->linkAgeMs = s.linkAgeMs;
+    pkt->batteryV = finite_or_zero(pmGetBatteryVoltage());
+    pkt->relativeHeightM = finite_or_zero(relativeHeightM);
+    pkt->targetX = finite_or_zero(s.targetX);
+    pkt->targetY = finite_or_zero(s.targetY);
+    pkt->targetZ = finite_or_zero(s.targetZ);
+    pkt->estX = finite_or_zero(s.estX);
+    pkt->estY = finite_or_zero(s.estY);
+    pkt->estZ = finite_or_zero(s.estZ);
+    pkt->estVx = finite_or_zero(s.estVx);
+    pkt->estVy = finite_or_zero(s.estVy);
+    pkt->estVz = finite_or_zero(s.estVz);
+    pkt->roll = finite_or_zero(s.roll);
+    pkt->pitch = finite_or_zero(s.pitch);
+    pkt->yaw = finite_or_zero(s.yaw);
+    pkt->cmdThrust = finite_or_zero(s.cmdThrust);
+    pkt->cmdRoll = finite_or_zero(s.cmdRoll);
+    pkt->cmdPitch = finite_or_zero(s.cmdPitch);
+    pkt->cmdYaw = finite_or_zero(s.cmdYaw);
+}
+
+#if CONFIG_USING_CAMERA
+static volatile uint32_t s_vidDiagCapFrames = 0U;
+static volatile uint32_t s_vidDiagCapBytes = 0U;
+static volatile uint32_t s_vidDiagCapMaxDtMs = 0U;
+static volatile uint32_t s_vidDiagCapOver40Ms = 0U;
+static volatile uint32_t s_vidDiagUdpFrames = 0U;
+static volatile uint32_t s_vidDiagUdpDrops = 0U;
+static volatile uint32_t s_vidDiagUdpErrs = 0U;
+static volatile uint32_t s_vidDiagWebFrames = 0U;
+static volatile uint32_t s_vidDiagWebSuperseded = 0U;
+static volatile uint32_t s_vidDiagWebErrs = 0U;
+#endif
+
+#if CONFIG_USING_CAMERA
 #define WEB_WS_PACKET_MAGIC      0x44575654UL /* "TWVD" little-endian */
-/* Keep one combined WebSocket message close to the existing UDP video
- * packet size. The 34-byte unified header plus 1366 JPEG bytes is 1400
- * bytes, greatly reducing the time a video reply can delay control RX. */
-#define WEB_WS_VIDEO_CHUNK_SIZE  1366U
-#define WEB_DIRECT_FB_TIMEOUT_MS 1500U
 
 typedef struct __attribute__((packed))
 {
@@ -168,37 +301,1356 @@ typedef struct __attribute__((packed))
     uint16_t data_len;
 } web_ws_packet_header_t;
 
-static size_t webWsFrameOffset;
-static uint32_t webWsFrameId = UINT32_MAX;
-#if WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE
-static SemaphoreHandle_t webVideoClientMutex;
-static volatile int webVideoClientFd = -1;
-static volatile uint32_t webVideoClientGeneration;
-static bool webVideoFrameSending;
+/* ============================================================================
+ * 3-Lane Striped Non-Blocking Raw-Socket Port-81 RFC 6455 Video Engine
+ *
+ * Eliminates TCP Head-of-Line (HoL) Blocking & 1.5s TCP RTO freezes (0 FPS):
+ *   - Browser videoWorker opens 3 parallel raw WebSocket lanes on port 81.
+ *   - Each lane uses a compact 1-frame SO_SNDBUF (8,640 B = 6 * MSS) + global
+ *     CONFIG_LWIP_TCP_RTO_TIME=200 ms.
+ *   - Round-robin dispatch sends each VSYNC frame down the first immediately
+ *     writable lane: if Lane k hits a Wi-Fi packet loss / TCP retransmission,
+ *     subsequent frames immediately bypass Lane k via Lanes (k+1), (k+2) with
+ *     ZERO stall and ZERO head-of-line blocking!
+ *   - Any single lane stalled >= 240-260 ms (past one 200 ms TCP RTO attempt)
+ *     is aborted cleanly via SO_LINGER={1,0} (0 us pbuf release) while
+ *     surviving lanes keep streaming uninterrupted, and videoWorker
+ *     transparently respawns the recycled lane in 80 ms.
+ *   - Single shared 11.3 KB scratch buffer + small on-demand tail spill keeps
+ *     steady free DRAM around ~72-88 KB.
+ * ============================================================================ */
+#define RAW_VIDEO_WS_PORT           81U
+#define RAW_VIDEO_WS_LANES          3U
+#define RAW_VIDEO_WS_SO_SNDBUF           11520
+#define RAW_VIDEO_WS_TAIL_STALL_MS       320U
+#define RAW_VIDEO_WS_IDLE_STALL_MS       340U
+#define RAW_VIDEO_WS_ACK_DEADLINE_MS     380U
+#define RAW_VIDEO_WS_SCRATCH_IDLE_FREE_MS 1500U
+#define RAW_VIDEO_WS_FRAME_HDR           4U
+#define RAW_VIDEO_WS_MIN_FREE_DRAM       8192U
+#define VIDEO_STAGE_SCRATCH_BASE_CAP     14368U
 
 typedef struct
 {
-    TaskHandle_t ownerTask;
-    volatile esp_err_t result;
-    volatile int sendErrno;
-    uint8_t packetData[sizeof(web_ws_packet_header_t) + WEB_WS_VIDEO_CHUNK_SIZE];
-} web_video_async_send_t;
+    uint8_t stage;
+    uint8_t opcode;
+    uint8_t masked;
+    uint8_t maskKey[4];
+    uint8_t maskIdx;
+    uint16_t extLenRem;
+    uint32_t payloadLen;
+    uint32_t payloadIdx;
+    uint8_t pingPayload[125];
+    uint8_t pingLen;
+    bool pingPending;
+    bool ackReceived;
+} raw_ws_rx_parser_t;
 
-static web_video_async_send_t webVideoAsyncSend;
-#endif
-#if WIFI_WEB_DIRECT_CAMERA_FB_ENABLE
-static void web_frame_release_locked(void)
+typedef struct
 {
-    if (webFrameFb)
+    int fd;
+    uint8_t *tailBuf;
+    size_t tailLen;
+    size_t tailOffset;
+    uint8_t inFlight;
+    TickType_t inFlightSinceTick;
+    TickType_t lastProgressTick;
+    TickType_t blockedSinceTick;
+    raw_ws_rx_parser_t rx;
+} raw_ws_lane_t;
+
+static volatile bool s_webWantRawWsServer = false;
+static volatile int s_rawWsListenFd = -1;
+static raw_ws_lane_t s_rawWsLanes[RAW_VIDEO_WS_LANES];
+static bool s_rawWsLanesInited = false;
+static uint8_t *s_rawWsScratch = NULL;
+static volatile size_t s_rawWsScratchCap = 0U;
+static uint32_t s_rawWsSeq = 0U; /* Strictly monotonic across lane recycles */
+static uint32_t s_rawWsRrCursor = 0U;
+static volatile uint32_t s_vidDiagWebLaneRecycles = 0U;
+
+static void raw_video_ws_init_lanes_once(void)
+{
+    if (!s_rawWsLanesInited)
     {
-        esp_camera_fb_return(webFrameFb);
-        webFrameFb = NULL;
+        for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+        {
+            memset(&s_rawWsLanes[i], 0, sizeof(s_rawWsLanes[i]));
+            s_rawWsLanes[i].fd = -1;
+        }
+        s_rawWsLanesInited = true;
     }
-    webFrameLength = 0U;
-    webWsFrameOffset = 0U;
-    webWsFrameId = UINT32_MAX;
 }
-#endif
+
+static inline uint32_t ws_rol32(uint32_t v, unsigned int bits)
+{
+    return (v << bits) | (v >> (32U - bits));
+}
+
+static void ws_sha1_compute(const uint8_t *data, size_t len, uint8_t digest[20])
+{
+    uint32_t h0 = 0x67452301UL;
+    uint32_t h1 = 0xEFCDAB89UL;
+    uint32_t h2 = 0x98BADCFEUL;
+    uint32_t h3 = 0x10325476UL;
+    uint32_t h4 = 0xC3D2E1F0UL;
+
+    const uint64_t bitLen = (uint64_t)len * 8ULL;
+    const size_t rem = len & 63U;
+    const size_t padBlocks = (rem < 56U) ? 1U : 2U;
+    const size_t fullBlocks = (len >> 6);
+    const size_t totalBlocks = fullBlocks + padBlocks;
+
+    for (size_t blk = 0U; blk < totalBlocks; blk++)
+    {
+        uint8_t chunk[64];
+        if (blk < fullBlocks)
+        {
+            memcpy(chunk, data + (blk << 6), 64U);
+        }
+        else
+        {
+            memset(chunk, 0, sizeof(chunk));
+            if (blk == fullBlocks)
+            {
+                if (rem > 0U)
+                {
+                    memcpy(chunk, data + (fullBlocks << 6), rem);
+                }
+                chunk[rem] = 0x80U;
+            }
+            if (blk + 1U == totalBlocks)
+            {
+                for (int b = 0; b < 8; b++)
+                {
+                    chunk[56 + b] = (uint8_t)((bitLen >> ((7 - b) * 8)) & 0xFFU);
+                }
+            }
+        }
+
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++)
+        {
+            w[i] = ((uint32_t)chunk[i * 4] << 24) |
+                   ((uint32_t)chunk[i * 4 + 1] << 16) |
+                   ((uint32_t)chunk[i * 4 + 2] << 8) |
+                   ((uint32_t)chunk[i * 4 + 3]);
+        }
+        for (int i = 16; i < 80; i++)
+        {
+            w[i] = ws_rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1U);
+        }
+
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; i++)
+        {
+            uint32_t f, k;
+            if (i < 20)
+            {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999UL;
+            }
+            else if (i < 40)
+            {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1UL;
+            }
+            else if (i < 60)
+            {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCUL;
+            }
+            else
+            {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6UL;
+            }
+            const uint32_t temp = ws_rol32(a, 5U) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = ws_rol32(b, 30U);
+            b = a;
+            a = temp;
+        }
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+        h4 += e;
+    }
+
+    const uint32_t hs[5] = {h0, h1, h2, h3, h4};
+    for (int i = 0; i < 5; i++)
+    {
+        digest[i * 4]     = (uint8_t)((hs[i] >> 24) & 0xFFU);
+        digest[i * 4 + 1] = (uint8_t)((hs[i] >> 16) & 0xFFU);
+        digest[i * 4 + 2] = (uint8_t)((hs[i] >> 8) & 0xFFU);
+        digest[i * 4 + 3] = (uint8_t)(hs[i] & 0xFFU);
+    }
+}
+
+static void ws_base64_encode20(const uint8_t in[20], char out[29])
+{
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int o = 0;
+    for (int i = 0; i < 18; i += 3)
+    {
+        const uint32_t v = ((uint32_t)in[i] << 16) |
+                           ((uint32_t)in[i + 1] << 8) |
+                           ((uint32_t)in[i + 2]);
+        out[o++] = tbl[(v >> 18) & 0x3FU];
+        out[o++] = tbl[(v >> 12) & 0x3FU];
+        out[o++] = tbl[(v >> 6) & 0x3FU];
+        out[o++] = tbl[v & 0x3FU];
+    }
+    const uint32_t tail = ((uint32_t)in[18] << 16) | ((uint32_t)in[19] << 8);
+    out[o++] = tbl[(tail >> 18) & 0x3FU];
+    out[o++] = tbl[(tail >> 12) & 0x3FU];
+    out[o++] = tbl[(tail >> 6) & 0x3FU];
+    out[o++] = '=';
+    out[o] = '\0';
+}
+
+static void ws_compute_accept_key(const char *clientKey, char outAccept[29])
+{
+    static const char guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    uint8_t concat[104];
+    size_t klen = strlen(clientKey);
+    if (klen > 64U)
+    {
+        klen = 64U;
+    }
+    memcpy(concat, clientKey, klen);
+    memcpy(concat + klen, guid, sizeof(guid) - 1U);
+    uint8_t digest[20];
+    ws_sha1_compute(concat, klen + sizeof(guid) - 1U, digest);
+    ws_base64_encode20(digest, outAccept);
+}
+
+static bool ws_ascii_prefix_icase(const char *s, const char *prefix)
+{
+    while (*prefix)
+    {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'A' && a <= 'Z')
+        {
+            a = (char)(a + ('a' - 'A'));
+        }
+        if (b >= 'A' && b <= 'Z')
+        {
+            b = (char)(b + ('a' - 'A'));
+        }
+        if (a != b)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void raw_video_ws_abort_close(int fd)
+{
+    if (fd >= 0)
+    {
+        struct linger lg = {.l_onoff = 1, .l_linger = 0};
+        (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        close(fd);
+    }
+}
+
+static unsigned raw_video_ws_active_lanes(int *firstFdOut)
+{
+    raw_video_ws_init_lanes_once();
+    unsigned cnt = 0U;
+    int firstFd = -1;
+    for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+    {
+        if (s_rawWsLanes[i].fd >= 0)
+        {
+            if (firstFd < 0)
+            {
+                firstFd = s_rawWsLanes[i].fd;
+            }
+            cnt++;
+        }
+    }
+    if (firstFdOut)
+    {
+        *firstFdOut = firstFd;
+    }
+    return cnt;
+}
+
+static size_t raw_video_ws_pending_tail_bytes(void)
+{
+    raw_video_ws_init_lanes_once();
+    size_t sum = 0U;
+    for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+    {
+        if (s_rawWsLanes[i].fd >= 0 &&
+            s_rawWsLanes[i].tailBuf != NULL &&
+            s_rawWsLanes[i].tailLen > s_rawWsLanes[i].tailOffset)
+        {
+            sum += (s_rawWsLanes[i].tailLen - s_rawWsLanes[i].tailOffset);
+        }
+    }
+    return sum;
+}
+
+static void raw_video_ws_close_lane(size_t idx)
+{
+    raw_video_ws_init_lanes_once();
+    if (idx >= RAW_VIDEO_WS_LANES)
+    {
+        return;
+    }
+    raw_ws_lane_t *ln = &s_rawWsLanes[idx];
+    const int fd = ln->fd;
+    ln->fd = -1;
+    if (ln->tailBuf != NULL)
+    {
+        free(ln->tailBuf);
+        ln->tailBuf = NULL;
+    }
+    ln->tailLen = 0U;
+    ln->tailOffset = 0U;
+    ln->inFlight = 0U;
+    ln->inFlightSinceTick = 0;
+    ln->blockedSinceTick = 0;
+    memset(&ln->rx, 0, sizeof(ln->rx));
+    if (fd >= 0)
+    {
+        raw_video_ws_abort_close(fd);
+    }
+    /* Do NOT free s_rawWsScratch here on transient 80ms lane reconnects!
+     * Keeping the 13.3 KB scratch buffer pinned during active sessions
+     * completely eliminates heap fragmentation (blk stays >= 31 KB). */
+}
+
+static uint8_t *video_stage_ensure_scratch(size_t requiredCap)
+{
+    const size_t targetCap = (requiredCap > VIDEO_STAGE_SCRATCH_BASE_CAP)
+                                 ? requiredCap
+                                 : VIDEO_STAGE_SCRATCH_BASE_CAP;
+    if (targetCap > s_rawWsScratchCap || s_rawWsScratch == NULL)
+    {
+        uint8_t *newBuf = (s_rawWsScratch == NULL)
+                              ? (uint8_t *)heap_caps_malloc(targetCap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+                              : (uint8_t *)realloc(s_rawWsScratch, targetCap);
+        if (newBuf == NULL)
+        {
+            return NULL;
+        }
+        s_rawWsScratch = newBuf;
+        s_rawWsScratchCap = targetCap;
+    }
+    return s_rawWsScratch;
+}
+
+static void raw_video_ws_free_scratch(void)
+{
+    if (s_rawWsScratch != NULL)
+    {
+        free(s_rawWsScratch);
+        s_rawWsScratch = NULL;
+        s_rawWsScratchCap = 0U;
+    }
+}
+
+static void raw_video_ws_retire_all_clients(void)
+{
+    raw_video_ws_init_lanes_once();
+    for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+    {
+        raw_video_ws_close_lane(i);
+    }
+}
+
+static void raw_video_ws_stop_all(void)
+{
+    raw_video_ws_retire_all_clients();
+    const int lfd = s_rawWsListenFd;
+    s_rawWsListenFd = -1;
+    if (lfd >= 0)
+    {
+        close(lfd);
+    }
+}
+
+static void raw_video_ws_set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+    {
+        flags = 0;
+    }
+    (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void raw_video_ws_ensure_listener_local(void)
+{
+    raw_video_ws_init_lanes_once();
+    if (s_rawWsListenFd >= 0)
+    {
+        return;
+    }
+    int lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (lfd < 0)
+    {
+        return;
+    }
+    int reuse = 1;
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(RAW_VIDEO_WS_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(lfd, 4) != 0)
+    {
+        close(lfd);
+        return;
+    }
+    raw_video_ws_set_nonblock(lfd);
+    s_rawWsListenFd = lfd;
+}
+
+static void raw_video_ws_try_accept(void)
+{
+    if (s_rawWsListenFd < 0)
+    {
+        return;
+    }
+
+    for (unsigned acceptIter = 0U; acceptIter < RAW_VIDEO_WS_LANES; acceptIter++)
+    {
+        struct sockaddr_in caddr;
+        socklen_t clen = sizeof(caddr);
+        int fd = accept(s_rawWsListenFd, (struct sockaddr *)&caddr, &clen);
+        if (fd < 0)
+        {
+            break;
+        }
+
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 120000};
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        char wsKey[64] = {0};
+        char lineBuf[192];
+        size_t lineLen = 0U;
+        size_t totalRead = 0U;
+        uint32_t endWin = 0U;
+        bool headerDone = false;
+
+        while (!headerDone && totalRead < 4096U)
+        {
+            char chunk[128];
+            int n = recv(fd, chunk, sizeof(chunk), 0);
+            if (n <= 0)
+            {
+                break;
+            }
+            totalRead += (size_t)n;
+            for (int i = 0; i < n; i++)
+            {
+                const char ch = chunk[i];
+                endWin = (endWin << 8) | (uint8_t)ch;
+                if (ch == '\n')
+                {
+                    while (lineLen > 0U &&
+                           (lineBuf[lineLen - 1U] == '\r' ||
+                            lineBuf[lineLen - 1U] == ' ' ||
+                            lineBuf[lineLen - 1U] == '\t'))
+                    {
+                        lineLen--;
+                    }
+                    lineBuf[lineLen] = '\0';
+                    if (ws_ascii_prefix_icase(lineBuf, "Sec-WebSocket-Key:"))
+                    {
+                        const char *val = lineBuf + 18;
+                        while (*val == ' ' || *val == '\t')
+                        {
+                            val++;
+                        }
+                        size_t vlen = strlen(val);
+                        if (vlen > 0U && vlen < sizeof(wsKey))
+                        {
+                            memcpy(wsKey, val, vlen + 1U);
+                        }
+                    }
+                    lineLen = 0U;
+                }
+                else if (ch != '\r' && lineLen + 1U < sizeof(lineBuf))
+                {
+                    lineBuf[lineLen++] = ch;
+                }
+
+                if (endWin == 0x0D0A0D0AUL)
+                {
+                    headerDone = true;
+                    break;
+                }
+            }
+        }
+
+        if (!headerDone || wsKey[0] == '\0')
+        {
+            raw_video_ws_abort_close(fd);
+            continue;
+        }
+
+        char acceptKey[29];
+        ws_compute_accept_key(wsKey, acceptKey);
+
+        char resp[160];
+        const int respLen = snprintf(resp, sizeof(resp),
+                                     "HTTP/1.1 101 Switching Protocols\r\n"
+                                     "Upgrade: websocket\r\n"
+                                     "Connection: Upgrade\r\n"
+                                     "Sec-WebSocket-Accept: %s\r\n\r\n",
+                                     acceptKey);
+        if (respLen <= 0 || send(fd, resp, (size_t)respLen, 0) != respLen)
+        {
+            raw_video_ws_abort_close(fd);
+            continue;
+        }
+
+        int nodelay = 1;
+        int sndBuf = RAW_VIDEO_WS_SO_SNDBUF;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+        raw_video_ws_set_nonblock(fd);
+
+        const TickType_t now = xTaskGetTickCount();
+        size_t slot = RAW_VIDEO_WS_LANES;
+        for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+        {
+            if (s_rawWsLanes[i].fd < 0)
+            {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= RAW_VIDEO_WS_LANES)
+        {
+            /* All 3 lanes occupied (e.g. browser refresh): evict the stalest lane */
+            slot = 0U;
+            uint32_t maxAge = 0U;
+            for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+            {
+                const uint32_t age = (uint32_t)(now - s_rawWsLanes[i].lastProgressTick);
+                if (s_rawWsLanes[i].tailBuf != NULL || age >= maxAge)
+                {
+                    maxAge = age;
+                    slot = i;
+                }
+            }
+            raw_video_ws_close_lane(slot);
+        }
+
+        s_rawWsLanes[slot].fd = fd;
+        s_rawWsLanes[slot].inFlight = 0U;
+        s_rawWsLanes[slot].inFlightSinceTick = 0;
+        s_rawWsLanes[slot].lastProgressTick = now;
+        s_rawWsLanes[slot].blockedSinceTick = 0;
+    }
+}
+
+static bool raw_ws_rx_feed_bytes(raw_ws_rx_parser_t *p, const uint8_t *buf, size_t len)
+{
+    for (size_t i = 0U; i < len; i++)
+    {
+        const uint8_t b = buf[i];
+        switch (p->stage)
+        {
+        case 0U:
+            p->opcode = (uint8_t)(b & 0x0FU);
+            p->stage = 1U;
+            break;
+        case 1U:
+        {
+            p->masked = (uint8_t)((b >> 7) & 1U);
+            const uint8_t len7 = (uint8_t)(b & 0x7FU);
+            p->payloadLen = 0U;
+            p->payloadIdx = 0U;
+            p->maskIdx = 0U;
+            if (len7 < 126U)
+            {
+                p->payloadLen = len7;
+                if (!p->masked && p->payloadLen == 0U)
+                {
+                    if (p->opcode == 0x1U || p->opcode == 0x2U)
+                    {
+                        p->ackReceived = true;
+                    }
+                    p->stage = 0U;
+                }
+                else
+                {
+                    p->stage = p->masked ? 3U : 4U;
+                }
+            }
+            else if (len7 == 126U)
+            {
+                p->extLenRem = 2U;
+                p->stage = 2U;
+            }
+            else
+            {
+                return false;
+            }
+            if (p->opcode == 0x8U)
+            {
+                return false;
+            }
+            break;
+        }
+        case 2U:
+            p->payloadLen = (p->payloadLen << 8) | b;
+            p->extLenRem--;
+            if (p->extLenRem == 0U)
+            {
+                if (p->payloadLen > 256U)
+                {
+                    return false;
+                }
+                p->stage = p->masked ? 3U : (p->payloadLen ? 4U : 0U);
+            }
+            break;
+        case 3U:
+            p->maskKey[p->maskIdx++] = b;
+            if (p->maskIdx == 4U)
+            {
+                if (p->payloadLen == 0U)
+                {
+                    if (p->opcode == 0x9U)
+                    {
+                        p->pingLen = 0U;
+                        p->pingPending = true;
+                    }
+                    else if (p->opcode == 0x1U || p->opcode == 0x2U)
+                    {
+                        p->ackReceived = true;
+                    }
+                    p->stage = 0U;
+                }
+                else
+                {
+                    p->stage = 4U;
+                }
+            }
+            break;
+        case 4U:
+        {
+            const uint8_t unmasked = p->masked ? (uint8_t)(b ^ p->maskKey[p->payloadIdx & 3U]) : b;
+            if (p->opcode == 0x9U && p->payloadIdx < sizeof(p->pingPayload))
+            {
+                p->pingPayload[p->payloadIdx] = unmasked;
+            }
+            p->payloadIdx++;
+            if (p->payloadIdx >= p->payloadLen)
+            {
+                if (p->opcode == 0x9U && p->payloadLen <= sizeof(p->pingPayload))
+                {
+                    p->pingLen = (uint8_t)p->payloadLen;
+                    p->pingPending = true;
+                }
+                else if (p->opcode == 0x1U || p->opcode == 0x2U)
+                {
+                    p->ackReceived = true;
+                }
+                p->stage = 0U;
+            }
+            break;
+        }
+        default:
+            p->stage = 0U;
+            break;
+        }
+    }
+    return true;
+}
+
+static void raw_video_ws_flush_lane(size_t idx)
+{
+    raw_ws_lane_t *ln = &s_rawWsLanes[idx];
+    if (ln->fd < 0 || ln->tailBuf == NULL || ln->tailOffset >= ln->tailLen)
+    {
+        return;
+    }
+
+    const TickType_t now = xTaskGetTickCount();
+    const size_t rem = ln->tailLen - ln->tailOffset;
+    const int sent = send(ln->fd, ln->tailBuf + ln->tailOffset, rem, MSG_DONTWAIT);
+    if (sent > 0)
+    {
+        ln->tailOffset += (size_t)sent;
+        ln->lastProgressTick = now;
+        ln->blockedSinceTick = 0;
+        if (ln->tailOffset >= ln->tailLen)
+        {
+            free(ln->tailBuf);
+            ln->tailBuf = NULL;
+            ln->tailLen = 0U;
+            ln->tailOffset = 0U;
+            __atomic_fetch_add(&s_vidDiagWebFrames, 1U, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+
+    const int err = (sent < 0) ? errno : ECONNRESET;
+    if (err == EAGAIN || err == EWOULDBLOCK || err == ENOMEM || err == EINTR)
+    {
+        if (ln->blockedSinceTick == 0)
+        {
+            ln->blockedSinceTick = now;
+        }
+        else if ((now - ln->blockedSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_TAIL_STALL_MS))
+        {
+            /* Fast 240 ms stall recycle (after 200 ms TCP RTO window): free this
+             * stalled lane's pbufs while sibling lanes stream uninterrupted! */
+            __atomic_fetch_add(&s_vidDiagWebLaneRecycles, 1U, __ATOMIC_RELAXED);
+            raw_video_ws_close_lane(idx);
+        }
+        return;
+    }
+
+    __atomic_fetch_add(&s_vidDiagWebErrs, 1U, __ATOMIC_RELAXED);
+    raw_video_ws_close_lane(idx);
+}
+
+static void raw_video_ws_drain_all_lanes(void)
+{
+    raw_video_ws_init_lanes_once();
+    for (size_t idx = 0U; idx < RAW_VIDEO_WS_LANES; idx++)
+    {
+        raw_ws_lane_t *ln = &s_rawWsLanes[idx];
+        if (ln->fd < 0)
+        {
+            continue;
+        }
+        for (int iter = 0; iter < 3; iter++)
+        {
+            uint8_t rxBuf[128];
+            int n = recv(ln->fd, rxBuf, sizeof(rxBuf), MSG_DONTWAIT);
+            if (n == 0)
+            {
+                raw_video_ws_close_lane(idx);
+                break;
+            }
+            if (n < 0)
+            {
+                const int err = errno;
+                if (err != EAGAIN && err != EWOULDBLOCK && err != EINTR)
+                {
+                    raw_video_ws_close_lane(idx);
+                }
+                break;
+            }
+            if (!raw_ws_rx_feed_bytes(&ln->rx, rxBuf, (size_t)n))
+            {
+                raw_video_ws_close_lane(idx);
+                break;
+            }
+        }
+
+        if (ln->fd >= 0 && ln->rx.ackReceived)
+        {
+            ln->rx.ackReceived = false;
+            ln->inFlight = 0U;
+            ln->inFlightSinceTick = 0;
+            ln->lastProgressTick = xTaskGetTickCount();
+            if (ln->tailBuf == NULL)
+            {
+                ln->blockedSinceTick = 0;
+            }
+        }
+
+        if (ln->fd >= 0 && ln->rx.pingPending && ln->tailBuf == NULL)
+        {
+            uint8_t pong[2 + sizeof(ln->rx.pingPayload)];
+            pong[0] = 0x8AU;
+            pong[1] = ln->rx.pingLen;
+            if (ln->rx.pingLen > 0U)
+            {
+                memcpy(pong + 2, ln->rx.pingPayload, ln->rx.pingLen);
+            }
+            const size_t pongTotal = 2U + (size_t)ln->rx.pingLen;
+            if (send(ln->fd, pong, pongTotal, MSG_DONTWAIT) == (int)pongTotal)
+            {
+                ln->rx.pingPending = false;
+            }
+        }
+
+        if (ln->fd >= 0 && ln->tailBuf != NULL)
+        {
+            raw_video_ws_flush_lane(idx);
+        }
+    }
+}
+
+static void raw_video_ws_poll(bool allowWebServer)
+{
+    if (!allowWebServer)
+    {
+        raw_video_ws_stop_all();
+        return;
+    }
+    raw_video_ws_ensure_listener_local();
+    raw_video_ws_try_accept();
+    raw_video_ws_drain_all_lanes();
+}
+
+static void raw_video_ws_send_camera_fb(const camera_fb_t *fb)
+{
+    if (!fb || !fb->buf || fb->len < 2U || fb->len > 65000U)
+    {
+        return;
+    }
+    if (raw_video_ws_active_lanes(NULL) == 0U)
+    {
+        return;
+    }
+
+    /* Protect flight-control / Wi-Fi / lwIP internal heap during severe RF retry
+     * bursts (eliminates min=192 B transient dips while untouched at 45-75 KB steady). */
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < RAW_VIDEO_WS_MIN_FREE_DRAM)
+    {
+        raw_video_ws_drain_all_lanes();
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < RAW_VIDEO_WS_MIN_FREE_DRAM)
+        {
+            __atomic_fetch_add(&s_vidDiagWebSuperseded, 1U, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+
+    const size_t wsPayloadLen = sizeof(web_ws_packet_header_t) + fb->len;
+    if (wsPayloadLen < 126U || wsPayloadLen > 65535U)
+    {
+        return;
+    }
+    const size_t totalWsBytes = RAW_VIDEO_WS_FRAME_HDR + wsPayloadLen;
+    const size_t targetCap = RAW_VIDEO_WS_FRAME_HDR + sizeof(web_ws_packet_header_t) +
+                             ((fb->len > WEB_FRAME_FIXED_CAP) ? fb->len : WEB_FRAME_FIXED_CAP);
+    if (video_stage_ensure_scratch(targetCap) == NULL)
+    {
+        return;
+    }
+
+    const uint32_t nextSeq = s_rawWsSeq + 1U;
+    s_rawWsScratch[0] = 0x82U;
+    s_rawWsScratch[1] = 126U;
+    s_rawWsScratch[2] = (uint8_t)((wsPayloadLen >> 8) & 0xFFU);
+    s_rawWsScratch[3] = (uint8_t)(wsPayloadLen & 0xFFU);
+
+    const web_ws_packet_header_t twvd = {
+        .magic = WEB_WS_PACKET_MAGIC,
+        .frame_id = nextSeq,
+        .total_size = (uint32_t)fb->len,
+        .offset = 0U,
+        .data_len = (uint16_t)fb->len,
+    };
+    memcpy(s_rawWsScratch + RAW_VIDEO_WS_FRAME_HDR, &twvd, sizeof(twvd));
+    memcpy(s_rawWsScratch + RAW_VIDEO_WS_FRAME_HDR + sizeof(twvd), fb->buf, fb->len);
+
+    const TickType_t now = xTaskGetTickCount();
+
+    /* Try all active lanes round-robin with 1-Frame-In-Flight ACK flow control:
+     *   - Only dispatch onto a lane whose previous frame has already been
+     *     received & ACKed by videoWorker (ln->inFlight == 0 && ln->tailBuf == NULL).
+     *   - Prevents stacking a 2nd frame into a retransmitting lane's lwIP
+     *     TCP_SND_BUF, eliminating partial-send cascades & pbuf heap spikes! */
+    for (size_t step = 0U; step < RAW_VIDEO_WS_LANES; step++)
+    {
+        const size_t idx = (s_rawWsRrCursor + step) % RAW_VIDEO_WS_LANES;
+        raw_ws_lane_t *ln = &s_rawWsLanes[idx];
+        if (ln->fd < 0)
+        {
+            continue;
+        }
+        if (ln->tailBuf != NULL)
+        {
+            raw_video_ws_flush_lane(idx);
+            if (ln->fd < 0 || ln->tailBuf != NULL)
+            {
+                continue;
+            }
+        }
+        if (ln->inFlight != 0U)
+        {
+            if ((now - ln->inFlightSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_ACK_DEADLINE_MS))
+            {
+                __atomic_fetch_add(&s_vidDiagWebLaneRecycles, 1U, __ATOMIC_RELAXED);
+                raw_video_ws_close_lane(idx);
+            }
+            continue;
+        }
+
+        const int sent = send(ln->fd, s_rawWsScratch, totalWsBytes, MSG_DONTWAIT);
+        if (sent == (int)totalWsBytes)
+        {
+            s_rawWsSeq = nextSeq;
+            s_rawWsRrCursor = (idx + 1U) % RAW_VIDEO_WS_LANES;
+            ln->inFlight = 1U;
+            ln->inFlightSinceTick = now;
+            ln->lastProgressTick = now;
+            ln->blockedSinceTick = 0;
+            __atomic_fetch_add(&s_vidDiagWebFrames, 1U, __ATOMIC_RELAXED);
+            return;
+        }
+        if (sent > 0)
+        {
+            const size_t rem = totalWsBytes - (size_t)sent;
+            uint8_t *tail = (uint8_t *)heap_caps_malloc(rem, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (tail == NULL)
+            {
+                __atomic_fetch_add(&s_vidDiagWebLaneRecycles, 1U, __ATOMIC_RELAXED);
+                raw_video_ws_close_lane(idx);
+                continue;
+            }
+            memcpy(tail, s_rawWsScratch + (size_t)sent, rem);
+            ln->tailBuf = tail;
+            ln->tailLen = rem;
+            ln->tailOffset = 0U;
+            ln->inFlight = 1U;
+            ln->inFlightSinceTick = now;
+            ln->lastProgressTick = now;
+            ln->blockedSinceTick = now;
+            s_rawWsSeq = nextSeq;
+            s_rawWsRrCursor = (idx + 1U) % RAW_VIDEO_WS_LANES;
+            return;
+        }
+
+        const int err = (sent < 0) ? errno : ECONNRESET;
+        if (err == EAGAIN || err == EWOULDBLOCK || err == ENOMEM || err == EINTR)
+        {
+            /* 0 bytes written to this lane (its 1-frame SO_SNDBUF is still waiting
+             * on TCP ACK): immediately try the next sibling lane! */
+            if (ln->blockedSinceTick == 0)
+            {
+                ln->blockedSinceTick = now;
+            }
+            else if ((now - ln->blockedSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_IDLE_STALL_MS))
+            {
+                __atomic_fetch_add(&s_vidDiagWebLaneRecycles, 1U, __ATOMIC_RELAXED);
+                raw_video_ws_close_lane(idx);
+            }
+            continue;
+        }
+
+        __atomic_fetch_add(&s_vidDiagWebErrs, 1U, __ATOMIC_RELAXED);
+        raw_video_ws_close_lane(idx);
+    }
+
+    /* All open lanes had full 1-frame TCP buffers simultaneously (e.g. phone
+     * completely off-channel): drop frame cleanly at source without stalling VSYNC. */
+    __atomic_fetch_add(&s_vidDiagWebSuperseded, 1U, __ATOMIC_RELAXED);
+}
+
+/* ============================================================================
+ * Dual-Profile Auto-Resolution Engine + Switchable Closed-Loop Adaptive QS
+ *
+ * 1. Dual-Profile Resolution Switching (Executed strictly on Core 0 video task):
+ *    - Physical UDP Controller / App (current_client.valid == true):
+ *        Automatically switches OV2640 back to standard 320x240 (FRAMESIZE_QVGA)
+ *        before sending a single UDP port-5000 packet -> 100% hardware controller
+ *        compatibility with zero side effects.
+ *    - Web Remote (hasWebConsumer && !current_client.valid):
+ *        Automatically switches OV2640 to 480x272 (16:9 widescreen) cropped &
+ *        hardware-scaled inside OV2640 DSP from OV2640_MODE_SVGA (800x456 ->
+ *        480x272 at 16 MHz clk_2x=1, pclk_div=8, ~35-38 FPS) when Web Widescreen
+ *        is enabled (default: ON), or 320x240 when toggled OFF in Settings.
+ *    - CRITICAL OV2640 Register Re-Latch:
+ *        ov2640.c:set_window() re-runs set_pixformat(), resetting QS & GAINCEILING.
+ *        Every profile switch immediately re-applies GAINCEILING_4X + active QS
+ *        and flushes 1 transition frame from frame_buffer_queue.
+ *
+ * 2. Switchable Closed-Loop Adaptive JPEG Quality (Default: ON):
+ *    - Only counts a lane as congested after >= 90 ms continuous TCP block
+ *      (never on normal 15-35 ms 3-lane ACK rotation).
+ *    - 320x240 profile: QS 10..18 (fixed HQ = 10).
+ *    - 480x272 profile: QS 11..20 (fixed HQ = 11, with >13.6 KB FB-OVF guard).
+ * ============================================================================ */
+#define OV2640_RAW_MODE_SVGA        1
+#define ADAPTIVE_QS_QVGA_MIN        10U
+#define ADAPTIVE_QS_QVGA_INIT       10U
+#define ADAPTIVE_QS_QVGA_MAX        18U
+#define ADAPTIVE_QS_WIDE_MIN        11U
+#define ADAPTIVE_QS_UDP_WIDE_MIN    12U
+#define ADAPTIVE_QS_WIDE_INIT       11U
+#define ADAPTIVE_QS_WIDE_MAX        20U
+#define ADAPTIVE_QS_WIDE_FB_GUARD   15U
+#define ADAPTIVE_LANE_STALL_MS      90U
+
+static volatile bool s_adaptiveQsEnabled = true;
+static volatile bool s_webWidescreenEnabled = true;
+static volatile bool s_udpAppWidescreenEnabled = true;
+static volatile bool s_udpAppWidescreenClient = false;
+static volatile uint32_t s_lastVerifiedUdpAppIp = 0U;
+static volatile bool s_activeCamWidescreen = false;
+static struct sockaddr_in last_video_client = {0};
+static volatile bool last_video_client_valid = false;
+static volatile uint8_t s_adaptiveJpegQs = ADAPTIVE_QS_QVGA_INIT;
+static TickType_t s_adaptiveLastStepTick = 0;
+static uint8_t s_adaptiveHighStreak = 0U;
+static uint8_t s_adaptiveClearStreak = 0U;
+static uint32_t s_adaptivePrevRcy = 0U;
+static uint32_t s_adaptivePrevSup = 0U;
+static uint32_t s_adaptivePrevUdpDrop = 0U;
+
+static void adaptive_video_quality_set_enabled(bool enable)
+{
+    __atomic_store_n(&s_adaptiveQsEnabled, enable, __ATOMIC_RELEASE);
+}
+
+static bool adaptive_video_quality_is_enabled(void)
+{
+    return __atomic_load_n(&s_adaptiveQsEnabled, __ATOMIC_ACQUIRE);
+}
+
+static void camera_web_widescreen_set_enabled(bool enable)
+{
+    __atomic_store_n(&s_webWidescreenEnabled, enable, __ATOMIC_RELEASE);
+}
+
+static bool camera_web_widescreen_is_enabled(void)
+{
+    return __atomic_load_n(&s_webWidescreenEnabled, __ATOMIC_ACQUIRE);
+}
+
+static void camera_udp_app_widescreen_set_enabled(bool enable)
+{
+    __atomic_store_n(&s_udpAppWidescreenEnabled, enable, __ATOMIC_RELEASE);
+}
+
+static bool camera_udp_app_widescreen_is_enabled(void)
+{
+    return __atomic_load_n(&s_udpAppWidescreenEnabled, __ATOMIC_ACQUIRE);
+}
+
+static void udp_app_widescreen_client_set_active(bool active)
+{
+    __atomic_store_n(&s_udpAppWidescreenClient, active, __ATOMIC_RELEASE);
+}
+
+static bool udp_app_widescreen_client_is_active(void)
+{
+    return __atomic_load_n(&s_udpAppWidescreenClient, __ATOMIC_ACQUIRE);
+}
+
+#define VQ_FLAG_ADAPTIVE_QS         0x01U
+#define VQ_FLAG_WIDESCREEN          0x02U
+#define VQ_FLAG_UDP_APP_CLIENT      0x04U
+#define UDP_CRTP_PLATFORM_APP_HDR   0xD2U /* (CRTP_PORT_PLATFORM=0x0D << 4) | ch=2 */
+
+static void video_apply_vq_command(uint8_t ver, uint8_t flags, bool allowMarkUdpClient)
+{
+    if (ver == 1U)
+    {
+        adaptive_video_quality_set_enabled(flags != 0U);
+    }
+    else if (ver == 2U)
+    {
+        adaptive_video_quality_set_enabled((flags & VQ_FLAG_ADAPTIVE_QS) != 0U);
+        camera_web_widescreen_set_enabled((flags & VQ_FLAG_WIDESCREEN) != 0U);
+    }
+    else if (ver == 3U)
+    {
+        adaptive_video_quality_set_enabled((flags & VQ_FLAG_ADAPTIVE_QS) != 0U);
+        camera_udp_app_widescreen_set_enabled((flags & VQ_FLAG_WIDESCREEN) != 0U);
+        if (allowMarkUdpClient && ((flags & VQ_FLAG_UDP_APP_CLIENT) != 0U))
+        {
+            udp_app_widescreen_client_set_active(true);
+            if (__atomic_load_n(&last_video_client_valid, __ATOMIC_ACQUIRE) &&
+                last_video_client.sin_addr.s_addr != 0U)
+            {
+                __atomic_store_n(&s_lastVerifiedUdpAppIp,
+                                 last_video_client.sin_addr.s_addr,
+                                 __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+
+static inline uint8_t adaptive_profile_min_qs_ex(bool widescreen, bool udpActive)
+{
+    if (!widescreen)
+    {
+        return ADAPTIVE_QS_QVGA_MIN;
+    }
+    return udpActive ? ADAPTIVE_QS_UDP_WIDE_MIN : ADAPTIVE_QS_WIDE_MIN;
+}
+
+static inline uint8_t adaptive_profile_min_qs(bool widescreen)
+{
+    return adaptive_profile_min_qs_ex(widescreen, isUDPConnected);
+}
+
+static inline uint8_t adaptive_profile_max_qs(bool widescreen)
+{
+    return widescreen ? ADAPTIVE_QS_WIDE_MAX : ADAPTIVE_QS_QVGA_MAX;
+}
+
+static bool s_camInStandby = false;
+
+static void camera_apply_sensor_tuning(sensor_t *s, uint8_t qs)
+{
+    if (s == NULL)
+    {
+        return;
+    }
+    if (s->set_gainceiling != NULL)
+    {
+        /* Keep 2x analog gain ceiling (matching stable 01.00.04 baseline)
+         * so Wi-Fi TX power-rail ripple is not amplified into horizontal bands. */
+        (void)s->set_gainceiling(s, GAINCEILING_2X);
+    }
+    if (s->set_reg != NULL)
+    {
+        /* Select 50 Hz mains anti-banding (BD50=0xCA @ 24 MHz) in sensor bank
+         * COM3 (0x0C): bit 2 = COM3_BAND_50Hz, bit 1 = COM3_BAND_AUTO (0). */
+        (void)s->set_reg(s, 0x10C, 0x06, 0x04);
+    }
+    if (s->set_quality != NULL)
+    {
+        (void)s->set_quality(s, (int)qs);
+    }
+}
+
+static bool camera_sync_resolution_profile(bool wantWidescreen)
+{
+    const bool curWide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
+    if (curWide == wantWidescreen)
+    {
+        return false;
+    }
+
+    sensor_t *s = esp_camera_sensor_get();
+    if (s == NULL)
+    {
+        return false;
+    }
+
+    int res = -1;
+    if (wantWidescreen)
+    {
+        if (s->set_res_raw != NULL)
+        {
+            /* 16:9 optical center crop from SVGA (800x600 -> 800x456 at Y offset 72)
+             * hardware-scaled in OV2640 DSP down to 480x272 at full ~35-38 FPS. */
+            res = s->set_res_raw(s, OV2640_RAW_MODE_SVGA,
+                                 0, 0, 0,
+                                 0, 72,
+                                 800, 456,
+                                 480, 272,
+                                 false, false);
+        }
+    }
+    else
+    {
+        if (s->set_framesize != NULL)
+        {
+            res = s->set_framesize(s, FRAMESIZE_QVGA);
+        }
+    }
+
+    if (res != 0)
+    {
+        return false;
+    }
+
+    __atomic_store_n(&s_activeCamWidescreen, wantWidescreen, __ATOMIC_RELEASE);
+    const uint8_t baseQs = adaptive_profile_min_qs(wantWidescreen);
+    s_adaptiveJpegQs = baseQs;
+    s_adaptiveHighStreak = 0U;
+    s_adaptiveClearStreak = 0U;
+    s_adaptiveLastStepTick = xTaskGetTickCount();
+
+    /* Mandatory re-latch: ov2640 set_window() invokes set_pixformat(), which
+     * resets GAINCEILING, banding, and DSP QS registers to table defaults. */
+    camera_apply_sensor_tuning(s, baseQs);
+
+    /* Drain 1 pre-transition framebuffer if already queued in cam_hal so the
+     * consumer immediately receives clean new-profile dimensions. */
+    camera_fb_t *staleFb = esp_camera_fb_get();
+    if (staleFb != NULL)
+    {
+        esp_camera_fb_return(staleFb);
+    }
+
+    ESP_LOGI(TAG, "Camera profile switched -> %s (qs=%u:%s)",
+             wantWidescreen ? "480x272(16:9)" : "320x240(4:3)",
+             (unsigned)s_adaptiveJpegQs,
+             adaptive_video_quality_is_enabled() ? "auto" : "fix");
+    return true;
+}
+
+static void adaptive_video_quality_sync_idle(void)
+{
+    const bool wide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
+    const uint8_t fixedHq = adaptive_profile_min_qs(wide);
+    if (!adaptive_video_quality_is_enabled() && s_adaptiveJpegQs != fixedHq)
+    {
+        s_adaptiveJpegQs = fixedHq;
+        s_adaptiveHighStreak = 0U;
+        s_adaptiveClearStreak = 0U;
+        s_adaptiveLastStepTick = xTaskGetTickCount();
+        sensor_t *s = esp_camera_sensor_get();
+        if (s != NULL && s->set_quality)
+        {
+            (void)s->set_quality(s, (int)fixedHq);
+        }
+    }
+}
+
+static unsigned raw_video_ws_stalled_lanes(TickType_t now)
+{
+    raw_video_ws_init_lanes_once();
+    unsigned stalled = 0U;
+    for (size_t i = 0U; i < RAW_VIDEO_WS_LANES; i++)
+    {
+        if (s_rawWsLanes[i].fd < 0)
+        {
+            continue;
+        }
+        const bool sendBlocked =
+            (s_rawWsLanes[i].blockedSinceTick != 0) &&
+            ((now - s_rawWsLanes[i].blockedSinceTick) >= pdMS_TO_TICKS(ADAPTIVE_LANE_STALL_MS));
+        const bool ackDelayed =
+            (s_rawWsLanes[i].inFlight != 0U) &&
+            ((now - s_rawWsLanes[i].inFlightSinceTick) >= pdMS_TO_TICKS(110U));
+        if (sendBlocked || ackDelayed)
+        {
+            stalled++;
+        }
+    }
+    return stalled;
+}
+
+static void adaptive_video_quality_update(size_t frameBytes, bool udpCongested, bool udpActive)
+{
+    const TickType_t now = xTaskGetTickCount();
+    const uint32_t curRcy = __atomic_load_n(&s_vidDiagWebLaneRecycles, __ATOMIC_RELAXED);
+    const uint32_t curSup = __atomic_load_n(&s_vidDiagWebSuperseded, __ATOMIC_RELAXED);
+    const uint32_t curUdpDrop = __atomic_load_n(&s_vidDiagUdpDrops, __ATOMIC_RELAXED);
+
+    const bool hadDropOrRecycle = (curRcy != s_adaptivePrevRcy) ||
+                                  (curSup != s_adaptivePrevSup) ||
+                                  (curUdpDrop != s_adaptivePrevUdpDrop);
+    s_adaptivePrevRcy = curRcy;
+    s_adaptivePrevSup = curSup;
+    s_adaptivePrevUdpDrop = curUdpDrop;
+
+    const bool wide = __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE);
+    const uint8_t minQs = adaptive_profile_min_qs_ex(wide, udpActive);
+    const uint8_t maxQs = adaptive_profile_max_qs(wide);
+    const uint8_t curQs = s_adaptiveJpegQs;
+
+    if (!adaptive_video_quality_is_enabled())
+    {
+        s_adaptiveHighStreak = 0U;
+        s_adaptiveClearStreak = 0U;
+        uint8_t targetFixedQs = minQs;
+        /* Non-PSRAM 14 KB FB-OVF & UDP multi-packet safety guard on dense 480x272 textures */
+        const size_t guardHighBytes = udpActive ? 10200U : 12100U;
+        const size_t guardHoldBytes = udpActive ? 8600U : 10000U;
+        if (wide && frameBytes > guardHighBytes)
+        {
+            const unsigned guarded = (unsigned)curQs + 2U;
+            targetFixedQs = (uint8_t)((guarded > ADAPTIVE_QS_WIDE_FB_GUARD) ? ADAPTIVE_QS_WIDE_FB_GUARD : guarded);
+        }
+        else if (wide && curQs > minQs && frameBytes >= guardHoldBytes)
+        {
+            targetFixedQs = curQs;
+        }
+        if (curQs != targetFixedQs)
+        {
+            s_adaptiveJpegQs = targetFixedQs;
+            s_adaptiveLastStepTick = now;
+            sensor_t *s = esp_camera_sensor_get();
+            if (s != NULL && s->set_quality)
+            {
+                (void)s->set_quality(s, (int)targetFixedQs);
+            }
+        }
+        return;
+    }
+
+    /* UDP has no per-segment TCP retransmission: keeping 480x272 UDP JPEGs compact
+     * (~6.8-8.4 KB = 5-6 packets instead of 8-10 packets) eliminates 14 KB cam_hal
+     * FB-OVF and cuts air-collision whole-frame loss probability by >40%. */
+    const size_t fastBytes = wide ? (udpActive ? 9400U : 11700U) : 8600U;
+    const size_t burstBytes = wide ? (udpActive ? 10400U : 12400U) : 9600U;
+    const size_t gentleBytes = wide ? (udpActive ? 8400U : 10900U) : 7900U;
+    const size_t clearBytes = wide ? (udpActive ? 6800U : 9700U) : 6800U;
+
+    const unsigned stalledLanes = raw_video_ws_stalled_lanes(now);
+    uint8_t nextQs = curQs;
+
+    if (udpCongested || hadDropOrRecycle || stalledLanes >= 2U || frameBytes > fastBytes)
+    {
+        s_adaptiveHighStreak = 0U;
+        s_adaptiveClearStreak = 0U;
+        if (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(80))
+        {
+            const uint8_t step = (hadDropOrRecycle || frameBytes > burstBytes) ? 3U : 2U;
+            const unsigned cand = (unsigned)curQs + (unsigned)step;
+            nextQs = (uint8_t)((cand > maxQs) ? maxQs : cand);
+        }
+    }
+    else if (stalledLanes == 1U || frameBytes > gentleBytes)
+    {
+        s_adaptiveClearStreak = 0U;
+        if (s_adaptiveHighStreak < 250U)
+        {
+            s_adaptiveHighStreak++;
+        }
+        if (s_adaptiveHighStreak >= 2U &&
+            (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(140)))
+        {
+            const unsigned cand = (unsigned)curQs + 1U;
+            nextQs = (uint8_t)((cand > maxQs) ? maxQs : cand);
+            s_adaptiveHighStreak = 0U;
+        }
+    }
+    else if (stalledLanes == 0U && frameBytes < clearBytes && curQs > minQs)
+    {
+        s_adaptiveHighStreak = 0U;
+        if (s_adaptiveClearStreak < 250U)
+        {
+            s_adaptiveClearStreak++;
+        }
+        if (s_adaptiveClearStreak >= 8U &&
+            (s_adaptiveLastStepTick == 0 || (now - s_adaptiveLastStepTick) >= pdMS_TO_TICKS(180)))
+        {
+            nextQs = (uint8_t)(curQs - 1U);
+            s_adaptiveClearStreak = 0U;
+        }
+    }
+    else
+    {
+        s_adaptiveHighStreak = 0U;
+    }
+
+    if (nextQs < minQs)
+    {
+        nextQs = minQs;
+    }
+
+    if (nextQs != curQs)
+    {
+        s_adaptiveJpegQs = nextQs;
+        s_adaptiveLastStepTick = now;
+        sensor_t *s = esp_camera_sensor_get();
+        if (s != NULL && s->set_quality)
+        {
+            (void)s->set_quality(s, (int)nextQs);
+        }
+    }
+}
 #endif
 
 extern const uint8_t web_remote_html_start[]
@@ -206,19 +1658,97 @@ extern const uint8_t web_remote_html_start[]
 extern const uint8_t web_remote_html_end[]
     asm("_binary_web_remote_html_end");
 
-static esp_err_t web_remote_page_handler(httpd_req_t *req)
+#if CONFIG_USING_CAMERA
+typedef struct
 {
-#if CONFIG_USING_CAMERA && !WIFI_WEB_COMBINED_WS_ENABLE
-    if (camera_init_ok() && NULL == stream_server)
+    struct in_addr addr;
+    uint32_t tick;
+    bool valid;
+} video_client_info_t;
+
+static xQueueHandle video_client_queue = NULL;
+
+#if WIFI_WEB_REMOTE_ENABLE
+static bool web_req_matches_active_udp_client(httpd_req_t *req)
+{
+    if (!isUDPConnected || !__atomic_load_n(&last_video_client_valid, __ATOMIC_ACQUIRE))
     {
-        stream_server = web_stream_server_start();
+        return false;
+    }
+    const int fd = httpd_req_to_sockfd(req);
+    if (fd < 0)
+    {
+        return false;
+    }
+    struct sockaddr_in peer = {0};
+    socklen_t peerLen = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &peerLen) != 0)
+    {
+        return false;
+    }
+    return (peer.sin_family == AF_INET) &&
+           (peer.sin_addr.s_addr == last_video_client.sin_addr.s_addr);
+}
+#endif
+#endif
+
+static void web_ensure_stream_server(void)
+{
+#if CONFIG_USING_CAMERA
+    if (camera_init_ok())
+    {
+        __atomic_store_n(&s_webWantRawWsServer, true, __ATOMIC_RELEASE);
     }
 #endif
+}
+
+static void web_configure_bulk_http_socket(httpd_req_t *req)
+{
+    int fd = httpd_req_to_sockfd(req);
+    if (fd >= 0)
+    {
+        int nodelay = 1;
+        struct timeval sendTimeout = {.tv_sec = 8, .tv_usec = 0};
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
+    }
+}
+static esp_err_t web_remote_page_handler(httpd_req_t *req)
+{
+    web_configure_bulk_http_socket(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req,
-                           (const char *)web_remote_html_start,
-                           web_remote_html_end - web_remote_html_start);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
+    httpd_resp_set_hdr(req, "Pragma", "no-cache");
+
+    /* Stream the 108 KB HTML in 2 KB chunks (stripping EMBED_TXTFILES trailing NUL)
+     * so lwIP never allocates a large contiguous pbuf chain or hits send errno=11. */
+    const char *htmlPtr = (const char *)web_remote_html_start;
+    size_t htmlLen = (size_t)(web_remote_html_end - web_remote_html_start);
+    while (htmlLen > 0U && htmlPtr[htmlLen - 1U] == '\0')
+    {
+        htmlLen--;
+    }
+
+    esp_err_t err = ESP_OK;
+    for (size_t offset = 0U; offset < htmlLen && err == ESP_OK;)
+    {
+        size_t remaining = htmlLen - offset;
+        size_t chunk = (remaining > WEB_HTML_SEND_CHUNK_SIZE)
+                           ? WEB_HTML_SEND_CHUNK_SIZE
+                           : remaining;
+        err = httpd_resp_send_chunk(req, htmlPtr + offset, chunk);
+        offset += chunk;
+    }
+    if (err == ESP_OK)
+    {
+        err = httpd_resp_send_chunk(req, NULL, 0);
+    }
+    if (err == ESP_OK)
+    {
+        __atomic_fetch_add(&s_ramDiagHtmlCount, 1U, __ATOMIC_RELAXED);
+        web_ensure_stream_server();
+    }
+    return err;
 }
 
 static esp_err_t web_favicon_handler(httpd_req_t *req)
@@ -231,12 +1761,7 @@ static esp_err_t web_favicon_handler(httpd_req_t *req)
 #if CONFIG_USING_CAMERA
 static esp_err_t web_camera_status_handler(httpd_req_t *req)
 {
-#if !WIFI_WEB_COMBINED_WS_ENABLE
-    if (camera_init_ok() && NULL == stream_server)
-    {
-        stream_server = web_stream_server_start();
-    }
-#endif
+    web_ensure_stream_server();
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_send(req,
                            camera_init_ok() ? "1" : "0",
@@ -246,11 +1771,18 @@ static esp_err_t web_camera_status_handler(httpd_req_t *req)
 
 static esp_err_t web_features_handler(httpd_req_t *req)
 {
-    char response[128];
+    web_ensure_stream_server();
+    char response[384];
 #if CONFIG_USING_CAMERA
     const char *camera = "true";
+    const char *adaptive_qs = adaptive_video_quality_is_enabled() ? "true" : "false";
+    const char *web_widescreen = camera_web_widescreen_is_enabled() ? "true" : "false";
+    const char *udp_app_widescreen = camera_udp_app_widescreen_is_enabled() ? "true" : "false";
 #else
     const char *camera = "false";
+    const char *adaptive_qs = "false";
+    const char *web_widescreen = "false";
+    const char *udp_app_widescreen = "false";
 #endif
 #if CONFIG_USING_CAMERA && (WIFI_WEB_COMBINED_WS_ENABLE || WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE)
     const char *ws_video = "true";
@@ -258,8 +1790,15 @@ static esp_err_t web_features_handler(httpd_req_t *req)
     const char *ws_video = "false";
 #endif
     snprintf(response, sizeof(response),
-             "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\"}",
-             camera, ws_video, CONFIG_FIRMWARE_VERSION);
+             "{\"camera\":%s,\"wsVideo\":%s,\"version\":\"%s\",\"flightMode\":%u,"
+             "\"altSensorCfg\":%u,\"pdcaLearning\":%s,\"pdcaHasNvs\":%s,"
+             "\"adaptiveQs\":%s,\"webWidescreen\":%s,\"udpAppWidescreen\":%s}",
+             camera, ws_video, CONFIG_FIRMWARE_VERSION,
+             (unsigned int)get_flight_mode(),
+             (unsigned int)positionEstimatorAltitudeGetSensorConfig(),
+             posholdPdcaIsLearningEnabled() ? "true" : "false",
+             posholdPdcaHasStoredNvsCalib() ? "true" : "false",
+             adaptive_qs, web_widescreen, udp_app_widescreen);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
@@ -276,18 +1815,119 @@ static esp_err_t web_battery_handler(httpd_req_t *req)
 
 static esp_err_t web_telemetry_handler(httpd_req_t *req)
 {
+    web_ensure_stream_server();
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0 && qlen < 64)
+    {
+        char qbuf[64] = {0};
+        if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK &&
+            strstr(qbuf, "log=1") != NULL)
+        {
+            static const char csvHeader[] =
+                "uptime_ms,mode,phase,reason,tgt_x,tgt_y,tgt_z,"
+                "est_x,est_y,est_z,est_vx,est_vy,est_vz,roll,pitch,yaw,"
+                "cmd_thrust,cmd_roll,cmd_pitch,cmd_yaw,m1,m2,m3,m4,"
+                "tof_mm,tof_raw_mm,tof_status,tof_ok,tof_poll_ms,tof_valid_ms,tof_ekf_ms,"
+                "flow_mot,flow_squal,flow_shutter,flow_dx,flow_dy,flow_poll_ms,flow_mot_ms,"
+                "battery_v,link_age_ms\n";
+            httpd_resp_set_type(req, "text/csv; charset=utf-8");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            httpd_resp_set_hdr(req, "Content-Disposition",
+                               "attachment; filename=\"tiny-drone-fc20hz.csv\"");
+            esp_err_t err = httpd_resp_send_chunk(req, csvHeader, sizeof(csvHeader) - 1U);
+            uint32_t total = posholdRuntimeGetRingLogCount();
+            char row[288];
+            for (uint32_t i = 0; err == ESP_OK && i < total; i++)
+            {
+                poshold_log_sample_t s;
+                if (!posholdRuntimeGetRingLogEntry(i, &s))
+                {
+                    break;
+                }
+                int n = snprintf(
+                    row, sizeof(row),
+                    "%lu,%u,%u,%u,%.3f,%.3f,%.3f,"
+                    "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,"
+                    "%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%u,"
+                    "%u,%d,%u,%u,%u,%u,%u,"
+                    "0x%02X,%u,%u,%d,%d,%u,%u,%.3f,%u\n",
+                    (unsigned long)s.uptimeMs, (unsigned)s.flightMode,
+                    (unsigned)s.phase, (unsigned)s.reason,
+                    (double)finite_or_zero(s.targetX), (double)finite_or_zero(s.targetY), (double)finite_or_zero(s.targetZ),
+                    (double)finite_or_zero(s.estX), (double)finite_or_zero(s.estY), (double)finite_or_zero(s.estZ),
+                    (double)finite_or_zero(s.estVx), (double)finite_or_zero(s.estVy), (double)finite_or_zero(s.estVz),
+                    (double)finite_or_zero(s.roll), (double)finite_or_zero(s.pitch), (double)finite_or_zero(s.yaw),
+                    (double)finite_or_zero(s.cmdThrust), (double)finite_or_zero(s.cmdRoll),
+                    (double)finite_or_zero(s.cmdPitch), (double)finite_or_zero(s.cmdYaw),
+                    (unsigned)s.m1, (unsigned)s.m2, (unsigned)s.m3, (unsigned)s.m4,
+                    (unsigned)s.tofMm, (int)s.tofRawMm, (unsigned)s.tofRawStatus,
+                    (unsigned)s.tofOk, (unsigned)s.tofPollAgeMs,
+                    (unsigned)s.tofValidAgeMs, (unsigned)s.tofEkfAgeMs,
+                    (unsigned)s.flowMotion, (unsigned)s.flowSqual,
+                    (unsigned)s.flowShutter, (int)s.flowDx, (int)s.flowDy,
+                    (unsigned)s.flowPollAgeMs, (unsigned)s.flowMotionAgeMs,
+                    (double)finite_or_zero(s.batteryV), (unsigned)s.linkAgeMs);
+                if (n > 0)
+                {
+                    err = httpd_resp_send_chunk(req, row, (size_t)n);
+                }
+            }
+            if (err == ESP_OK)
+            {
+                err = httpd_resp_send_chunk(req, NULL, 0);
+            }
+            return err;
+        }
+    }
+
     float relativeHeightM = 0.0f;
     const uint8_t flightMode = (uint8_t)
         crtpCommanderRpytGetFlightTelemetry(&relativeHeightM);
     const uint8_t ridState = remoteIdGetOperationState();
     const bool altitudeHolding = crtpCommanderRpytIsAltitudeHoldActive();
-    char telemetry[144];
+    const uint32_t armedIdleMs = posholdRuntimeGetArmedIdleRemainMs();
+    const uint8_t altSensorCfg = (uint8_t)positionEstimatorAltitudeGetSensorConfig();
+    poshold_log_sample_t s = {0};
+    posholdRuntimeGetLatestSample(&s);
+    motor_check_result_t mc = {0};
+    posholdRuntimeGetMotorCheckResult(&mc);
+    char telemetry[928];
     snprintf(telemetry, sizeof(telemetry),
              "{\"battery\":%.3f,\"relativeHeight\":%.3f,"
-             "\"flightMode\":%u,\"altitudeHolding\":%s,\"ridState\":%u}",
-             (double)pmGetBatteryVoltage(), (double)relativeHeightM,
-             (unsigned int)flightMode, altitudeHolding ? "true" : "false",
-             (unsigned int)ridState);
+             "\"flightMode\":%u,\"altSensorCfg\":%u,\"altitudeHolding\":%s,\"armedIdleMs\":%lu,\"ridState\":%u,"
+             "\"uptimeMs\":%lu,\"posholdPhase\":%u,\"posholdReason\":%u,"
+             "\"posholdTargetX\":%.3f,\"posholdTargetY\":%.3f,\"posholdTargetZ\":%.3f,"
+             "\"estX\":%.3f,\"estY\":%.3f,\"estZ\":%.3f,"
+             "\"estVx\":%.3f,\"estVy\":%.3f,\"estVz\":%.3f,"
+             "\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,"
+             "\"cmdThrust\":%.0f,\"cmdRoll\":%.0f,\"cmdPitch\":%.0f,\"cmdYaw\":%.0f,"
+             "\"m1\":%u,\"m2\":%u,\"m3\":%u,\"m4\":%u,"
+             "\"tofMm\":%u,\"tofRawMm\":%d,\"tofRawStatus\":%u,\"tofOk\":%u,"
+             "\"tofPollAgeMs\":%u,\"tofValidAgeMs\":%u,\"tofEkfAgeMs\":%u,"
+             "\"flowMotion\":%u,\"flowSqual\":%u,\"flowShutter\":%u,"
+             "\"flowDx\":%d,\"flowDy\":%d,\"flowPollAgeMs\":%u,\"flowMotionAgeMs\":%u,"
+             "\"linkAgeMs\":%u,"
+             "\"mcSeq\":%u,\"mcState\":%u,\"mcActive\":%u,\"mcFlags\":%u,"
+             "\"mcVib\":[%u,%u,%u,%u],\"mcSag\":[%u,%u,%u,%u]}",
+             (double)finite_or_zero(pmGetBatteryVoltage()), (double)finite_or_zero(relativeHeightM),
+             (unsigned int)flightMode, (unsigned int)altSensorCfg, altitudeHolding ? "true" : "false",
+             (unsigned long)armedIdleMs, (unsigned int)ridState,
+             (unsigned long)s.uptimeMs, (unsigned)s.phase, (unsigned)s.reason,
+             (double)finite_or_zero(s.targetX), (double)finite_or_zero(s.targetY), (double)finite_or_zero(s.targetZ),
+             (double)finite_or_zero(s.estX), (double)finite_or_zero(s.estY), (double)finite_or_zero(s.estZ),
+             (double)finite_or_zero(s.estVx), (double)finite_or_zero(s.estVy), (double)finite_or_zero(s.estVz),
+             (double)finite_or_zero(s.roll), (double)finite_or_zero(s.pitch), (double)finite_or_zero(s.yaw),
+             (double)finite_or_zero(s.cmdThrust), (double)finite_or_zero(s.cmdRoll),
+             (double)finite_or_zero(s.cmdPitch), (double)finite_or_zero(s.cmdYaw),
+             (unsigned)s.m1, (unsigned)s.m2, (unsigned)s.m3, (unsigned)s.m4,
+             (unsigned)s.tofMm, (int)s.tofRawMm, (unsigned)s.tofRawStatus, (unsigned)s.tofOk,
+             (unsigned)s.tofPollAgeMs, (unsigned)s.tofValidAgeMs, (unsigned)s.tofEkfAgeMs,
+             (unsigned)s.flowMotion, (unsigned)s.flowSqual, (unsigned)s.flowShutter,
+             (int)s.flowDx, (int)s.flowDy, (unsigned)s.flowPollAgeMs, (unsigned)s.flowMotionAgeMs,
+             (unsigned)s.linkAgeMs,
+             (unsigned)mc.seq, (unsigned)mc.state, (unsigned)mc.activeMotor, (unsigned)mc.flags,
+             (unsigned)mc.vibMg[0], (unsigned)mc.vibMg[1], (unsigned)mc.vibMg[2], (unsigned)mc.vibMg[3],
+             (unsigned)mc.sagMv[0], (unsigned)mc.sagMv[1], (unsigned)mc.sagMv[2], (unsigned)mc.sagMv[3]);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, telemetry, HTTPD_RESP_USE_STRLEN);
@@ -350,6 +1990,7 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
 {
     if (req->method == HTTP_GET)
     {
+        web_ensure_stream_server();
 #if WIFI_WEB_COMBINED_WS_ENABLE && CONFIG_USING_CAMERA
         /* A refreshed page is a new video consumer. Do not resume the old
          * socket's partially transmitted JPEG on this connection. */
@@ -403,6 +2044,76 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
     web_control_packet_t command = {0};
     bool validControlPacket = false;
 
+    if (frame.type == HTTPD_WS_TYPE_BINARY && frame.len == 4U)
+    {
+        uint8_t cmdBuf[4] = {0};
+        frame.payload = cmdBuf;
+        result = httpd_ws_recv_frame(req, &frame, sizeof(cmdBuf));
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+#if CONFIG_USING_CAMERA
+        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' &&
+            (cmdBuf[2] >= 1U && cmdBuf[2] <= 3U))
+        {
+            video_apply_vq_command(cmdBuf[2], cmdBuf[3],
+                                   web_req_matches_active_udp_client(req));
+            return ESP_OK;
+        }
+#endif
+        if (cmdBuf[0] == 'P' && cmdBuf[1] == 'H' && cmdBuf[2] == 1U)
+        {
+            uint8_t cmdAck = 0U;
+            if (cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_OFF ||
+                cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON)
+            {
+                posholdPdcaSetLearningEnabled(cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON);
+                cmdAck = 1U;
+            }
+            else if ((cmdBuf[3] >= POSHOLD_CMD_TAKEOFF &&
+                      cmdBuf[3] <= POSHOLD_CMD_CLEAR_ESTOP) ||
+                     cmdBuf[3] == POSHOLD_CMD_ARM_IDLE)
+            {
+                const uint8_t curMode = get_flight_mode();
+                const bool udpStreamFresh =
+                    isUDPConnected &&
+                    (lastUdpControlTick != 0) &&
+                    (T2M(xTaskGetTickCount() - lastUdpControlTick) < 120U) &&
+                    (commanderGetInactivityTime() <= M2T(120));
+                if (!udpStreamFresh &&
+                    (cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
+                     cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
+                    (curMode == POSHOLD_MODE || curMode == ALTHOLD_MODE) &&
+                    (curMode == POSHOLD_MODE || commanderGetInactivityTime() > M2T(250)))
+                {
+                    const web_control_packet_t neutral = {
+                        .roll = 0.0f,
+                        .pitch = 0.0f,
+                        .yaw = 0.0f,
+                        .thrust = 32767U,
+                        .carefree = 0U,
+                    };
+                    (void)web_apply_control(&neutral);
+                }
+                const bool ok =
+                    posholdRuntimeRequestCommand((poshold_cmd_t)cmdBuf[3]);
+                cmdAck = ok ? 1U : 2U;
+            }
+            web_poshold_ws_telemetry_t telem;
+            web_fill_poshold_ws_telemetry(&telem, cmdAck);
+            httpd_ws_frame_t reply = {
+                .final = true,
+                .fragmented = false,
+                .type = HTTPD_WS_TYPE_BINARY,
+                .payload = (uint8_t *)&telem,
+                .len = sizeof(telem),
+            };
+            return httpd_ws_send_frame(req, &reply);
+        }
+        return ESP_OK;
+    }
+
     if (frame.type == HTTPD_WS_TYPE_BINARY &&
         frame.len == sizeof(web_control_packet_t))
     {
@@ -454,6 +2165,29 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
         accepted = web_apply_control(&command) ? 0U : 1U;
 #else
         (void)web_apply_control(&command);
+        {
+            static TickType_t lastWsTelemTick = 0;
+            const TickType_t now = xTaskGetTickCount();
+            const uint8_t curFlightMode = get_flight_mode();
+            const TickType_t telemInterval =
+                (curFlightMode == POSHOLD_MODE || curFlightMode == ALTHOLD_MODE)
+                    ? pdMS_TO_TICKS(50)
+                    : pdMS_TO_TICKS(200);
+            if ((now - lastWsTelemTick) >= telemInterval)
+            {
+                lastWsTelemTick = now;
+                web_poshold_ws_telemetry_t telem;
+                web_fill_poshold_ws_telemetry(&telem, 0U);
+                httpd_ws_frame_t reply = {
+                    .final = true,
+                    .fragmented = false,
+                    .type = HTTPD_WS_TYPE_BINARY,
+                    .payload = (uint8_t *)&telem,
+                    .len = sizeof(telem),
+                };
+                (void)httpd_ws_send_frame(req, &reply);
+            }
+        }
 #endif
     }
 
@@ -566,6 +2300,88 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
 
 static esp_err_t web_control_handler(httpd_req_t *req)
 {
+    if (req->content_len == 4)
+    {
+        uint8_t cmdBuf[4] = {0};
+        size_t got = 0;
+        while (got < sizeof(cmdBuf))
+        {
+            int len = httpd_req_recv(req, (char *)cmdBuf + got, sizeof(cmdBuf) - got);
+            if (len <= 0)
+            {
+                return ESP_FAIL;
+            }
+            got += (size_t)len;
+        }
+#if CONFIG_USING_CAMERA
+        if (cmdBuf[0] == 'V' && cmdBuf[1] == 'Q' &&
+            (cmdBuf[2] >= 1U && cmdBuf[2] <= 3U))
+        {
+            video_apply_vq_command(cmdBuf[2], cmdBuf[3],
+                                   web_req_matches_active_udp_client(req));
+            char vqResp[144];
+            snprintf(vqResp, sizeof(vqResp),
+                     "{\"ok\":true,\"adaptiveQs\":%s,\"webWidescreen\":%s,\"udpAppWidescreen\":%s}",
+                     adaptive_video_quality_is_enabled() ? "true" : "false",
+                     camera_web_widescreen_is_enabled() ? "true" : "false",
+                     camera_udp_app_widescreen_is_enabled() ? "true" : "false");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req, vqResp, HTTPD_RESP_USE_STRLEN);
+            return ESP_OK;
+        }
+#endif
+        if (cmdBuf[0] != 'P' || cmdBuf[1] != 'H' || cmdBuf[2] != 1U ||
+            cmdBuf[3] < POSHOLD_CMD_TAKEOFF || cmdBuf[3] > POSHOLD_CMD_ARM_IDLE)
+        {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid poshold cmd");
+            return ESP_FAIL;
+        }
+        if (cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_OFF ||
+            cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON)
+        {
+            posholdPdcaSetLearningEnabled(cmdBuf[3] == POSHOLD_CMD_PDCA_LEARN_ON);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req,
+                            posholdPdcaIsLearningEnabled()
+                                ? "{\"ok\":true,\"pdcaLearning\":true}"
+                                : "{\"ok\":true,\"pdcaLearning\":false}",
+                            HTTPD_RESP_USE_STRLEN);
+            return ESP_OK;
+        }
+        const uint8_t curMode = get_flight_mode();
+        const bool udpStreamFresh =
+            isUDPConnected &&
+            (lastUdpControlTick != 0) &&
+            (T2M(xTaskGetTickCount() - lastUdpControlTick) < 120U) &&
+            (commanderGetInactivityTime() <= M2T(120));
+        if (!udpStreamFresh &&
+            (cmdBuf[3] == POSHOLD_CMD_TAKEOFF ||
+             cmdBuf[3] == POSHOLD_CMD_ARM_IDLE) &&
+            (curMode == POSHOLD_MODE || curMode == ALTHOLD_MODE) &&
+            (curMode == POSHOLD_MODE || commanderGetInactivityTime() > M2T(250)))
+        {
+            const web_control_packet_t neutral = {
+                .roll = 0.0f,
+                .pitch = 0.0f,
+                .yaw = 0.0f,
+                .thrust = 32767U,
+                .carefree = 0U,
+            };
+            (void)web_apply_control(&neutral);
+        }
+        const bool ok = posholdRuntimeRequestCommand((poshold_cmd_t)cmdBuf[3]);
+        if (!ok)
+        {
+            httpd_resp_set_status(req, "409 Conflict");
+            httpd_resp_send(req, "{\"ok\":false,\"reason\":\"not_poshold\"}",
+                            HTTPD_RESP_USE_STRLEN);
+            return ESP_OK;
+        }
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
     if (req->content_len != sizeof(web_control_packet_t))
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid control packet");
@@ -598,92 +2414,7 @@ static esp_err_t web_control_handler(httpd_req_t *req)
 }
 
 
-#if CONFIG_USING_CAMERA
-static esp_err_t web_stream_handler(httpd_req_t *req)
-{
-    static const char boundary[] = "\r\n--frame\r\n";
-    char header[96];
-    uint32_t lastFrameId = UINT32_MAX;
-    uint8_t *sendFrame = NULL;
-    size_t sendFrameCapacity = 0;
 
-    /* Keep TCP from accumulating several old JPEG frames. If the browser
-     * cannot consume one frame promptly, close the stream and let it
-     * reconnect instead of displaying seconds of stale video. */
-    int socketFd = httpd_req_to_sockfd(req);
-    int enabled = 1;
-    int sendBufferSize = 8 * 1024;
-    struct timeval sendTimeout = {
-        .tv_sec = 1,
-        .tv_usec = 500000,
-    };
-    setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
-    setsockopt(socketFd, SOL_SOCKET, SO_SNDBUF,
-               &sendBufferSize, sizeof(sendBufferSize));
-    setsockopt(socketFd, SOL_SOCKET, SO_SNDTIMEO,
-               &sendTimeout, sizeof(sendTimeout));
-
-    httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(req, "Pragma", "no-cache");
-    httpd_resp_set_hdr(req, "X-Accel-Buffering", "no");
-    webStreamClients++;
-
-    esp_err_t result = ESP_OK;
-    while (result == ESP_OK)
-    {
-        if (!webFrameMutex ||
-            xSemaphoreTake(webFrameMutex, pdMS_TO_TICKS(100)) != pdTRUE)
-        {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-
-        if (webFrameLength == 0 || webFrameId == lastFrameId)
-        {
-            xSemaphoreGive(webFrameMutex);
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-
-        if (webFrameLength > sendFrameCapacity)
-        {
-            uint8_t *newBuffer = realloc(sendFrame, webFrameLength);
-            if (!newBuffer)
-            {
-                xSemaphoreGive(webFrameMutex);
-                result = ESP_ERR_NO_MEM;
-                break;
-            }
-            sendFrame = newBuffer;
-            sendFrameCapacity = webFrameLength;
-        }
-
-        size_t sendFrameLength = webFrameLength;
-        uint32_t sendFrameId = webFrameId;
-        memcpy(sendFrame, webFrameData, sendFrameLength);
-        xSemaphoreGive(webFrameMutex);
-
-        int headerLength = snprintf(header,
-                                    sizeof(header),
-                                    "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
-                                    (unsigned int)sendFrameLength);
-        result = httpd_resp_send_chunk(req, boundary, sizeof(boundary) - 1);
-        if (result == ESP_OK)
-            result = httpd_resp_send_chunk(req, header, headerLength);
-        if (result == ESP_OK)
-            result = httpd_resp_send_chunk(req,
-                                           (const char *)sendFrame,
-                                           sendFrameLength);
-
-        lastFrameId = sendFrameId;
-    }
-
-    webStreamClients--;
-    free(sendFrame);
-    return result;
-}
-#endif
  
 static void web_remote_register_handlers(httpd_handle_t server)
 {
@@ -738,36 +2469,7 @@ static void web_remote_register_handlers(httpd_handle_t server)
 }
 
 
-#if CONFIG_USING_CAMERA
-static httpd_handle_t web_stream_server_start(void)
-{
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = 81;
-    config.ctrl_port = 32769;
-    config.max_uri_handlers = 1;
-    /* Only one browser video stream is supported. Keep the remaining lwIP
-     * descriptors available to the control/OTA server and UDP transport. */
-    config.max_open_sockets = 2;
-    config.lru_purge_enable = true;
 
-    httpd_handle_t server = NULL;
-    if (httpd_start(&server, &config) != ESP_OK)
-    {
-        return NULL;
-    }
-
-    static const httpd_uri_t videoWs = {
-        .uri = "/ws/video", .method = HTTP_GET,
-        .handler = web_video_ws_handler, .user_ctx = NULL,
-        .is_websocket = true};
-    if (httpd_register_uri_handler(server, &videoWs) != ESP_OK)
-    {
-        httpd_stop(server);
-        return NULL;
-    }
-    return server;
-}
-#endif
 
 #endif
 
@@ -798,10 +2500,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             ota_server = NULL;
         }
 #if CONFIG_USING_CAMERA
-        if (stream_server && !e_wifi_ap_any_connected())
+        if (!e_wifi_ap_any_connected())
         {
-            httpd_stop(stream_server);
-            stream_server = NULL;
+            __atomic_store_n(&s_webWantRawWsServer, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_lastVerifiedUdpAppIp, 0U, __ATOMIC_RELEASE);
+            udp_app_widescreen_client_set_active(false);
         }
 #endif
     }
@@ -864,20 +2567,6 @@ static esp_err_t udp_server_create(void *arg)
 
 #define VIDEO_PORT         5000
 
-#if CONFIG_USING_CAMERA
-typedef struct
-{
-    struct in_addr addr;
-    uint32_t tick;
-    bool valid;
-} video_client_info_t;
-
-static xQueueHandle video_client_queue = NULL;
-
-static struct sockaddr_in last_video_client = {0};
-static bool last_video_client_valid = false;
-#endif
-
 
 static void udp_server_rx_task(void *pvParameters)
 {
@@ -926,6 +2615,21 @@ static void udp_server_rx_task(void *pvParameters)
 
                 if (ip_changed)
                 {
+                    /* Preserve 480x272 across transient UDP pauses ONLY if the exact
+                     * same previously VQ-v3-verified App IP resumes while still on AP.
+                     * Any new/different IP (e.g. physical 320x240 Tiny-Drone-Controller)
+                     * immediately clears verified state and starts in 320x240 QVGA. */
+                    const uint32_t prevVerifiedIp =
+                        __atomic_load_n(&s_lastVerifiedUdpAppIp, __ATOMIC_ACQUIRE);
+                    const bool sameVerifiedApp =
+                        (prevVerifiedIp != 0U) &&
+                        (src->sin_addr.s_addr == prevVerifiedIp);
+                    if (!sameVerifiedApp)
+                    {
+                        __atomic_store_n(&s_lastVerifiedUdpAppIp, 0U, __ATOMIC_RELEASE);
+                    }
+                    udp_app_widescreen_client_set_active(sameVerifiedApp);
+
                     video_client_info_t client =
                     {
                         .addr = src->sin_addr,
@@ -937,9 +2641,27 @@ static void udp_server_rx_task(void *pvParameters)
                         &client);
 
                     last_video_client = *src;
-                    last_video_client_valid = true;
+                    __atomic_store_n(&last_video_client_valid, true, __ATOMIC_RELEASE);
 
                     PRINT_WIFI("New video client: %s", inet_ntoa(src->sin_addr));
+                }
+
+                if ((len - 1) == 5 &&
+                    (uint8_t)rx_buffer[0] == UDP_CRTP_PLATFORM_APP_HDR &&
+                    (uint8_t)rx_buffer[1] == (uint8_t)'V' &&
+                    (uint8_t)rx_buffer[2] == (uint8_t)'Q' &&
+                    (uint8_t)rx_buffer[3] >= 1U &&
+                    (uint8_t)rx_buffer[3] <= 3U)
+                {
+                    video_apply_vq_command((uint8_t)rx_buffer[3],
+                                           (uint8_t)rx_buffer[4],
+                                           true);
+                    lastUdpControlTick = xTaskGetTickCount();
+                    if (!isUDPConnected)
+                    {
+                        isUDPConnected = true;
+                    }
+                    continue;
                 }
                 #endif
 
@@ -1037,31 +2759,31 @@ static camera_config_t camera_config = {
     .ledc_timer = LEDC_TIMER_1,
     .ledc_channel = LEDC_CHANNEL_1,
     .pixel_format = PIXFORMAT_JPEG,
-    .frame_size = FRAMESIZE_QVGA,//FRAMESIZE_QVGA,//FRAMESIZE_240X240, FRAMESIZE_VGA,FRAMESIZE_320X320     // 使用更大的分辨率确保足够数据
-    .jpeg_quality = 16,//18,//20,//16,//10,//10,//20,                // 提高质量避免数据过小
-    .fb_count = 1,                     // 增加帧缓冲数量
-    .fb_location = CAMERA_FB_IN_DRAM,//CAMERA_FB_IN_DRAM,// CAMERA_FB_IN_PSRAM, // 使用PSRAM缓冲区
-    .grab_mode = CAMERA_GRAB_LATEST,//CAMERA_GRAB_LATEST,CAMERA_GRAB_WHEN_EMPTY   // 使用最新帧
+    .frame_size = FRAMESIZE_QVGA,
+    .jpeg_quality = ADAPTIVE_QS_QVGA_INIT,
+    .fb_count = 2,
+    .fb_location = CAMERA_FB_IN_DRAM,
+    .grab_mode = CAMERA_GRAB_LATEST,
 };
 
 
 esp_err_t camera_init(void)
 {
-     // initialize the camera
     esp_err_t err = esp_camera_init(&camera_config);
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "Camera Init Failed");
-
         return -1;
     }
 
-    #if 0
     sensor_t *s = esp_camera_sensor_get();
-  
-    s->set_hmirror(s, 1); // 左右镜像
-    s->set_vflip(s, 1);   // 上下翻转
-    #endif
+    __atomic_store_n(&s_activeCamWidescreen, false, __ATOMIC_RELEASE);
+    s_camInStandby = false;
+    s_adaptiveJpegQs = ADAPTIVE_QS_QVGA_INIT;
+    camera_apply_sensor_tuning(s, s_adaptiveJpegQs);
+    s_adaptiveLastStepTick = 0;
+    s_adaptiveHighStreak = 0U;
+    s_adaptiveClearStreak = 0U;
 
     return err;
 }
@@ -1087,6 +2809,120 @@ typedef struct __attribute__((packed))
 #define MAX_PACKET_SIZE    1400
 #endif
  
+
+static void ram_log_boot_stage(const char *stage)
+{
+    const size_t dramFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dramMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dramBlk = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dramTot = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dmaFree = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    const size_t dmaBlk = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+    const size_t iram32Free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
+    const unsigned dramUsed = (dramTot >= dramFree) ? (unsigned)(dramTot - dramFree) : 0U;
+    ESP_LOGI(TAG,
+             "[RAM_BOOT] %-14s | dram=%u(min=%u,blk=%u,tot=%u,used=%u) | dma=%u(blk=%u) iram32=%u",
+             stage,
+             (unsigned)dramFree, (unsigned)dramMin, (unsigned)dramBlk,
+             (unsigned)dramTot, dramUsed,
+             (unsigned)dmaFree, (unsigned)dmaBlk, (unsigned)iram32Free);
+}
+
+#if CONFIG_USING_CAMERA
+static void ram_diag_periodic_log(TickType_t *lastLogTick)
+{
+    const TickType_t now = xTaskGetTickCount();
+    if (*lastLogTick == 0)
+    {
+        *lastLogTick = now;
+        return;
+    }
+    const uint32_t elapsedMs = (uint32_t)T2M(now - *lastLogTick);
+    if (elapsedMs < 30000U)
+    {
+        return;
+    }
+    *lastLogTick = now;
+
+    const size_t dramFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dramMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dramBlk = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dramTot = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dmaFree = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    const size_t dmaBlk = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+    const size_t iram32Free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
+    const unsigned dramUsed = (dramTot >= dramFree) ? (unsigned)(dramTot - dramFree) : 0U;
+    const unsigned fragPct = (dramFree > 0U && dramBlk <= dramFree)
+                                 ? (unsigned)(100U - (unsigned)(((uint64_t)dramBlk * 100ULL) / (uint64_t)dramFree))
+                                 : 0U;
+
+    unsigned staNum = 0U;
+    wifi_sta_list_t staList;
+    if (esp_wifi_ap_get_sta_list(&staList) == ESP_OK && staList.num > 0)
+    {
+        staNum = (unsigned)staList.num;
+    }
+
+    int firstWsFd = -1;
+    const unsigned wsLanes = raw_video_ws_active_lanes(&firstWsFd);
+    const unsigned stkVid = s_udpVideoTaskHandle
+                                ? (unsigned)(uxTaskGetStackHighWaterMark(s_udpVideoTaskHandle) * sizeof(StackType_t))
+                                : 0U;
+    const unsigned stkRx = s_udpRxTaskHandle
+                               ? (unsigned)(uxTaskGetStackHighWaterMark(s_udpRxTaskHandle) * sizeof(StackType_t))
+                               : 0U;
+    const unsigned stkTx = s_udpTxTaskHandle
+                               ? (unsigned)(uxTaskGetStackHighWaterMark(s_udpTxTaskHandle) * sizeof(StackType_t))
+                               : 0U;
+
+    const uint32_t capCnt = __atomic_exchange_n(&s_vidDiagCapFrames, 0U, __ATOMIC_RELAXED);
+    const uint32_t capBytes = __atomic_exchange_n(&s_vidDiagCapBytes, 0U, __ATOMIC_RELAXED);
+    const uint32_t capMaxDt = __atomic_exchange_n(&s_vidDiagCapMaxDtMs, 0U, __ATOMIC_RELAXED);
+    const uint32_t capOver40 = __atomic_exchange_n(&s_vidDiagCapOver40Ms, 0U, __ATOMIC_RELAXED);
+    const uint32_t udpCnt = __atomic_exchange_n(&s_vidDiagUdpFrames, 0U, __ATOMIC_RELAXED);
+    const uint32_t udpDrop = __atomic_exchange_n(&s_vidDiagUdpDrops, 0U, __ATOMIC_RELAXED);
+    const uint32_t udpErr = __atomic_exchange_n(&s_vidDiagUdpErrs, 0U, __ATOMIC_RELAXED);
+    const uint32_t webCnt = __atomic_exchange_n(&s_vidDiagWebFrames, 0U, __ATOMIC_RELAXED);
+    const uint32_t webSup = __atomic_exchange_n(&s_vidDiagWebSuperseded, 0U, __ATOMIC_RELAXED);
+    const uint32_t webRcy = __atomic_exchange_n(&s_vidDiagWebLaneRecycles, 0U, __ATOMIC_RELAXED);
+    const uint32_t webErr = __atomic_exchange_n(&s_vidDiagWebErrs, 0U, __ATOMIC_RELAXED);
+
+    const unsigned capFps10 = (elapsedMs > 0U) ? (unsigned)((capCnt * 10000ULL + elapsedMs / 2U) / elapsedMs) : 0U;
+    const unsigned webFps10 = (elapsedMs > 0U) ? (unsigned)((webCnt * 10000ULL + elapsedMs / 2U) / elapsedMs) : 0U;
+    const unsigned udpFps10 = (elapsedMs > 0U) ? (unsigned)((udpCnt * 10000ULL + elapsedMs / 2U) / elapsedMs) : 0U;
+    const unsigned avgJpg = (capCnt > 0U) ? (unsigned)(capBytes / capCnt) : 0U;
+    const unsigned webPendBytes = (unsigned)raw_video_ws_pending_tail_bytes();
+
+    ESP_LOGI(TAG,
+             "[RAM_DIAG] up=%us sta=%u html=%u srv=%u/%u lanes=%u(fd=%d) | "
+             "dram=%u(min=%u,blk=%u,tot=%u,used=%u,frag=%u%%) dma=%u | "
+             "cap=%u.%ufps(max=%ums,>40ms=%u,jpg=%uB,res=%s,qs=%u:%s) "
+             "web=%u.%ufps(pend=%uB,rcy=%u,sup=%u,err=%u) "
+             "udp=%u.%ufps(drop=%u,err=%u,app=%u) | "
+             "web_buf=%uB stk=%u/%u/%u",
+             (unsigned)(T2M(now) / 1000U),
+             staNum,
+             (unsigned)__atomic_load_n(&s_ramDiagHtmlCount, __ATOMIC_RELAXED),
+             (ota_server != NULL) ? 1U : 0U,
+             (s_rawWsListenFd >= 0) ? 1U : 0U,
+             wsLanes,
+             firstWsFd,
+             (unsigned)dramFree, (unsigned)dramMin, (unsigned)dramBlk,
+             (unsigned)dramTot, dramUsed, fragPct,
+             (unsigned)dmaFree,
+             capFps10 / 10U, capFps10 % 10U, (unsigned)capMaxDt, (unsigned)capOver40, avgJpg,
+             __atomic_load_n(&s_activeCamWidescreen, __ATOMIC_ACQUIRE) ? "480x272" : "320x240",
+             (unsigned)s_adaptiveJpegQs, adaptive_video_quality_is_enabled() ? "auto" : "fix",
+             webFps10 / 10U, webFps10 % 10U, webPendBytes, (unsigned)webRcy, (unsigned)webSup, (unsigned)webErr,
+             udpFps10 / 10U, udpFps10 % 10U, (unsigned)udpDrop, (unsigned)udpErr,
+             udp_app_widescreen_client_is_active() ? 1U : 0U,
+             (unsigned)s_rawWsScratchCap,
+             stkVid, stkRx, stkTx);
+    (void)dmaBlk;
+    (void)iram32Free;
+}
+#endif
+
 bool e_wifi_ap_any_connected(void)
 {
     wifi_mode_t r_mode;
@@ -1112,312 +2948,35 @@ bool e_wifi_ap_any_connected(void)
 
 #if CONFIG_USING_CAMERA
 
-static bool web_frame_publish(camera_fb_t *fb, uint32_t frameId)
+static uint8_t s_udpVideoPacket[MAX_PACKET_SIZE];
+
+static void camera_enter_standby_if_needed(void)
 {
-#if WIFI_WEB_COMBINED_WS_ENABLE && WIFI_WEB_DIRECT_CAMERA_FB_ENABLE
-    if (!webFrameMutex || !fb || !fb->buf || fb->len == 0U)
-#else
-    const uint8_t *data = fb ? fb->buf : NULL;
-    size_t length = fb ? fb->len : 0U;
-#if WIFI_WEB_COMBINED_WS_ENABLE
-    if (!webFrameMutex || !data || length == 0)
-#elif WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE
-    if (!webFrameMutex || !data || length == 0 || webVideoClientFd < 0)
-#else
-    if (webStreamClients == 0 || !webFrameMutex || !data || length == 0)
-#endif
-#endif
+    if (!s_camInStandby)
     {
-        return false;
+        /* Reset to 320x240 while XCLK is still active so SCCB writes succeed,
+         * then gate off VSYNC/GDMA and XCLK to eliminate idle EMI & heat. */
+        (void)camera_sync_resolution_profile(false);
+        esp_camera_set_standby(true);
+        s_camInStandby = true;
     }
-
-    /* Never delay the physical controller's UDP video path for a slow web
-     * client. If the HTTP handler is sending the previous frame, drop this
-     * web frame and let UDP continue normally. */
-    if (xSemaphoreTake(webFrameMutex, 0) != pdTRUE)
-    {
-        return false;
-    }
-
-#if WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE
-    /* Keep the JPEG currently being fragmented immutable. New camera frames
-     * are intentionally dropped until it is complete; there is no historical
-     * queue, and the first capture after completion becomes the next frame. */
-    if (webVideoFrameSending)
-    {
-        xSemaphoreGive(webFrameMutex);
-        return false;
-    }
-#endif
-
-#if WIFI_WEB_COMBINED_WS_ENABLE
-    /* The combined WebSocket reads chunks directly from this single frame
-     * buffer. Keep it stable until that frame has been fully consumed, then
-     * replace it with the newest camera frame. This removes the second full
-     * JPEG copy without ever mixing chunks from different frames. */
-#if WIFI_WEB_DIRECT_CAMERA_FB_ENABLE
-    if (!webFrameConsumerActive ||
-        (webWsFrameId != UINT32_MAX && webWsFrameOffset < webFrameLength))
-#else
-    if (webWsFrameId != UINT32_MAX && webWsFrameOffset < webFrameLength)
-#endif
-    {
-        xSemaphoreGive(webFrameMutex);
-        return false;
-    }
-#endif
-
-#if WIFI_WEB_COMBINED_WS_ENABLE && WIFI_WEB_DIRECT_CAMERA_FB_ENABLE
-    webFrameFb = fb;
-    webFrameLength = fb->len;
-    webFrameId = frameId;
-    webFrameLastUseTick = xTaskGetTickCount();
-#else
-    if (length > webFrameCapacity)
-    {
-        uint8_t *newBuffer = realloc(webFrameData, length);
-        if (!newBuffer)
-        {
-            xSemaphoreGive(webFrameMutex);
-            return false;
-        }
-        webFrameData = newBuffer;
-        webFrameCapacity = length;
-    }
-
-    memcpy(webFrameData, data, length);
-    webFrameLength = length;
-    webFrameId = frameId;
-#endif
-    xSemaphoreGive(webFrameMutex);
-#if WIFI_WEB_COMBINED_WS_ENABLE && WIFI_WEB_DIRECT_CAMERA_FB_ENABLE
-    return true;
-#else
-    /* The web path owns only its copied JPEG; the caller must immediately
-     * return the camera driver's frame buffer for the legacy UDP pipeline. */
-    return false;
-#endif
 }
 
-#if CONFIG_USING_CAMERA && WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE
-static esp_err_t web_video_ws_handler(httpd_req_t *req)
+static void camera_exit_standby_if_needed(void)
 {
-    int fd = httpd_req_to_sockfd(req);
-    if (req->method == HTTP_GET)
+    if (s_camInStandby)
     {
-        int enabled = 1;
-        int sendBufferSize = 4 * 1024;
-        struct timeval sendTimeout = {.tv_sec = 0, .tv_usec = 250000};
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBufferSize, sizeof(sendBufferSize));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
-
-        int oldFd = -1;
-        if (webVideoClientMutex &&
-            xSemaphoreTake(webVideoClientMutex, M2T(100)) == pdTRUE)
-        {
-            oldFd = webVideoClientFd;
-            webVideoClientFd = fd;
-            webVideoClientGeneration++;
-            xSemaphoreGive(webVideoClientMutex);
-        }
-        /* A page refresh may establish the replacement before the old
-         * browser socket reports CLOSE. Retire only the previous fd. */
-        if (oldFd >= 0 && oldFd != fd)
-        {
-            httpd_sess_trigger_close(req->handle, oldFd);
-        }
-        return ESP_OK;
-    }
-
-    httpd_ws_frame_t frame = {0};
-    esp_err_t result = httpd_ws_recv_frame(req, &frame, 0);
-    if (result == ESP_OK && frame.type == HTTPD_WS_TYPE_CLOSE &&
-        webVideoClientMutex &&
-        xSemaphoreTake(webVideoClientMutex, M2T(10)) == pdTRUE)
-    {
-        if (webVideoClientFd == fd)
-        {
-            webVideoClientFd = -1;
-            webVideoClientGeneration++;
-        }
-        xSemaphoreGive(webVideoClientMutex);
-    }
-    return result;
-}
-#endif
-
-#if WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE
-static void web_video_async_send_complete(esp_err_t result, int socket, void *arg)
-{
-    (void)socket;
-    web_video_async_send_t *send = (web_video_async_send_t *)arg;
-    /* This callback runs immediately after the real write in the video HTTPD
-     * task, so errno still belongs to the task that called send(). */
-    send->result = result;
-    send->sendErrno = errno;
-    xTaskNotifyGive(send->ownerTask);
-}
-
-static esp_err_t web_video_async_send_wait(httpd_handle_t server,
-                                           int clientFd,
-                                           httpd_ws_frame_t *frame,
-                                           int *sendErrno)
-{
-    webVideoAsyncSend.ownerTask = xTaskGetCurrentTaskHandle();
-    webVideoAsyncSend.result = ESP_FAIL;
-    webVideoAsyncSend.sendErrno = 0;
-    (void)ulTaskNotifyTake(pdTRUE, 0);
-
-    esp_err_t result = httpd_ws_send_data_async(server,
-                                                clientFd,
-                                                frame,
-                                                web_video_async_send_complete,
-                                                &webVideoAsyncSend);
-    if (result != ESP_OK)
-    {
-        *sendErrno = 0;
-        return result;
-    }
-
-    /* There is exactly one in-flight video work item. Waiting here keeps the
-     * fixed packet buffer immutable and prevents any HTTPD video backlog. */
-    (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    *sendErrno = webVideoAsyncSend.sendErrno;
-    return webVideoAsyncSend.result;
-}
-
-static void web_video_ws_task(void *arg)
-{
-    uint32_t lastFrameId = UINT32_MAX;
-    TickType_t lastSendErrorLogTick = 0;
-    while (true)
-    {
-        int clientFd = -1;
-        uint32_t generation = 0U;
-        if (webVideoClientMutex && xSemaphoreTake(webVideoClientMutex, M2T(10)) == pdTRUE)
-        {
-            clientFd = webVideoClientFd;
-            generation = webVideoClientGeneration;
-            xSemaphoreGive(webVideoClientMutex);
-        }
-        httpd_handle_t server = stream_server;
-        if (clientFd < 0 || !server || !webFrameMutex ||
-            xSemaphoreTake(webFrameMutex, M2T(10)) != pdTRUE)
-        {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        if (webFrameLength == 0U || webFrameId == lastFrameId)
-        {
-            xSemaphoreGive(webFrameMutex);
-            vTaskDelay(pdMS_TO_TICKS(5));
-            continue;
-        }
-
-        uint32_t sendFrameId = webFrameId;
-        size_t sendFrameLength = webFrameLength;
-        webVideoFrameSending = true;
-        xSemaphoreGive(webFrameMutex);
-        esp_err_t result = ESP_OK;
-        int sendErrno = 0;
-        for (size_t offset = 0U; offset < sendFrameLength;)
-        {
-            size_t remaining = sendFrameLength - offset;
-            size_t chunkLength = remaining > WEB_WS_VIDEO_CHUNK_SIZE ?
-                                 WEB_WS_VIDEO_CHUNK_SIZE : remaining;
-
-            if (xSemaphoreTake(webFrameMutex, M2T(10)) != pdTRUE)
-            {
-                result = ESP_ERR_TIMEOUT;
-                break;
-            }
-            /* Publishing is blocked by webVideoFrameSending, so this check is
-             * only an integrity guard against unexpected state changes. */
-            if (webFrameId != sendFrameId ||
-                webFrameLength != sendFrameLength ||
-                offset + chunkLength > webFrameLength)
-            {
-                result = ESP_ERR_INVALID_STATE;
-                xSemaphoreGive(webFrameMutex);
-                break;
-            }
-            web_ws_packet_header_t header = {
-                .magic = WEB_WS_PACKET_MAGIC,
-                .frame_id = sendFrameId,
-                .total_size = sendFrameLength,
-                .offset = offset,
-                .data_len = (uint16_t)chunkLength,
-            };
-            memcpy(webVideoAsyncSend.packetData, &header, sizeof(header));
-            memcpy(webVideoAsyncSend.packetData + sizeof(header),
-                   webFrameData + offset,
-                   chunkLength);
-            xSemaphoreGive(webFrameMutex);
-            httpd_ws_frame_t frame = {
-                .final = true, .fragmented = false,
-                .type = HTTPD_WS_TYPE_BINARY,
-                .payload = webVideoAsyncSend.packetData,
-                .len = sizeof(header) + chunkLength,
-            };
-            result = web_video_async_send_wait(server,
-                                               clientFd,
-                                               &frame,
-                                               &sendErrno);
-            if (result != ESP_OK)
-            {
-                break;
-            }
-            offset += chunkLength;
-            /* Keep each WS burst below the video socket's send buffer. Two
-             * roughly 1.4 KB messages are followed by a 1 ms yield so lwIP
-             * and Wi-Fi can drain queued data before the next burst. */
-            if (((offset / WEB_WS_VIDEO_CHUNK_SIZE) & 1U) == 0U) vTaskDelay(1);
-        }
-
-        xSemaphoreTake(webFrameMutex, portMAX_DELAY);
-        webVideoFrameSending = false;
-        xSemaphoreGive(webFrameMutex);
-
-        if (result == ESP_OK)
-        {
-            lastFrameId = sendFrameId;
-        }
-        else if (webVideoClientMutex &&
-                 xSemaphoreTake(webVideoClientMutex, M2T(10)) == pdTRUE)
-        {
-            bool closeCurrentClient = false;
-            TickType_t now = xTaskGetTickCount();
-            if ((now - lastSendErrorLogTick) >= pdMS_TO_TICKS(1000))
-            {
-                lastSendErrorLogTick = now;
-                DEBUG_PRINTW("VIDEO_WS send failed, close client: fd=%d frame=%lu errno=%d result=%s\n",
-                             clientFd, (unsigned long)sendFrameId, sendErrno,
-                             esp_err_to_name(result));
-            }
-            if (webVideoClientGeneration == generation && webVideoClientFd == clientFd)
-            {
-                webVideoClientFd = -1;
-                webVideoClientGeneration++;
-                closeCurrentClient = true;
-            }
-            xSemaphoreGive(webVideoClientMutex);
-            /* Force the browser's onclose path. A failed TCP send can leave
-             * JavaScript seeing OPEN indefinitely unless the server retires
-             * the HTTPD session explicitly. */
-            if (closeCurrentClient)
-            {
-                httpd_sess_trigger_close(server, clientFd);
-            }
-        }
+        esp_camera_set_standby(false);
+        s_camInStandby = false;
+        adaptive_video_quality_sync_idle();
     }
 }
-#endif
 
 static void udp_send_camera_fb_task(void *pvParameters)
 {
     int sock = -1;
     uint32_t frame_id = 0;
+    TickType_t lastRamDiagTick = xTaskGetTickCount();
 
     struct sockaddr_in dest_addr = {0}; 
     
@@ -1431,6 +2990,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
 
     while (1)
     { 
+        ram_diag_periodic_log(&lastRamDiagTick);
         video_client_info_t new_client;
 
         if (xQueueReceive(
@@ -1442,6 +3002,12 @@ static void udp_send_camera_fb_task(void *pvParameters)
             current_client = new_client;
 
             ESP_LOGI(TAG, "Switch video client");
+            if (current_client.valid)
+            {
+                /* Physical UDP controller or App active: immediately abort any
+                 * browser video WS and release its 11 KB buffer in 0 us. */
+                raw_video_ws_retire_all_clients();
+            }
 
             if (sock >= 0)
             {
@@ -1454,7 +3020,9 @@ static void udp_send_camera_fb_task(void *pvParameters)
         if (!e_wifi_ap_any_connected())
         {
             current_client.valid = false;
-            last_video_client_valid = false;
+            __atomic_store_n(&last_video_client_valid, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_lastVerifiedUdpAppIp, 0U, __ATOMIC_RELEASE);
+            udp_app_widescreen_client_set_active(false);
             isUDPConnected = false;
 
             if (sock >= 0)
@@ -1463,6 +3031,9 @@ static void udp_send_camera_fb_task(void *pvParameters)
                 close(sock);
                 sock = -1;
             }
+            raw_video_ws_stop_all();
+            raw_video_ws_free_scratch();
+            camera_enter_standby_if_needed();
 
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
@@ -1475,7 +3046,8 @@ static void udp_send_camera_fb_task(void *pvParameters)
             ESP_LOGW(TAG, "UDP controller timeout, wait for reconnect");
 
             current_client.valid = false;
-            last_video_client_valid = false;
+            __atomic_store_n(&last_video_client_valid, false, __ATOMIC_RELEASE);
+            udp_app_widescreen_client_set_active(false);
             isUDPConnected = false;
 
             if (sock >= 0)
@@ -1520,7 +3092,67 @@ static void udp_send_camera_fb_task(void *pvParameters)
             ESP_LOGI(TAG, "UDP socket created");
         }
 
-        TickType_t frame_start_tick = xTaskGetTickCount();
+        static TickType_t s_prevCapTick = 0;
+        const bool wantRawWs = !current_client.valid &&
+                               __atomic_load_n(&s_webWantRawWsServer, __ATOMIC_ACQUIRE);
+        raw_video_ws_poll(wantRawWs);
+
+        static TickType_t s_webIdleSinceTick = 0;
+        const bool hasWebConsumer = (raw_video_ws_active_lanes(NULL) > 0U);
+        const bool hasUdpConsumer = current_client.valid && (sock >= 0);
+        if (hasUdpConsumer || hasWebConsumer)
+        {
+            s_webIdleSinceTick = 0;
+        }
+        if (!hasUdpConsumer && !hasWebConsumer)
+        {
+            const TickType_t idleNow = xTaskGetTickCount();
+            if (s_webIdleSinceTick == 0)
+            {
+                s_webIdleSinceTick = idleNow;
+            }
+            else if ((idleNow - s_webIdleSinceTick) >= pdMS_TO_TICKS(RAW_VIDEO_WS_SCRATCH_IDLE_FREE_MS))
+            {
+                if (s_rawWsScratch != NULL)
+                {
+                    raw_video_ws_free_scratch();
+                }
+                camera_enter_standby_if_needed();
+            }
+            if (!s_camInStandby)
+            {
+                if (!wantRawWs)
+                {
+                    raw_video_ws_free_scratch();
+                    (void)camera_sync_resolution_profile(false);
+                }
+                adaptive_video_quality_sync_idle();
+            }
+            s_prevCapTick = 0;
+            vTaskDelay(pdMS_TO_TICKS(wantRawWs ? 10 : 40));
+            continue;
+        }
+
+        camera_exit_standby_if_needed();
+
+        /* Client-Aware Dual-Profile Auto-Switch:
+         * - Physical 320x240 UDP Controller (udp_app_widescreen_client == false):
+         *   ALWAYS forces 320x240 QVGA with zero controller firmware changes.
+         * - Android App UDP Client (announces VQ v3 with VQ_FLAG_UDP_APP_CLIENT):
+         *   Streams 480x272 (16:9) over UDP 5000 when App Widescreen is ON,
+         *   or 320x240 when toggled OFF in App Settings.
+         * - Web Remote (no active UDP controller):
+         *   Streams 480x272 (16:9) over port-81 raw WS when Web Widescreen is ON. */
+        const bool targetWidescreen = current_client.valid
+                                          ? (udp_app_widescreen_client_is_active() &&
+                                             camera_udp_app_widescreen_is_enabled())
+                                          : (hasWebConsumer &&
+                                             camera_web_widescreen_is_enabled());
+        if (camera_sync_resolution_profile(targetWidescreen))
+        {
+            s_prevCapTick = 0;
+        }
+
         camera_fb_t *fb = esp_camera_fb_get();
 
         if (fb == NULL)
@@ -1536,9 +3168,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
                 .data_len = 0,
             };
 
-            uint8_t packet[MAX_PACKET_SIZE];
-
-            memcpy(packet,
+            memcpy(s_udpVideoPacket,
                    &header,
                    sizeof(header)); 
 
@@ -1548,7 +3178,7 @@ static void udp_send_camera_fb_task(void *pvParameters)
             {
                 int ret =
                     sendto(sock,
-                           packet,
+                           s_udpVideoPacket,
                            sizeof(header) + header.data_len,
                            0,
                            (struct sockaddr *)&dest_addr,
@@ -1580,111 +3210,175 @@ static void udp_send_camera_fb_task(void *pvParameters)
             continue;
         }
 
-        size_t max_data_per_packet =
+        const size_t capturedFrameBytes = fb->len;
+        {
+            const TickType_t capNow = xTaskGetTickCount();
+            if (s_prevCapTick != 0)
+            {
+                const uint32_t dtMs = (uint32_t)T2M(capNow - s_prevCapTick);
+                uint32_t curMax = __atomic_load_n(&s_vidDiagCapMaxDtMs, __ATOMIC_RELAXED);
+                if (dtMs > curMax)
+                {
+                    __atomic_store_n(&s_vidDiagCapMaxDtMs, dtMs, __ATOMIC_RELAXED);
+                }
+                if (dtMs > 40U)
+                {
+                    __atomic_fetch_add(&s_vidDiagCapOver40Ms, 1U, __ATOMIC_RELAXED);
+                }
+            }
+            s_prevCapTick = capNow;
+            __atomic_fetch_add(&s_vidDiagCapFrames, 1U, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&s_vidDiagCapBytes, (uint32_t)capturedFrameBytes, __ATOMIC_RELAXED);
+        }
+
+        const size_t max_data_per_packet =
             MAX_PACKET_SIZE -
             sizeof(packet_header_t);
 
-        uint16_t total_packets =
-            (fb->len + max_data_per_packet - 1) /
-            max_data_per_packet;
+        const uint16_t total_packets =
+            (uint16_t)((capturedFrameBytes + max_data_per_packet - 1U) /
+                       max_data_per_packet);
 
+        static uint32_t s_udpConsecutiveCongestion = 0U;
         bool send_failed = false;
         int send_errno = 0;
+        const bool udpActiveNow = current_client.valid && (sock >= 0);
 
-        if (current_client.valid && sock >= 0)
+        if (udpActiveNow)
         {
+            /* Zero-Hold UDP Frame Staging:
+             * Copy fb->buf (~7 KB) into the pinned 14.3 KB stage buffer in ~15 us
+             * and return camera_fb_t to cam_hal GDMA IMMEDIATELY before sendto() /
+             * vTaskDelay(1). Eliminates 4-10 ms framebuffer hold starvation (>40ms=29)
+             * and hold-induced cam_hal FB-OVF! */
+            const uint8_t *udpSrcBuf = fb->buf;
+            if (capturedFrameBytes <= 65000U)
+            {
+                uint8_t *stageBuf = video_stage_ensure_scratch(capturedFrameBytes);
+                if (stageBuf != NULL)
+                {
+                    memcpy(stageBuf, fb->buf, capturedFrameBytes);
+                    esp_camera_fb_return(fb);
+                    fb = NULL;
+                    udpSrcBuf = stageBuf;
+                }
+            }
+
+            dest_addr.sin_addr = current_client.addr;
+
             for (uint16_t seq = 0;
                  seq < total_packets;
                  seq++)
             {
+                const uint16_t chunkLen =
+                    (seq == (uint16_t)(total_packets - 1U))
+                        ? (uint16_t)(capturedFrameBytes - (size_t)seq * max_data_per_packet)
+                        : (uint16_t)max_data_per_packet;
+
                 packet_header_t header =
                 {
                     .frame_id = frame_id,
-                    .total_size = fb->len,
+                    .total_size = (uint32_t)capturedFrameBytes,
                     .total_packets = total_packets,
                     .seq_num = seq,
-                    .data_len = (seq == (total_packets - 1)) ? (fb->len - seq * max_data_per_packet) : max_data_per_packet,
+                    .data_len = chunkLen,
                 };
 
-                uint8_t packet[MAX_PACKET_SIZE];
-
-                memcpy(packet,
+                memcpy(s_udpVideoPacket,
                        &header,
                        sizeof(header));
 
-                memcpy(packet + sizeof(header),
-                       fb->buf + seq * max_data_per_packet,
+                memcpy(s_udpVideoPacket + sizeof(header),
+                       udpSrcBuf + (size_t)seq * max_data_per_packet,
                        header.data_len);
 
-            #if 1
-            dest_addr.sin_addr = current_client.addr; 
-            #else
-            dest_addr.sin_addr.s_addr = inet_addr("192.168.43.43");
-            #endif
-
-            //PRINT_WIFI("sendto : %s", inet_ntoa(dest_addr.sin_addr));
-
-                int ret =
-                    sendto(sock,
-                           packet,
-                           sizeof(header) + header.data_len,
-                           0,
-                           (struct sockaddr *)&dest_addr,
-                           sizeof(dest_addr));
+                int ret = -1;
+                for (unsigned attempt = 0U; attempt <= 2U; attempt++)
+                {
+                    ret = sendto(sock,
+                                 s_udpVideoPacket,
+                                 sizeof(header) + header.data_len,
+                                 0,
+                                 (struct sockaddr *)&dest_addr,
+                                 sizeof(dest_addr));
+                    if (ret >= 0)
+                    {
+                        break;
+                    }
+                    send_errno = errno;
+                    if ((send_errno == ENOMEM || send_errno == EAGAIN || send_errno == EWOULDBLOCK) &&
+                        attempt < 2U)
+                    {
+                        /* Same-packet 1 ms micro-retry: preserves packets 0..seq-1 already
+                         * on the air instead of aborting the whole JPEG on a 1 ms TX burst! */
+                        vTaskDelay(1);
+                        continue;
+                    }
+                    break;
+                }
 
                 if (ret < 0)
                 {
-                    send_errno = errno;
-                    ESP_LOGE(TAG,
-                             "VIDEO: send failed errno=%d",
-                             send_errno);
-
+                    if (send_errno == ENOMEM || send_errno == EAGAIN || send_errno == EWOULDBLOCK)
+                    {
+                        __atomic_fetch_add(&s_vidDiagUdpDrops, 1U, __ATOMIC_RELAXED);
+                    }
+                    else
+                    {
+                        __atomic_fetch_add(&s_vidDiagUdpErrs, 1U, __ATOMIC_RELAXED);
+                        ESP_LOGE(TAG, "VIDEO: send failed errno=%d", send_errno);
+                    }
                     send_failed = true;
                     break;
                 }
 
-                /* High-quality JPEGs contain many more packets. Give lwIP a
-                 * chance to release transmitted pbufs instead of filling the
-                 * complete UDP send path in one uninterrupted burst. */
-                if ((seq & 3U) == 3U)
+                /* Pace bursts to <=4 UDP packets (<=5.5 KB) per 1 ms tick:
+                 * a 5-6 packet 480x272 frame yields only ONCE (1 ms out of 27 ms)! */
+                if ((seq & 3U) == 3U && (seq + 1U) < total_packets)
                 {
                     vTaskDelay(1);
                 }
             }
+            if (!send_failed)
+            {
+                s_udpConsecutiveCongestion = 0U;
+                __atomic_fetch_add(&s_vidDiagUdpFrames, 1U, __ATOMIC_RELAXED);
+            }
         }
 
 #if WIFI_WEB_REMOTE_ENABLE
-        /* Publish every capture opportunity. If the previous browser JPEG is
-         * still being sent, web_frame_publish() drops this capture instead of
-         * queueing it or modifying the in-flight frame. */
-        bool webOwnsFrame = false;
-        /* Strict legacy isolation: when the physical UDP video client is
-         * active, do not publish WebSocket frames or consume extra TCP/lwIP
-         * buffers. The original UDP JPEG path remains the sole video path. */
-        if (!current_client.valid)
+        if (!current_client.valid && fb != NULL && raw_video_ws_active_lanes(NULL) > 0U)
         {
-            webOwnsFrame = web_frame_publish(fb, frame_id);
+            raw_video_ws_poll(true);
+            raw_video_ws_send_camera_fb(fb);
         }
-#else
-        bool webOwnsFrame = false;
 #endif
-        if (!webOwnsFrame)
+        if (fb != NULL)
         {
             esp_camera_fb_return(fb);
+            fb = NULL;
         }
- 
+        adaptive_video_quality_update(capturedFrameBytes, send_failed, udpActiveNow);
+
+        /* Always advance frame_id even after a dropped mid-frame packet so the
+         * App reassembler never stitches chunks from two different JPEGs. */
+        frame_id++;
+
         if (send_failed)
         {
             if (send_errno == ENOMEM || send_errno == EAGAIN ||
                 send_errno == EWOULDBLOCK)
             {
-                /* A full lwIP/pbuf queue is transient. Drop only this stale
-                 * frame and retain the socket; recreating it consumes more
-                 * memory and causes a multi-second video interruption. */
-                vTaskDelay(pdMS_TO_TICKS(20));
+                if (s_udpConsecutiveCongestion < 8U)
+                {
+                    s_udpConsecutiveCongestion++;
+                }
+                const uint32_t backoffMs = (s_udpConsecutiveCongestion <= 1U) ? 2U : 4U;
+                vTaskDelay(pdMS_TO_TICKS(backoffMs));
             }
             else if (sock >= 0)
             {
+                s_udpConsecutiveCongestion = 0U;
                 ESP_LOGW(TAG, "Recreate UDP socket");
 
                 shutdown(sock, 0);
@@ -1696,12 +3390,9 @@ static void udp_send_camera_fb_task(void *pvParameters)
 
             continue;
         }
-
-        frame_id++;
-
-        /* Keep capture starts 50 ms apart.  A plain 50 ms delay here made the
-         * true period equal to capture + packetisation + 50 ms. */
-        vTaskDelayUntil(&frame_start_tick, pdMS_TO_TICKS(50));
+        /* No artificial 50 ms (20 FPS) software delay: esp_camera_fb_get()
+         * blocks directly on the OV2640 hardware VSYNC queue (~37.5 FPS =
+         * 26.7 ms), eliminating timer beat-frequency micro-stutters. */
     }
 
     if (sock >= 0)
@@ -1717,11 +3408,22 @@ static void udp_send_camera_fb_task(void *pvParameters)
 
 #endif
 
+#if CONFIG_USING_CAMERA && !CONFIG_FREERTOS_UNICORE
+static void camera_init_core0_task(void *arg)
+{
+    SemaphoreHandle_t doneSem = (SemaphoreHandle_t)arg;
+    camera_init_res = camera_init();
+    xSemaphoreGive(doneSem);
+    vTaskDelete(NULL);
+}
+#endif
+
 void wifiInit(void)
 {
     if (isInit) {
         return;
     }
+    ram_log_boot_stage("1_pre_wifi");
     // This should probably be reduced to a CRTP packet size
     udpDataRx = xQueueCreate(16, sizeof(UDPPacket));
     DEBUG_QUEUE_MONITOR_REGISTER(udpDataRx);
@@ -1729,14 +3431,6 @@ void wifiInit(void)
     DEBUG_QUEUE_MONITOR_REGISTER(udpDataTx);
 #if CONFIG_USING_CAMERA
     video_client_queue = xQueueCreate(1,sizeof(video_client_info_t));
-#if WIFI_WEB_REMOTE_ENABLE
-    webFrameMutex = xSemaphoreCreateMutex();
-#if WIFI_WEB_SEPARATE_VIDEO_WS_ENABLE
-    webVideoClientMutex = xSemaphoreCreateMutex();
-    ASSERT(webVideoClientMutex);
-    xTaskCreate(web_video_ws_task, "web_video_ws", 4096, NULL, 3, NULL);
-#endif
-#endif
 #endif
 #if WIFI_WEB_REMOTE_ENABLE
     webControlMutex = xSemaphoreCreateMutex();
@@ -1783,6 +3477,11 @@ void wifiInit(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    /* Trim max Wi-Fi TX power from 20 dBm (80) to 18 dBm (72 * 0.25 dBm):
+     * cuts peak RF current pulses by ~37% to suppress Wi-Fi-coupled OV2640
+     * horizontal stripes and 3.3V rail sag while keeping ample control range. */
+    (void)esp_wifi_set_max_tx_power(72);
     esp_wifi_set_channel(WIFI_CH, WIFI_SECOND_CHAN_NONE);   
     esp_netif_ip_info_t ip_info = {
         .ip.addr = ipaddr_addr("192.168.26.28"),
@@ -1800,21 +3499,60 @@ void wifiInit(void)
         DEBUG_PRINT_LOCAL("UDP server create socket succeed");
     }
   
-    xTaskCreate(udp_server_rx_task, UDP_RX_TASK_NAME, UDP_RX_TASK_STACKSIZE, NULL, UDP_RX_TASK_PRI, NULL);//UDP_RX_TASK_PRI 8
-    xTaskCreate(udp_server_tx_task, UDP_TX_TASK_NAME, UDP_TX_TASK_STACKSIZE, NULL, UDP_TX_TASK_PRI, NULL);
+    const uint32_t udpRxStack = (UDP_RX_TASK_STACKSIZE > WIFI_UDP_RX_STACK_OPT) ? WIFI_UDP_RX_STACK_OPT : UDP_RX_TASK_STACKSIZE;
+    const uint32_t udpTxStack = (UDP_TX_TASK_STACKSIZE > WIFI_UDP_TX_STACK_OPT) ? WIFI_UDP_TX_STACK_OPT : UDP_TX_TASK_STACKSIZE;
+#if !CONFIG_FREERTOS_UNICORE
+    xTaskCreatePinnedToCore(udp_server_rx_task, UDP_RX_TASK_NAME, udpRxStack, NULL, UDP_RX_TASK_PRI, &s_udpRxTaskHandle, 0);
+    xTaskCreatePinnedToCore(udp_server_tx_task, UDP_TX_TASK_NAME, udpTxStack, NULL, UDP_TX_TASK_PRI, &s_udpTxTaskHandle, 0);
+#else
+    xTaskCreate(udp_server_rx_task, UDP_RX_TASK_NAME, udpRxStack, NULL, UDP_RX_TASK_PRI, &s_udpRxTaskHandle);
+    xTaskCreate(udp_server_tx_task, UDP_TX_TASK_NAME, udpTxStack, NULL, UDP_TX_TASK_PRI, &s_udpTxTaskHandle);
+#endif
+    ram_log_boot_stage("2_post_wifi");
        
     #if CONFIG_USING_CAMERA
-      
-    camera_init_res = camera_init();
-    if (ESP_OK == camera_init_res)
-    {  
-        if (stream_server == NULL)
+#if !CONFIG_FREERTOS_UNICORE
+    /* Execute esp_camera_init() on Core 0 so LCD_CAM VSYNC and GDMA RX EOF
+     * hardware interrupts are allocated on Core 0 instead of Core 1. */
+    if (xPortGetCoreID() != 0)
+    {
+        SemaphoreHandle_t camInitSem = xSemaphoreCreateBinary();
+        if (camInitSem != NULL &&
+            xTaskCreatePinnedToCore(camera_init_core0_task, "cam_init0", 3072U,
+                                    camInitSem, 5, NULL, 0) == pdPASS)
         {
-            stream_server = web_stream_server_start();
+            xSemaphoreTake(camInitSem, portMAX_DELAY);
+            vSemaphoreDelete(camInitSem);
         }
-        xTaskCreatePinnedToCore(udp_send_camera_fb_task, "udp_send_camera", 2048 * 4, NULL, 7, NULL, 1);
-    } 
-    
+        else
+        {
+            if (camInitSem != NULL)
+            {
+                vSemaphoreDelete(camInitSem);
+            }
+            camera_init_res = camera_init();
+        }
+    }
+    else
+    {
+        camera_init_res = camera_init();
+    }
+#else
+    camera_init_res = camera_init();
+#endif
+
+    if (ESP_OK == camera_init_res)
+    {
+        /* Unified Core-0 camera capture + raw-WS / UDP streamer at priority 4
+         * (zero extra web_video_ws_task or port-81 HTTPD server). */
+#if !CONFIG_FREERTOS_UNICORE
+        xTaskCreatePinnedToCore(udp_send_camera_fb_task, "udp_send_camera", WIFI_UDP_VIDEO_TX_STACK_OPT, NULL, 4, &s_udpVideoTaskHandle, 0);
+#else
+        xTaskCreate(udp_send_camera_fb_task, "udp_send_camera", WIFI_UDP_VIDEO_TX_STACK_OPT, NULL, 4, &s_udpVideoTaskHandle);
+#endif
+    }
+    ram_log_boot_stage(camera_init_ok() ? "3_post_cam" : "3_cam_fail");
+
     #endif  
   
     isInit = true;

@@ -159,16 +159,16 @@ static int set_window(sensor_t *sensor, ov2640_sensor_mode_t mode, int offset_x,
     };
 
     if (sensor->pixformat == PIXFORMAT_JPEG) {
-        c.clk_2x = 0;
+        /* At 12 MHz XCLK (actual 12.31 MHz), clk_2x=1 in SVGA yields 24.6 MHz
+         * internal clock — right on OV2640's rated 24 MHz spec (~27-29 FPS)
+         * without 32 MHz overclocking stripes or 50 Hz banding mismatch. */
+        c.clk_2x = (sensor->xclk_freq_hz <= 12000000 && mode == OV2640_MODE_SVGA) ? 1 : 0;
         c.clk_div = 0;
         c.pclk_auto = 0;
         c.pclk_div = 8;
         if(mode == OV2640_MODE_UXGA) {
             c.pclk_div = 12;
         }
-        // if (sensor->xclk_freq_hz == 16000000) {
-        //     c.pclk_div = c.pclk_div / 2;
-        // }
     } else {
 #if CONFIG_IDF_TARGET_ESP32
         c.clk_2x = 0;
@@ -224,7 +224,10 @@ static int set_framesize(sensor_t *sensor, framesize_t framesize)
 
 
 
-    if (framesize <= FRAMESIZE_CIF) {
+    const bool fast_qvga = (framesize == FRAMESIZE_QVGA &&
+                            sensor->pixformat == PIXFORMAT_JPEG &&
+                            sensor->xclk_freq_hz >= 12000000);
+    if (framesize <= FRAMESIZE_CIF && !fast_qvga) {
         mode = OV2640_MODE_CIF;
         max_x /= 4;
         max_y /= 4;

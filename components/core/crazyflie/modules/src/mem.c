@@ -114,7 +114,7 @@ void memInit(void)
   memoryRegisterHandler(&memTesterDef);
 
   //Start the mem task
-  STATIC_MEM_TASK_CREATE(memTask, memTask, MEM_TASK_NAME, NULL, MEM_TASK_PRI);
+  STATIC_MEM_TASK_CREATE_PINNED(memTask, memTask, MEM_TASK_NAME, NULL, MEM_TASK_PRI, 0);
 
   isInit = true;
 }

@@ -8,3 +8,5 @@ idf_component_register(SRCS "wifi_esp32.c"
                       INCLUDE_DIRS "." "include"
                       REQUIRES ${WIFI_REQUIRES}
                       EMBED_TXTFILES "web_remote.html")
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/version.txt")

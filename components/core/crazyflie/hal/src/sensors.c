@@ -228,6 +228,40 @@ void sensorsSetAccMode(accModes accMode) {
   activeImplementation->setAccMode(accMode);
 }
 
+static volatile uint32_t preLpfSeq = 0U;
+static Axis3f preLpfAccSnap = {0};
+static Axis3f preLpfGyroSnap = {0};
+
+void sensorsPublishPreLpfSample(const Axis3f *accG, const Axis3f *gyroDegS) {
+  if (!accG || !gyroDegS) {
+    return;
+  }
+  uint32_t s = __atomic_load_n(&preLpfSeq, __ATOMIC_RELAXED);
+  __atomic_store_n(&preLpfSeq, s + 1U, __ATOMIC_RELEASE);
+  preLpfAccSnap = *accG;
+  preLpfGyroSnap = *gyroDegS;
+  __atomic_store_n(&preLpfSeq, s + 2U, __ATOMIC_RELEASE);
+}
+
+bool sensorsGetLatestPreLpfSample(Axis3f *accG, Axis3f *gyroDegS, uint32_t *seqOut) {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    uint32_t s1 = __atomic_load_n(&preLpfSeq, __ATOMIC_ACQUIRE);
+    if ((s1 & 1U) != 0U || s1 == 0U) {
+      continue;
+    }
+    Axis3f a = preLpfAccSnap;
+    Axis3f g = preLpfGyroSnap;
+    uint32_t s2 = __atomic_load_n(&preLpfSeq, __ATOMIC_ACQUIRE);
+    if (s1 == s2) {
+      if (accG) *accG = a;
+      if (gyroDegS) *gyroDegS = g;
+      if (seqOut) *seqOut = s1 >> 1;
+      return true;
+    }
+  }
+  return false;
+}
+
 void __attribute__((used)) EXTI14_Callback(void) {
   activeImplementation->dataAvailableCallback();
 }

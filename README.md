@@ -52,6 +52,17 @@ Tiny-Drone（探秘者）是一款基于 **ESP32-S3** 开发的开源微型无�
 
 先看真机，再按套件的组装进度选择教程。
 
+<a name="position-hold-demo"></a>
+<a name="video-position-hold"></a>
+<details open>
+<summary><strong>Tiny-Drone 定点悬停改进版</strong></summary>
+
+[播放视频](https://www.lekaiwu.cn/tiny-drone/#video-position-hold) · [B 站观看](https://www.bilibili.com/video/BV1MkmUzREvT/)
+
+</details>
+
+### 手机与遥控器操控实拍
+
 <p align="center">
   <img src="assets/tiny-drone/demo.webp" alt="Tiny-Drone 室内飞行、网页操控和遥控操作演示" width="798">
 </p>
@@ -869,6 +880,7 @@ ESP32-S3 负责飞控、无线通信和图传。ZY-MPU6050 提供六轴姿态感
 
 | 日期 | 更新 |
 | --- | --- |
+| 2026-12-20 | 发布 01.00.06 固件（无 RID 版）：修复部分设备（含 N16R8）Wi-Fi 热点偶发搜不到与图传横纹问题，同步定点悬停/定高稳定、全局摇杆柔化与一键电机体检等优化 |
 | 2026-12-03 | 更新推荐电池并完善故障排除 |
 | 2026-10-28 | 优化排版 |
 | 2026-10-08 | 加入在线烧录工具 |

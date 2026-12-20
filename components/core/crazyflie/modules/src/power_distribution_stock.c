@@ -34,6 +34,7 @@
 #include "num.h"
 #include "platform.h"
 #include "motors.h"
+#include "poshold_state.h"
 #define DEBUG_MODULE "PWR_DIST"
 #include "debug_cf.h"
 
@@ -117,6 +118,19 @@ void powerDistribution(const control_t *control)
   }
   else
   {
+    uint16_t mcOut[4];
+    if (posholdRuntimeGetMotorCheckOverride(mcOut)) {
+      motorPower.m1 = mcOut[0];
+      motorPower.m2 = mcOut[1];
+      motorPower.m3 = mcOut[2];
+      motorPower.m4 = mcOut[3];
+      motorsSetRatio(MOTOR_M1, motorPower.m1);
+      motorsSetRatio(MOTOR_M2, motorPower.m2);
+      motorsSetRatio(MOTOR_M3, motorPower.m3);
+      motorsSetRatio(MOTOR_M4, motorPower.m4);
+      return;
+    }
+
     if (motorPower.m1 < idleThrust) {
       motorPower.m1 = idleThrust;
     }

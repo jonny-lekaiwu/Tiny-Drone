@@ -71,6 +71,8 @@
 #include "math3d.h"
 #include "xtensa_math.h"
 #include "static_mem.h"
+#include "crtp_commander.h"
+#include "poshold_state.h"
 
 //#include "lighthouse_calibration.h"
 
@@ -258,8 +260,22 @@ static void scalarUpdate(kalmanCoreData_t* this, xtensa_matrix_instance_f32 *Hm,
 
   // ====== MEASUREMENT UPDATE ======
   // Calculate the Kalman gain and perform the state update
+  /* In POSHOLD_MODE (ToF + optical-flow dead-reckoning without absolute XY sensors,
+   * Hm[X]==0 && Hm[Y]==0), cross-covariances P[X,*] and P[Y,*] carry zero observability
+   * and only inject non-kinematic ghost position jumps (-80.7 cm in 195809.csv, including
+   * -36 cm backward est_x jump during landing while est_vx > 0). Zeroing K[X], K[Y] keeps
+   * (est_x, est_y) strictly equal to kinematic world-velocity integration while leaving
+   * the 7x7 {Z, PX, PY, PZ, D0, D1, D2} EKF update 100% identical. */
+  const bool lockPosholdXYGain =
+      (get_flight_mode() == POSHOLD_MODE) &&
+      (Hm->pData[KC_STATE_X] == 0.0f) &&
+      (Hm->pData[KC_STATE_Y] == 0.0f);
   for (int i=0; i<KC_STATE_DIM; i++) {
-    K[i] = PHTd[i]/HPHR; // kalman gain = (PH' (HPH' + R )^-1)
+    if (lockPosholdXYGain && (i == KC_STATE_X || i == KC_STATE_Y)) {
+      K[i] = 0.0f;
+    } else {
+      K[i] = PHTd[i]/HPHR; // kalman gain = (PH' (HPH' + R )^-1)
+    }
     this->S[i] = this->S[i] + K[i] * error; // state update
   }
   assertStateNotNaN(this);
@@ -279,6 +295,8 @@ static void scalarUpdate(kalmanCoreData_t* this, xtensa_matrix_instance_f32 *Hm,
       float p = 0.5f*this->P[i][j] + 0.5f*this->P[j][i] + v; // add measurement noise
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
+      } else if (i != j && get_flight_mode() == POSHOLD_MODE && p < -MAX_COVARIANCE) {
+        this->P[i][j] = this->P[j][i] = -MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
         this->P[i][j] = this->P[j][i] = MIN_COVARIANCE;
       } else {
@@ -465,6 +483,7 @@ static float measuredNX;
 static float measuredNY;
 #include "FreeRTOS.h"
 #include "task.h"
+#include "crtp_commander.h"
 void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *flow, const Axis3f *gyro)
 {
   uint32_t now = xTaskGetTickCount();
@@ -472,78 +491,94 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
   // Inclusion of flow measurements in the EKF done by two scalar updates
 
   // ~~~ Camera constants ~~~
-  // The angle of aperture is guessed from the raw data register and thankfully look to be symmetric
-  float Npix = 30.0;                      // [pixels] (same in x and y)
-  //float thetapix = DEG_TO_RAD * 4.0f;     // [rad]    (same in x and y)
-  float thetapix = DEG_TO_RAD * 4.2f;
+  // Calibrated PMW3901MB optical-flow constants in POSHOLD_MODE (35 px, ~440.3 counts/rad, 0.10 sub-pixel scale, 1.0x gyro)
+  const bool cf2Flow = (get_flight_mode() == POSHOLD_MODE);
+  float flowRes = cf2Flow ? 0.10f : 1.0f;
+  float Npix = cf2Flow ? 35.0f : 30.0f;
+  float thetapix = cf2Flow ? 0.7950f : (DEG_TO_RAD * 4.2f);
   //~~~ Body rates ~~~
   // TODO check if this is feasible or if some filtering has to be done
   float omegax_b = gyro->x * DEG_TO_RAD;
   float omegay_b = gyro->y * DEG_TO_RAD;
 
-  // ~~~ Moves the body velocity into the global coordinate system ~~~
-  // [bar{x},bar{y},bar{z}]_G = R*[bar{x},bar{y},bar{z}]_B
-  //
-  // \dot{x}_G = (R^T*[dot{x}_B,dot{y}_B,dot{z}_B])\dot \hat{x}_G
-  // \dot{x}_G = (R^T*[dot{x}_B,dot{y}_B,dot{z}_B])\dot \hat{x}_G
-  //
-  // where \hat{} denotes a basis vector, \dot{} denotes a derivative and
-  // _G and _B refer to the global/body coordinate systems.
-
-  // Modification 1
-  //dx_g = R[0][0] * S[KC_STATE_PX] + R[0][1] * S[KC_STATE_PY] + R[0][2] * S[KC_STATE_PZ];
-  //dy_g = R[1][0] * S[KC_STATE_PX] + R[1][1] * S[KC_STATE_PY] + R[1][2] * S[KC_STATE_PZ];
-
-
   float dx_g = this->S[KC_STATE_PX];
   float dy_g = this->S[KC_STATE_PY];
   float z_g = 0.0;
   // Saturate elevation in prediction and correction to avoid singularities
-  if ( this->S[KC_STATE_Z] < 0.1f ) {
-      z_g = 0.1;
+  const float minFlowZ = cf2Flow ? 0.042f : 0.1f;
+  if ( this->S[KC_STATE_Z] < minFlowZ ) {
+      z_g = minFlowZ;
   } else {
       z_g = this->S[KC_STATE_Z];
   }
 
   // ~~~ X velocity prediction and update ~~~
-  // predics the number of accumulated pixels in the x-direction
-  float omegaFactor = 1.25f;
+  /* Empirical PMW3901 rotational scale (1.20x * 440.3 = 528.3 counts/rad, matching measured
+   * 532 counts/rad in 102606/102623 hover DFT including deck CG lever-arm offset): prevents
+   * uncompensated pitch/roll angular rate from leaking into est_vx/vy and driving 1.2 Hz wobble. */
+  float omegaFactor = cf2Flow ? 1.20f : 1.25f;
   float hx[KC_STATE_DIM] = {0};
   xtensa_matrix_instance_f32 Hx = {1, KC_STATE_DIM, hx};
   predictedNX = (flow->dt * Npix / thetapix ) * ((dx_g * this->R[2][2] / z_g) - omegaFactor * omegay_b);
-  measuredNX = flow->dpixelx;
+  measuredNX = flow->dpixelx * flowRes;
 
   // derive measurement equation with respect to dx (and z?)
   hx[KC_STATE_Z] = (Npix * flow->dt / thetapix) * ((this->R[2][2] * dx_g) / (-z_g * z_g));
   hx[KC_STATE_PX] = (Npix * flow->dt / thetapix) * (this->R[2][2] / z_g);
 
-  #if 0
-  char float_str[32];
-  static uint32_t tick_print = 0;
-  if ((now - tick_print) >= pdMS_TO_TICKS(1000))
-  {
-    tick_print = now;
-
-    snprintf(float_str, sizeof(float_str), "[ns]pre:%.1f,now:%.1f", predictedNX, measuredNX);
-    DEBUG_PRINTI("%s", float_str);
-  } 
-   #endif
+  float stdX = flow->stdDevX * flowRes;
+  if (cf2Flow) {
+    /* Physical angular-rate uncertainty on optical-flow body-rate subtraction:
+     * decouples high-rate pitch oscillations from injecting fake 5 Hz VX residuals. */
+    const float rotStdX = 0.16f * fabsf((flow->dt * Npix / thetapix) * omegaFactor * omegay_b);
+    stdX = sqrtf(stdX * stdX + rotStdX * rotStdX);
+    const float errX = measuredNX - predictedNX;
+    const float hphrX =
+        hx[KC_STATE_Z] * (this->P[KC_STATE_Z][KC_STATE_Z] * hx[KC_STATE_Z] +
+                          this->P[KC_STATE_Z][KC_STATE_PX] * hx[KC_STATE_PX]) +
+        hx[KC_STATE_PX] * (this->P[KC_STATE_PX][KC_STATE_Z] * hx[KC_STATE_Z] +
+                           this->P[KC_STATE_PX][KC_STATE_PX] * hx[KC_STATE_PX]) +
+        stdX * stdX;
+    const float gateX = 4.0f * sqrtf(fmaxf(hphrX, 1e-6f));
+    if (fabsf(errX) > gateX) {
+      /* Convex 4-sigma Huber M-estimator across all flight phases:
+       * guarantees monotonic bounded influence without non-convex redescending self-lockout. */
+      stdX *= (fabsf(errX) / gateX);
+    }
+  }
 
   //First update
-  scalarUpdate(this, &Hx, measuredNX-predictedNX, flow->stdDevX);
+  scalarUpdate(this, &Hx, measuredNX-predictedNX, stdX);
 
   // ~~~ Y velocity prediction and update ~~~
   float hy[KC_STATE_DIM] = {0};
   xtensa_matrix_instance_f32 Hy = {1, KC_STATE_DIM, hy};
   predictedNY = (flow->dt * Npix / thetapix ) * ((dy_g * this->R[2][2] / z_g) + omegaFactor * omegax_b);
-  measuredNY = flow->dpixely;
+  measuredNY = flow->dpixely * flowRes;
 
   // derive measurement equation with respect to dy (and z?)
   hy[KC_STATE_Z] = (Npix * flow->dt / thetapix) * ((this->R[2][2] * dy_g) / (-z_g * z_g));
   hy[KC_STATE_PY] = (Npix * flow->dt / thetapix) * (this->R[2][2] / z_g);
 
+  float stdY = flow->stdDevY * flowRes;
+  if (cf2Flow) {
+    const float rotStdY = 0.16f * fabsf((flow->dt * Npix / thetapix) * omegaFactor * omegax_b);
+    stdY = sqrtf(stdY * stdY + rotStdY * rotStdY);
+    const float errY = measuredNY - predictedNY;
+    const float hphrY =
+        hy[KC_STATE_Z] * (this->P[KC_STATE_Z][KC_STATE_Z] * hy[KC_STATE_Z] +
+                          this->P[KC_STATE_Z][KC_STATE_PY] * hy[KC_STATE_PY]) +
+        hy[KC_STATE_PY] * (this->P[KC_STATE_PY][KC_STATE_Z] * hy[KC_STATE_Z] +
+                           this->P[KC_STATE_PY][KC_STATE_PY] * hy[KC_STATE_PY]) +
+        stdY * stdY;
+    const float gateY = 4.0f * sqrtf(fmaxf(hphrY, 1e-6f));
+    if (fabsf(errY) > gateY) {
+      stdY *= (fabsf(errY) / gateY);
+    }
+  }
+
   // Second update
-  scalarUpdate(this, &Hy, measuredNY-predictedNY, flow->stdDevY);
+  scalarUpdate(this, &Hy, measuredNY-predictedNY, stdY);
 }
 
 
@@ -739,12 +774,14 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
   A[KC_STATE_Z][KC_STATE_D2] = (this->S[KC_STATE_PX]*this->R[2][1] - this->S[KC_STATE_PY]*this->R[2][0])*dt;
 
   // body-frame velocity from body-frame velocity
-  A[KC_STATE_PX][KC_STATE_PX] = 1; //drag negligible
+  const float posholdXyDrag =
+      (quadIsFlying && get_flight_mode() == POSHOLD_MODE) ? 0.12f : 0.0f;
+  A[KC_STATE_PX][KC_STATE_PX] = 1.0f - posholdXyDrag * dt;
   A[KC_STATE_PY][KC_STATE_PX] =-gyro->z*dt;
   A[KC_STATE_PZ][KC_STATE_PX] = gyro->y*dt;
 
   A[KC_STATE_PX][KC_STATE_PY] = gyro->z*dt;
-  A[KC_STATE_PY][KC_STATE_PY] = 1; //drag negligible
+  A[KC_STATE_PY][KC_STATE_PY] = 1.0f - posholdXyDrag * dt;
   A[KC_STATE_PZ][KC_STATE_PY] =-gyro->x*dt;
 
   A[KC_STATE_PX][KC_STATE_PZ] =-gyro->y*dt;
@@ -835,8 +872,8 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
     tmpSPZ = this->S[KC_STATE_PZ];
 
     // body-velocity update: accelerometers - gyros cross velocity - gravity in body frame
-    this->S[KC_STATE_PX] += dt * (gyro->z * tmpSPY - gyro->y * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][0]);
-    this->S[KC_STATE_PY] += dt * (-gyro->z * tmpSPX + gyro->x * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][1]);
+    this->S[KC_STATE_PX] += dt * (gyro->z * tmpSPY - gyro->y * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][0] - posholdXyDrag * tmpSPX);
+    this->S[KC_STATE_PY] += dt * (-gyro->z * tmpSPX + gyro->x * tmpSPZ - GRAVITY_MAGNITUDE * this->R[2][1] - posholdXyDrag * tmpSPY);
     this->S[KC_STATE_PZ] += dt * (zacc + gyro->y * tmpSPX - gyro->x * tmpSPY - GRAVITY_MAGNITUDE * this->R[2][2]);
   }
   else // Acceleration can be in any direction, as measured by the accelerometer. This occurs, eg. in freefall or while being carried.
@@ -904,7 +941,7 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
   tmpq2 = dq[2]*this->q[0] - dq[3]*this->q[1] + dq[0]*this->q[2] + dq[1]*this->q[3];
   tmpq3 = dq[3]*this->q[0] + dq[2]*this->q[1] - dq[1]*this->q[2] + dq[0]*this->q[3];
 
-  if (! quadIsFlying) {
+  if (!quadIsFlying && get_flight_mode() != POSHOLD_MODE) {
     float keep = 1.0f - ROLLPITCH_ZERO_REVERSION;
 
     tmpq0 = keep * tmpq0 + ROLLPITCH_ZERO_REVERSION * initialQuaternion[0];
@@ -924,16 +961,22 @@ void kalmanCoreAddProcessNoise(kalmanCoreData_t* this, float dt)
 {
   if (dt>0)
   {
+    /* Frequency-separated POSHOLD process noise:
+     * keep 100Hz vertical Z/PZ tracking (1-2mm ToF lock) while reflecting real brushed-motor
+     * horizontal accel uncertainty (2.5x) so EKF locks onto 2-pole LTI-filtered 0-3Hz optical
+     * flow and cancels thermal gyro bias fast instead of drifting on vibrating IMU dead-reckoning. */
+    const float horizAccScale = (get_flight_mode() == POSHOLD_MODE) ? 2.50f : 1.0f;
+    const float horizGyroScale = (get_flight_mode() == POSHOLD_MODE) ? 1.35f : 1.0f;
     this->P[KC_STATE_X][KC_STATE_X] += powf(procNoiseAcc_xy*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
     this->P[KC_STATE_Y][KC_STATE_Y] += powf(procNoiseAcc_xy*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
     this->P[KC_STATE_Z][KC_STATE_Z] += powf(procNoiseAcc_z*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
 
-    this->P[KC_STATE_PX][KC_STATE_PX] += powf(procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
-    this->P[KC_STATE_PY][KC_STATE_PY] += powf(procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
+    this->P[KC_STATE_PX][KC_STATE_PX] += powf(horizAccScale * procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
+    this->P[KC_STATE_PY][KC_STATE_PY] += powf(horizAccScale * procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
     this->P[KC_STATE_PZ][KC_STATE_PZ] += powf(procNoiseAcc_z*dt + procNoiseVel, 2); // add process noise on velocity
 
-    this->P[KC_STATE_D0][KC_STATE_D0] += powf(measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
-    this->P[KC_STATE_D1][KC_STATE_D1] += powf(measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
+    this->P[KC_STATE_D0][KC_STATE_D0] += powf(horizGyroScale * measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
+    this->P[KC_STATE_D1][KC_STATE_D1] += powf(horizGyroScale * measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
     this->P[KC_STATE_D2][KC_STATE_D2] += powf(measNoiseGyro_yaw * dt + procNoiseAtt, 2);
   }
 
@@ -942,6 +985,8 @@ void kalmanCoreAddProcessNoise(kalmanCoreData_t* this, float dt)
       float p = 0.5f*this->P[i][j] + 0.5f*this->P[j][i];
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
+      } else if (i != j && get_flight_mode() == POSHOLD_MODE && p < -MAX_COVARIANCE) {
+        this->P[i][j] = this->P[j][i] = -MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
         this->P[i][j] = this->P[j][i] = MIN_COVARIANCE;
       } else {
@@ -1058,12 +1103,25 @@ void kalmanCoreFinalize(kalmanCoreData_t* this, uint32_t tick)
       float p = 0.5f*this->P[i][j] + 0.5f*this->P[j][i];
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
+      } else if (i != j && get_flight_mode() == POSHOLD_MODE && p < -MAX_COVARIANCE) {
+        this->P[i][j] = this->P[j][i] = -MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
         this->P[i][j] = this->P[j][i] = MIN_COVARIANCE;
       } else {
         this->P[i][j] = this->P[j][i] = p;
       }
     }
+  }
+
+  if (get_flight_mode() == POSHOLD_MODE) {
+    for (int k = 0; k < KC_STATE_DIM; k++) {
+      this->P[KC_STATE_X][k] = 0.0f;
+      this->P[k][KC_STATE_X] = 0.0f;
+      this->P[KC_STATE_Y][k] = 0.0f;
+      this->P[k][KC_STATE_Y] = 0.0f;
+    }
+    this->P[KC_STATE_X][KC_STATE_X] = 1e-4f;
+    this->P[KC_STATE_Y][KC_STATE_Y] = 1e-4f;
   }
 
   assertStateNotNaN(this);
