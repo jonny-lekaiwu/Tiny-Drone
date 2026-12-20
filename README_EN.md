@@ -57,6 +57,12 @@ Watch the drone in action, then choose the tutorial that matches your current st
 <details open>
 <summary><strong>Tiny-Drone Position-Hold Improvement (Chinese video)</strong></summary>
 
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1MkmUzREvT/">
+    <img src="assets/tiny-drone/position-hold-demo.gif" alt="Tiny-Drone position-hold demo" width="798">
+  </a>
+</p>
+
 [Play video](https://www.lekaiwu.cn/tiny-drone/#video-position-hold) · [Watch on Bilibili](https://www.bilibili.com/video/BV1MkmUzREvT/)
 
 </details>

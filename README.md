@@ -57,6 +57,12 @@ Tiny-Drone（探秘者）是一款基于 **ESP32-S3** 开发的开源微型无�
 <details open>
 <summary><strong>Tiny-Drone 定点悬停改进版</strong></summary>
 
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1MkmUzREvT/">
+    <img src="assets/tiny-drone/position-hold-demo.gif" alt="Tiny-Drone 定点悬停改进版演示" width="798">
+  </a>
+</p>
+
 [播放视频](https://www.lekaiwu.cn/tiny-drone/#video-position-hold) · [B 站观看](https://www.bilibili.com/video/BV1MkmUzREvT/)
 
 </details>
