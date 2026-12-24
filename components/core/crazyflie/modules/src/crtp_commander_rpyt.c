@@ -329,26 +329,6 @@ static void posholdPdcaResetCandidate(void)
 
 static volatile bool altholdSessionTrimSeeded = false;
 
-static float shapeStabilizeTiltDeg(float rawDeg)
-{
-  if (!isfinite(rawDeg)) {
-    return 0.0f;
-  }
-  const float mag = fabsf(rawDeg);
-  if (mag <= 0.35f) {
-    return 0.0f;
-  }
-  const float sign = (rawDeg >= 0.0f) ? 1.0f : -1.0f;
-  const float u = constrain((mag - 0.35f) / (15.0f - 0.35f), 0.0f, 1.0f);
-  /* Gentle indoor expo matching ALTHOLD/POSHOLD:
-   * 25% stick -> ~1.3 deg, 50% -> ~3.4 deg, 75% -> ~6.1 deg, 100% -> 9.5 deg. */
-  float outDeg = (0.45f * u + 0.55f * u * u) * 9.5f;
-  if (mag > 15.0f) {
-    outDeg += constrain((mag - 15.0f) * 0.25f, 0.0f, 3.0f);
-  }
-  return sign * outDeg;
-}
-
 static void altholdPlanBeforeTakeoff(void)
 {
   /* Neutral cold-boot baseline for ALTHOLD_MODE (Baro-only, ToF-only, and Baro+ToF),
@@ -2350,7 +2330,7 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
     } else {
       setpoint->mode.roll = modeAbs;
       setpoint->attitudeRate.roll = 0;
-      setpoint->attitude.roll = shapeStabilizeTiltDeg(values->roll);
+      setpoint->attitude.roll = values->roll;
     }
 
     if (stabilizationModePitch == RATE) {
@@ -2360,7 +2340,7 @@ void crtpCommanderRpytDecodeSetpoint(setpoint_t *setpoint, CRTPPacket *pk)
     } else {
       setpoint->mode.pitch = modeAbs;
       setpoint->attitudeRate.pitch = 0;
-      setpoint->attitude.pitch = shapeStabilizeTiltDeg(values->pitch);
+      setpoint->attitude.pitch = values->pitch;
     }
 
     setpoint->velocity.x = 0;

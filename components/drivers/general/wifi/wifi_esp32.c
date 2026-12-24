@@ -2170,7 +2170,8 @@ static esp_err_t web_control_ws_handler(httpd_req_t *req)
             const TickType_t now = xTaskGetTickCount();
             const uint8_t curFlightMode = get_flight_mode();
             const TickType_t telemInterval =
-                (curFlightMode == POSHOLD_MODE || curFlightMode == ALTHOLD_MODE)
+                (curFlightMode == POSHOLD_MODE || curFlightMode == ALTHOLD_MODE ||
+                 command.thrust >= 1000U)
                     ? pdMS_TO_TICKS(50)
                     : pdMS_TO_TICKS(200);
             if ((now - lastWsTelemTick) >= telemInterval)
